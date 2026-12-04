@@ -1,7 +1,7 @@
 //! 问答：主人私聊或群内发消息即触发，装配角色卡 + 上下文后交给 LLM。
 use crate::config::QaConfig;
 use crate::llm::client::LlmClient;
-use crate::onebot::api::OneBotHttp;
+use crate::onebot::ws_sink::Sender;
 use crate::onebot::event::{flatten_message, Event};
 use crate::persona::{render, select};
 use serde_json::Value;
@@ -98,7 +98,7 @@ pub fn pick(ev: &Event, role: &str, owner_qq: &str) -> Option<QaMessage> {
 }
 
 pub async fn send_text(
-    api: &OneBotHttp,
+    api: &Sender,
     target: &ReplyTarget,
     text: &str,
 ) -> anyhow::Result<Option<i64>> {
@@ -121,7 +121,7 @@ impl ReplyTarget {
 /// 发送并把结果写进出站审计表，失败仍向上传播。
 async fn send_and_log(
     pool: &SqlitePool,
-    api: &OneBotHttp,
+    api: &Sender,
     target: &ReplyTarget,
     text: &str,
 ) -> anyhow::Result<Option<i64>> {
@@ -143,7 +143,7 @@ async fn send_and_log(
 pub async fn answer(
     pool: &SqlitePool,
     llm: &LlmClient,
-    api: &OneBotHttp,
+    api: &Sender,
     cfg: &QaConfig,
     q: &QaMessage,
 ) -> anyhow::Result<QaOutcome> {

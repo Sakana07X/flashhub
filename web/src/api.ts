@@ -1,4 +1,4 @@
-const TOKEN_KEY = 'imhub.token'
+const TOKEN_KEY = 'flashhub.token'
 
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''

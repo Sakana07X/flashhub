@@ -7,8 +7,8 @@
 | 项 | 要求 |
 |---|---|
 | 系统 | 任意带 systemd 的 Linux（Debian 12 / Ubuntu 22.04+ / Alibaba Cloud Linux 3 均可） |
-| 内存 | ≥ 1GB（im-hub 常驻约 40–80MB） |
-| 二进制 | `im-hub-server`（x86_64-unknown-linux-gnu，静态链接或带 glibc） |
+| 内存 | ≥ 1GB（FlashHub 常驻约 40–80MB） |
+| 二进制 | `flash-hub-server`（x86_64-unknown-linux-gnu，静态链接或带 glibc） |
 | 反向代理 | nginx 或 caddy |
 | 外部依赖 | 能出网访问你的 LLM 端点 |
 
@@ -16,58 +16,58 @@
 
 ### 1.2 目录与用户
 
-    sudo useradd --system --home-dir /var/lib/im-hub --shell /usr/sbin/nologin im-hub
-    sudo mkdir -p /opt/im-hub/releases /var/lib/im-hub/data /var/lib/im-hub/media
-    sudo chown -R im-hub:im-hub /var/lib/im-hub
-    sudo chmod 700 /var/lib/im-hub
+    sudo useradd --system --home-dir /var/lib/flashhub --shell /usr/sbin/nologin flashhub
+    sudo mkdir -p /opt/flashhub/releases /var/lib/flashhub/data /var/lib/flashhub/media
+    sudo chown -R flashhub:flashhub /var/lib/flashhub
+    sudo chmod 700 /var/lib/flashhub
 
 ### 1.3 安装
 
     V=0.1.0
-    sudo mkdir -p /opt/im-hub/releases/$V
-    sudo cp im-hub-server /opt/im-hub/releases/$V/
-    sudo cp -r web/dist /opt/im-hub/releases/$V/web
-    sudo ln -sfn /opt/im-hub/releases/$V /opt/im-hub/current
-    sudo chown -R root:root /opt/im-hub/releases/$V
-    sudo chmod -R u=rwX,go=rX /opt/im-hub/releases/$V
+    sudo mkdir -p /opt/flashhub/releases/$V
+    sudo cp flash-hub-server /opt/flashhub/releases/$V/
+    sudo cp -r web/dist /opt/flashhub/releases/$V/web
+    sudo ln -sfn /opt/flashhub/releases/$V /opt/flashhub/current
+    sudo chown -R root:root /opt/flashhub/releases/$V
+    sudo chmod -R u=rwX,go=rX /opt/flashhub/releases/$V
 
 ### 1.4 配置
 
-    sudo mkdir -p /etc/im-hub
-    sudo cp config.example.toml /etc/im-hub/config.toml
-    sudo chmod 600 /etc/im-hub/config.toml
+    sudo mkdir -p /etc/flashhub
+    sudo cp config.example.toml /etc/flashhub/config.toml
+    sudo chmod 600 /etc/flashhub/config.toml
 
     # LLM 密钥
-    printf '%s' 'sk-...' | sudo tee /etc/im-hub/llm.key >/dev/null
-    sudo chmod 600 /etc/im-hub/llm.key
+    printf '%s' 'sk-...' | sudo tee /etc/flashhub/llm.key >/dev/null
+    sudo chmod 600 /etc/flashhub/llm.key
 
     # 采集端令牌（随机 32 字节）
-    head -c 32 /dev/urandom | base64 | sudo tee /etc/im-hub/collector.token >/dev/null
-    sudo chmod 600 /etc/im-hub/collector.token
+    head -c 32 /dev/urandom | base64 | sudo tee /etc/flashhub/collector.token >/dev/null
+    sudo chmod 600 /etc/flashhub/collector.token
 
 ### 1.5 systemd
 
-/etc/systemd/system/im-hub.service：
+/etc/systemd/system/flashhub.service：
 
     [Unit]
-    Description=im-hub message hub
+    Description=FlashHub message hub
     After=network-online.target
     Wants=network-online.target
 
     [Service]
     Type=simple
-    User=im-hub
-    Group=im-hub
-    WorkingDirectory=/opt/im-hub/current
+    User=flashhub
+    Group=flashhub
+    WorkingDirectory=/opt/flashhub/current
     Environment=RUST_LOG=info
-    ExecStart=/opt/im-hub/current/im-hub-server --config /etc/im-hub/config.toml
+    ExecStart=/opt/flashhub/current/flash-hub-server --config /etc/flashhub/config.toml
     Restart=on-failure
     RestartSec=5
     TimeoutStopSec=30
     UMask=0077
-    StateDirectory=im-hub
+    StateDirectory=flashhub
     StateDirectoryMode=0700
-    ReadWritePaths=/var/lib/im-hub
+    ReadWritePaths=/var/lib/flashhub
     NoNewPrivileges=true
     PrivateTmp=true
     ProtectSystem=strict
@@ -79,7 +79,7 @@
     WantedBy=multi-user.target
 
     sudo systemctl daemon-reload
-    sudo systemctl enable --now im-hub
+    sudo systemctl enable --now FlashHub
 
 ### 1.6 反向代理（nginx 片段）
 
@@ -137,7 +137,7 @@
 
 ### 3.1 安装
 
-1. 安装 `im-hub-desktop-setup-x.y.z.exe`（Tauri 打包）
+1. 安装 `flash-hub-desktop-setup-x.y.z.exe`（Tauri 打包）
 2. 首次启动填写：服务器地址、collector-token、微信进程路径
 3. 选择要采集的群（白名单）
 4. 勾选「开机自启」「关闭窗口时最小化到托盘」
@@ -162,7 +162,7 @@
 
 ### 3.3 队列与重试
 
-- 本地队列：`%LOCALAPPDATA%\im-hub\queue.sqlite`，保留 3 天
+- 本地队列：`%LOCALAPPDATA%\flashhub\queue.sqlite`，保留 3 天
 - 上报失败：1s / 4s / 16s / 60s 退避
 - 心跳：每 60s，面板显示在线/离线
 
@@ -172,11 +172,11 @@
 
     V=0.1.1
     # 解包到新版本目录 → 停止服务 → 备份 → 切换软链 → 启动
-    sudo systemctl stop im-hub
-    sudo -u im-hub /opt/im-hub/current/im-hub-server backup \
-      --data /var/lib/im-hub/data --out /var/lib/im-hub/backups
-    sudo ln -sfn /opt/im-hub/releases/$V /opt/im-hub/current
-    sudo systemctl start im-hub
+    sudo systemctl stop FlashHub
+    sudo -u flashhub /opt/flashhub/current/flash-hub-server backup \
+      --data /var/lib/flashhub/data --out /var/lib/flashhub/backups
+    sudo ln -sfn /opt/flashhub/releases/$V /opt/flashhub/current
+    sudo systemctl start FlashHub
 
 备份内容：SQLite 全量 + media 索引（不含媒体原图时可加 `--no-media`）。
 
@@ -187,8 +187,8 @@
 | 项 | 本服务 | 说明 |
 |---|---|---|
 | 端口 | 8080 / 6199 / 18445 | 不与其他服务冲突 |
-| 目录 | /opt/im-hub、/var/lib/im-hub | 独立 |
-| 用户 | im-hub | 无登录 shell |
+| 目录 | /opt/flashhub、/var/lib/flashhub | 独立 |
+| 用户 | FlashHub | 无登录 shell |
 | nginx | 只新增一个 conf.d 文件 | 不修改现有 vhost |
 
-卸载：停服务 → 删 unit → 删 /opt/im-hub 与 /var/lib/im-hub → 删 nginx 片段，零残留。
+卸载：停服务 → 删 unit → 删 /opt/flashhub 与 /var/lib/flashhub → 删 nginx 片段，零残留。

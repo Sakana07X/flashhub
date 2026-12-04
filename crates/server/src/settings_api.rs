@@ -5,7 +5,7 @@ use crate::state::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use im_hub_core::runtime as rt;
+use flash_hub_core::runtime as rt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -41,15 +41,13 @@ pub struct SettingsPatch {
     pub filter_keywords: Option<Vec<String>>,
 }
 
-pub async fn put_settings(
-    State(st): State<AppState>,
-    Json(p): Json<SettingsPatch>,
-) -> Res {
+pub async fn put_settings(State(st): State<AppState>, Json(p): Json<SettingsPatch>) -> Res {
     let mut kv = BTreeMap::new();
 
     if let Some(v) = p.owner_qq {
         let v = v.trim().to_string();
-        if !v.is_empty() && (v.len() < 5 || v.len() > 12 || !v.chars().all(|c| c.is_ascii_digit())) {
+        if !v.is_empty() && (v.len() < 5 || v.len() > 12 || !v.chars().all(|c| c.is_ascii_digit()))
+        {
             return Err(bad("主人 QQ 必须是 5-12 位数字，留空表示清除"));
         }
         kv.insert(rt::OWNER_QQ.to_string(), v);
@@ -124,9 +122,13 @@ pub async fn put_settings(
         return Err(bad("没有需要修改的字段"));
     }
 
-    rt::put(&st.pool, &kv).await.map_err(|e| internal(e.to_string()))?;
+    rt::put(&st.pool, &kv)
+        .await
+        .map_err(|e| internal(e.to_string()))?;
 
-    let overrides = rt::load(&st.pool).await.map_err(|e| internal(e.to_string()))?;
+    let overrides = rt::load(&st.pool)
+        .await
+        .map_err(|e| internal(e.to_string()))?;
     let report = hotcfg::build(&st.cfg, &overrides);
     let warning = report.error.clone();
     let hot = report.cfg;

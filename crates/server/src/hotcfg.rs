@@ -1,8 +1,8 @@
 //! 可热更新的运行时配置：文件配置打底，面板覆盖优先。
 
-use im_hub_core::config::{Config, FilterConfig, PushConfig, QaConfig};
-use im_hub_core::llm::client::LlmClient;
-use im_hub_core::runtime as rt;
+use flash_hub_core::config::{Config, FilterConfig, PushConfig, QaConfig};
+use flash_hub_core::llm::client::LlmClient;
+use flash_hub_core::runtime as rt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +39,10 @@ fn clean(v: &str) -> Option<String> {
 
 pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
     let mut filter = cfg.filter.clone();
-    if let Some(v) = ov.get(rt::FILTER_MIN_LENGTH).and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(v) = ov
+        .get(rt::FILTER_MIN_LENGTH)
+        .and_then(|v| v.parse::<usize>().ok())
+    {
         filter.min_length = v;
     }
     if let Some(v) = ov.get(rt::FILTER_KEYWORDS) {
@@ -47,7 +50,10 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
     }
 
     let mut push = cfg.push.clone();
-    if let Some(v) = ov.get(rt::PUSH_MAX_PER_MINUTE).and_then(|v| v.parse::<u32>().ok()) {
+    if let Some(v) = ov
+        .get(rt::PUSH_MAX_PER_MINUTE)
+        .and_then(|v| v.parse::<u32>().ok())
+    {
         push.max_per_minute = v;
     }
     if let Some(v) = ov.get(rt::PUSH_QUIET_HOURS) {
@@ -64,7 +70,10 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
         }
         push.quiet_hours = pairs;
     }
-    if let Some(v) = ov.get(rt::PUSH_THRESHOLD).and_then(|v| v.parse::<f32>().ok()) {
+    if let Some(v) = ov
+        .get(rt::PUSH_THRESHOLD)
+        .and_then(|v| v.parse::<f32>().ok())
+    {
         push.important_threshold = v;
     }
 

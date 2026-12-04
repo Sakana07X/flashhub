@@ -37,7 +37,7 @@
 | shader 编译 / program 链接失败 | 打印 warn 后走 CSS 极光 |
 | `webglcontextlost` | `preventDefault()` → 移除 `data-bg` → CSS 极光接管；`contextrestored` 后可重新启动 |
 
-用户可在 URL 上加 `?bg=off` 永久关闭（写 `localStorage.imhub.bg=off`），`?bg=gpu` 重新打开。
+用户可在 URL 上加 `?bg=off` 永久关闭（写 `localStorage.flashhub.bg=off`），`?bg=gpu` 重新打开。
 
 ## 5. 性能与省电
 
@@ -72,7 +72,7 @@
 
 ### 深浅模式
 
-- 三态：`system`（默认）/ `light` / `dark`，写 `localStorage.imhub.theme`；`?theme=light|dark|system` 可一次性覆盖（手机分享链接即可切）。
+- 三态：`system`（默认）/ `light` / `dark`，写 `localStorage.flashhub.theme`；`?theme=light|dark|system` 可一次性覆盖（手机分享链接即可切）。
 - 首屏防闪：`index.html` 里一段内联脚本在样式加载前算好 `data-theme` 并同步 `<meta name="theme-color">`；同时声明 `<meta name="color-scheme" content="light dark">`，让原生滚动条/表单控件一起换肤。
 - 令牌化：`style.css` 的 `:root` 定义暗色，`:root[data-theme='light']` 覆盖亮色（背景、文字、玻璃基底、边框、阴影、强调色、徽章色全部换一套）。玻璃卡片自带基底色（暗色 `rgba(17,19,27,.55)`、亮色 `rgba(255,255,255,.62)`），保证极光再亮文字对比度也 ≥ 4.5:1。
 - 着色器跟随：`backdrop.ts` 用 `MutationObserver` 盯 `data-theme`，切换时只换 4 个颜色 uniform，不重建 WebGL 上下文；亮色用更深的青/粉，避免白底上糊成一片。

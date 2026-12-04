@@ -1,4 +1,4 @@
-/* im-hub 动效层：全部动效都在 prefers-reduced-motion: no-preference 下生效 */
+/* FlashHub 动效层：全部动效都在 prefers-reduced-motion: no-preference 下生效 */
 
 :root {
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);

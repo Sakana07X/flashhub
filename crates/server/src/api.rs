@@ -180,10 +180,7 @@ pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>
 }
 
 /// 面板「发送测试推送」：直接入队一条待推送，走完整出站链路（含频控/静默/回执）。
-pub async fn push_test(
-    State(st): State<AppState>,
-    Json(p): Json<PushTestReq>,
-) -> Json<Value> {
+pub async fn push_test(State(st): State<AppState>, Json(p): Json<PushTestReq>) -> Json<Value> {
     let summary = p
         .text
         .map(|s| s.trim().to_string())
@@ -222,7 +219,7 @@ pub struct PushTestReq {
 }
 
 pub async fn list_outbound(State(st): State<AppState>) -> Json<Value> {
-    let items = im_hub_core::outbound::recent(&st.pool, 50)
+    let items = flash_hub_core::outbound::recent(&st.pool, 50)
         .await
         .unwrap_or_default();
     Json(json!({ "ok": true, "items": items }))
@@ -279,9 +276,9 @@ fn mask(s: &str) -> String {
     format!("{head}{}{tail}", "*".repeat(n - 4))
 }
 
-use im_hub_core::ingest::ingest_batch;
-use im_hub_core::model::{Message, Segment};
-use im_hub_core::sources::Scope;
+use flash_hub_core::ingest::ingest_batch;
+use flash_hub_core::model::{Message, Segment};
+use flash_hub_core::sources::Scope;
 
 pub async fn require_collector(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let Some(expected) = st.collector_token.as_deref() else {

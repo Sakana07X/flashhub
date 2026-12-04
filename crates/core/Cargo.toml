@@ -1,5 +1,5 @@
 [package]
-name = "im-hub-core"
+name = "flash-hub-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

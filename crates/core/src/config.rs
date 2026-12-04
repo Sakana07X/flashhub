@@ -44,6 +44,9 @@ pub struct OneBotAccount {
     pub http: String,
     #[serde(default)]
     pub access_token: Option<String>,
+    /// 发送通道：ws（默认，走反向 WS action）或 http。
+    #[serde(default)]
+    pub send: Option<String>,
     #[serde(default = "default_role")]
     pub role: String,
 }
@@ -201,13 +204,13 @@ fn default_ws_bind() -> String {
     "127.0.0.1:6199".into()
 }
 fn default_data_dir() -> PathBuf {
-    PathBuf::from("/var/lib/im-hub/data")
+    PathBuf::from("/var/lib/flashhub/data")
 }
 fn default_media_dir() -> PathBuf {
-    PathBuf::from("/var/lib/im-hub/media")
+    PathBuf::from("/var/lib/flashhub/media")
 }
 fn default_collector_token_file() -> PathBuf {
-    PathBuf::from("/etc/im-hub/collector.token")
+    PathBuf::from("/etc/flashhub/collector.token")
 }
 fn default_role() -> String {
     "readonly".into()

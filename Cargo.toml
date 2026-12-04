@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/server", "crates/cli", "crates/desktop"]
+members = ["crates/core", "crates/server", "crates/cli", "crates/desktop", "crates/relay"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,7 @@ thiserror = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 
 [profile.release]

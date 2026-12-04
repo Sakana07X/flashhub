@@ -1,4 +1,4 @@
-//! im-hub 领域核心：配置、模型、OneBot、来源、规则、聚合、LLM、推送、存储。
+//! FlashHub 领域核心：配置、模型、OneBot、来源、规则、聚合、LLM、推送、存储。
 
 pub mod aggregate;
 pub mod config;
@@ -7,6 +7,7 @@ pub mod ingest;
 pub mod llm;
 pub mod model;
 pub mod onebot;
+pub mod outbox;
 pub mod persona;
 pub mod push;
 pub mod outbound;

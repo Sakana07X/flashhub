@@ -1,7 +1,7 @@
 //! 推送队列：合并、频控、静默时段、失败重试。
 
 use crate::config::PushConfig;
-use crate::onebot::api::OneBotHttp;
+use crate::onebot::ws_sink::Sender;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, VecDeque};
@@ -32,17 +32,17 @@ pub struct PushService {
     pool: SqlitePool,
     cfg: PushConfig,
     owner_qq: String,
-    onebot: OneBotHttp,
+    sender: Sender,
     recent_sends: VecDeque<i64>,
 }
 
 impl PushService {
-    pub fn new(pool: SqlitePool, cfg: PushConfig, owner_qq: String, onebot: OneBotHttp) -> Self {
+    pub fn new(pool: SqlitePool, cfg: PushConfig, owner_qq: String, sender: Sender) -> Self {
         Self {
             pool,
             cfg,
             owner_qq,
-            onebot,
+            sender,
             recent_sends: VecDeque::new(),
         }
     }
@@ -108,7 +108,7 @@ impl PushService {
             let text = render(&group_id, &items);
             let ids: Vec<i64> = items.iter().map(|(id, _)| *id).collect();
 
-            match self.onebot.send_private_msg_id(&self.owner_qq, &text).await {
+            match self.sender.send_private_msg_id(&self.owner_qq, &text).await {
                 Ok(mid) => {
                     self.recent_sends.push_back(now);
                 let _ = crate::outbound::record(

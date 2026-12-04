@@ -327,7 +327,7 @@ mod tests {
     use crate::store as db;
 
     async fn fresh() -> SqlitePool {
-        let dir = std::env::temp_dir().join(format!("imhub-persona-{}", new_id('t')));
+        let dir = std::env::temp_dir().join(format!("flashhub-persona-{}", new_id('t')));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let pool = db::open(&dir.join("t.sqlite")).await.expect("open");
         db::migrate(&pool).await.expect("migrate");

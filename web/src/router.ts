@@ -15,7 +15,7 @@ const routes = [
 const router = createRouter({ history: createWebHistory(), routes })
 
 router.beforeEach((to) => {
-  const token = localStorage.getItem('imhub.token')
+  const token = localStorage.getItem('flashhub.token')
   if (!token && to.path !== '/login') return '/login'
   if (token && to.path === '/login') return '/inbox'
   return true

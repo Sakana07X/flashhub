@@ -1,6 +1,6 @@
-use im_hub_core::rules;
-use im_hub_core::sources::{self, SourceStatus};
-use im_hub_core::{store, Config};
+use flash_hub_core::rules;
+use flash_hub_core::sources::{self, SourceStatus};
+use flash_hub_core::{store, Config};
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -11,7 +11,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    let mut cfg_path = PathBuf::from("/etc/im-hub/config.toml");
+    let mut cfg_path = PathBuf::from("/etc/flashhub/config.toml");
     let mut rest: Vec<String> = Vec::new();
     while let Some(a) = args.next() {
         if a == "--config" {
@@ -46,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
         "search" => {
             let q = rest.first().cloned().unwrap_or_default();
             if q.is_empty() {
-                anyhow::bail!("用法: im-hub-cli search <关键词>");
+                anyhow::bail!("用法: flash-hub-cli search <关键词>");
             }
             let pool = store::open(&db_path).await?;
             let rows: Vec<(i64, String, i64)> = if q.chars().count() >= 3 {
@@ -95,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
         "enable" | "ignore" => {
             let id: i64 = rest
                 .first()
-                .ok_or_else(|| anyhow::anyhow!("用法: im-hub-cli enable|ignore <id>"))?
+                .ok_or_else(|| anyhow::anyhow!("用法: flash-hub-cli enable|ignore <id>"))?
                 .parse()?;
             let st = if cmd == "enable" {
                 SourceStatus::Enabled
@@ -181,7 +181,7 @@ async fn main() -> anyhow::Result<()> {
         }
         "help" | _ => {
             println!(
-                "im-hub-cli <status|search|sources|enable|ignore|rules|help> [--config <path>]"
+                "flash-hub-cli <status|search|sources|enable|ignore|rules|help> [--config <path>]"
             );
             println!("  rules [list|add <kind> <pattern> [action]|rm <id>|on <id>|off <id>]");
             println!("  kind: keyword | regex | mention | min_length");
