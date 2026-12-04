@@ -219,6 +219,30 @@
   padding: 0;
   border-radius: 999px;
   color: var(--fg-dim);
+  /* 触控反馈：去掉 300ms 点击延迟与系统蓝框，按下立刻缩放 */
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 120ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.theme-fab:active {
+  transform: scale(0.9);
+}
+
+.fab-toast {
+  position: fixed;
+  right: max(64px, calc(env(safe-area-inset-right) + 64px));
+  bottom: max(18px, calc(env(safe-area-inset-bottom) + 18px));
+  z-index: 20;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  font-size: 12px;
+  color: var(--fg);
+  pointer-events: none;
 }
 
 /* ── 浅色补充：外描边 + 顶部亮线 + 底部暗线，靠三条线读出「这是一块玻璃」 */
