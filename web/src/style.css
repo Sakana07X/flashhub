@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./motion.css";
+@import "./glass.css";
 
 @theme {
   --color-ink: #0a0b0f;
@@ -146,26 +147,7 @@ body {
     radial-gradient(46% 44% at 62% 96%, var(--aurora-3), transparent 72%);
 }
 
-.glass {
-  background: var(--glass-bg);
-  border: 1px solid var(--glass-border);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  box-shadow: var(--glass-shadow);
-  border-radius: 16px;
-  transition:
-    background 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.glass-soft {
-  background: var(--glass-bg);
-  border: 1px solid var(--glass-border);
-  backdrop-filter: blur(12px) saturate(130%);
-  -webkit-backdrop-filter: blur(12px) saturate(130%);
-  border-radius: 12px;
-}
+/* 玻璃材质见 glass.css（Liquid Glass 层） */
 
 .glass-hover {
   transition:
