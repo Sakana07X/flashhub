@@ -109,14 +109,12 @@
 }
 
 html {
-  height: 100%;
   -webkit-text-size-adjust: 100%;
 }
 
 body {
-  overflow-x: hidden;
-  min-height: 100%;
-  overscroll-behavior-y: contain;
+  overflow-x: clip;
+  min-height: 100dvh;
 }
 
 #app {

@@ -1,20 +1,23 @@
 import { nextTick } from 'vue'
+import type { Component } from 'vue'
 import type { Router } from 'vue-router'
+import { BellRing, Bot, Filter, LayoutDashboard, MessagesSquare, Rss, Settings } from 'lucide-vue-next'
 
 export interface NavItem {
   to: string
   label: string
-  icon: string
+  /** 图标组件本身，渲染端用 <component :is> 挂上，尺寸与颜色交给 class/currentColor */
+  icon: Component
 }
 
 export const nav: NavItem[] = [
-  { to: '/dashboard', label: '看板', icon: '◐' },
-  { to: '/inbox', label: '消息', icon: '◧' },
-  { to: '/sources', label: '来源', icon: '◈' },
-  { to: '/personas', label: '角色', icon: '❖' },
-  { to: '/rules', label: '规则', icon: '⚑' },
-  { to: '/pushes', label: '推送', icon: '◉' },
-  { to: '/settings', label: '设置', icon: '⚙' },
+  { to: '/dashboard', label: '看板', icon: LayoutDashboard },
+  { to: '/inbox', label: '消息', icon: MessagesSquare },
+  { to: '/sources', label: '来源', icon: Rss },
+  { to: '/personas', label: '角色', icon: Bot },
+  { to: '/rules', label: '规则', icon: Filter },
+  { to: '/pushes', label: '推送', icon: BellRing },
+  { to: '/settings', label: '设置', icon: Settings },
 ]
 
 export function navIndex(path: string): number {
@@ -54,7 +57,10 @@ export function installViewTransitions(router: Router) {
         document.documentElement.dataset.nav = direction(from, router.currentRoute.value.path)
         await nextTick()
       })
-      return transition.finished.then(() => result)
+      // 不等 finished：一旦某次过渡没收敛，router 会一直挂在 await 上，
+  // 屏幕上的过渡层也会留在原地吃掉滚动手势。
+  transition.finished.catch(() => {})
+  return result
     }
 
   router.push = wrap(router.push.bind(router)) as typeof router.push

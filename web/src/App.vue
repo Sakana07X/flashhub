@@ -63,7 +63,7 @@ function logout() {
             class="glass-hover flex items-center gap-3 rounded-lg px-3 py-2 text-sm"
             active-class="nav-active"
           >
-            <span class="w-4 text-center opacity-70">{{ item.icon }}</span>
+            <component :is="item.icon" class="h-4 w-4 shrink-0 opacity-75" aria-hidden="true" />
             <span>{{ item.label }}</span>
           </RouterLink>
         </nav>
@@ -104,7 +104,7 @@ function logout() {
           class="flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-xl px-0.5 py-1 text-[10px] leading-tight muted"
           active-class="nav-active"
         >
-          <span class="text-[15px] leading-none">{{ item.icon }}</span>
+          <component :is="item.icon" class="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
           <span>{{ item.label }}</span>
         </RouterLink>
       </nav>
