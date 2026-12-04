@@ -45,6 +45,12 @@ function render(size) {
 
 mkdirSync('public', { recursive: true })
 mkdirSync('../crates/desktop/icons', { recursive: true })
+mkdirSync('../docs/logo', { recursive: true })
+
+// 仓库内的矢量源与位图（README / GitHub 页面直接显示）
+writeFileSync('../docs/logo/im-hub.svg', svg)
+writeFileSync('../docs/logo/im-hub-1024.png', render(1024))
+writeFileSync('../docs/logo/im-hub-512.png', render(512))
 
 for (const [size, out] of Object.entries({ 512: 'public/icon-512.png', 192: 'public/icon-192.png', 180: 'public/apple-touch-icon.png' })) {
   writeFileSync(out, render(Number(size)))

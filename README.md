@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo/im-hub.svg" width="128" height="128" alt="im-hub" />
+
 # im-hub
 
 **Instant Messaging Hub · 即时消息中枢**
