@@ -1,11 +1,13 @@
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, patch};
 use axum::{Json, Router};
 use im_hub_core::ingest::{Ingest, IngestOutcome};
 use im_hub_core::onebot::event::Event;
+use im_hub_core::sources::{self, SourceStatus};
 use im_hub_core::{store, Config};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::net::SocketAddr;
@@ -17,6 +19,16 @@ struct AppState {
     pool: SqlitePool,
     started_at: std::time::Instant,
     cfg: Arc<Config>,
+}
+
+#[derive(Deserialize)]
+struct SourcesQuery {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SourcePatch {
+    status: String,
 }
 
 #[tokio::main]
@@ -35,9 +47,14 @@ async fn main() -> anyhow::Result<()> {
     let api_addr: SocketAddr = cfg.server.bind.parse()?;
     let ws_addr: SocketAddr = cfg.onebot.ws_bind.parse()?;
     let db_path = cfg.server.data_dir.join("hub.sqlite");
+    let preload = cfg.filter.group_allow.clone();
 
     let pool = store::open(&db_path).await?;
     store::migrate(&pool).await?;
+    if !preload.is_empty() {
+        let n = sources::preload_enabled(&pool, "qq", &preload).await?;
+        tracing::info!(count = n, "已预启用配置中的群");
+    }
     tracing::info!(db = %db_path.display(), "数据库就绪");
 
     let state = AppState {
@@ -49,7 +66,8 @@ async fn main() -> anyhow::Result<()> {
     let api_app = Router::new()
         .route("/api/health", get(health))
         .route("/api/status", get(status))
-        .route("/onebot/{account}", get(onebot_ws))
+        .route("/api/sources", get(list_sources))
+        .route("/api/sources/{id}", patch(patch_source))
         .with_state(state.clone());
 
     let ws_app = Router::new()
@@ -101,14 +119,15 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
 }
 
 async fn status(State(s): State<AppState>) -> Json<Value> {
-    let counts: (i64, i64, i64) = sqlx::query_as(
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM messages),
                 (SELECT COUNT(*) FROM important),
-                (SELECT COUNT(*) FROM pushes WHERE status='pending')",
+                (SELECT COUNT(*) FROM pushes WHERE status='pending'),
+                (SELECT COUNT(*) FROM sources WHERE status='pending')",
     )
     .fetch_one(&s.pool)
     .await
-    .unwrap_or((0, 0, 0));
+    .unwrap_or((0, 0, 0, 0));
 
     Json(json!({
         "ok": true,
@@ -116,9 +135,41 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "messages": counts.0,
         "important": counts.1,
         "pending_push": counts.2,
+        "pending_sources": counts.3,
         "onebot": {"small": "unknown", "big": "unknown"},
         "collectors": [],
     }))
+}
+
+async fn list_sources(State(s): State<AppState>, Query(q): Query<SourcesQuery>) -> Json<Value> {
+    let status = q.status.as_deref().and_then(SourceStatus::parse);
+    match sources::list(&s.pool, status).await {
+        Ok(items) => Json(json!({ "ok": true, "items": items })),
+        Err(e) => {
+            Json(json!({ "ok": false, "error": { "code": "INTERNAL", "message": e.to_string() } }))
+        }
+    }
+}
+
+async fn patch_source(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<SourcePatch>,
+) -> Json<Value> {
+    let Some(status) = SourceStatus::parse(&body.status) else {
+        return Json(
+            json!({ "ok": false, "error": { "code": "VALIDATION", "message": "status 非法" } }),
+        );
+    };
+    match sources::set_status(&s.pool, id, status).await {
+        Ok(true) => Json(json!({ "ok": true, "id": id, "status": status.as_str() })),
+        Ok(false) => {
+            Json(json!({ "ok": false, "error": { "code": "NOT_FOUND", "message": "来源不存在" } }))
+        }
+        Err(e) => {
+            Json(json!({ "ok": false, "error": { "code": "INTERNAL", "message": e.to_string() } }))
+        }
+    }
 }
 
 async fn onebot_ws(
@@ -140,7 +191,7 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
         }
     };
 
-    let ingest = Ingest::new(st.pool.clone());
+    let ingest = Ingest::new(st.pool.clone(), st.cfg.owner.qq.clone());
     tracing::info!(%account, %role, "OneBot 实例已连接");
 
     while let Some(Ok(msg)) = socket.recv().await {
@@ -150,7 +201,10 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                 match serde_json::from_str::<Event>(text) {
                     Ok(ev) => match ingest.handle(role, ev, text).await {
                         Ok(IngestOutcome::Stored(id)) => {
-                            tracing::debug!(id, %account, "消息已入库");
+                            tracing::debug!(id, %account, "消息已入库")
+                        }
+                        Ok(IngestOutcome::PendingSource) => {
+                            tracing::info!(%account, "发现新的消息源，等待确认");
                         }
                         Ok(other) => tracing::trace!(?other, "跳过的消息"),
                         Err(e) => tracing::warn!(error = %e, "入库失败"),

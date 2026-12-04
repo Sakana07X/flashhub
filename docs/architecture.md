@@ -156,7 +156,7 @@ trait 定义：
 
 | 阶段 | 行为 | 成本 |
 |---|---|---|
-| ingest | 幂等键 (platform, self_id, message_id)；段解析；图片落 media | 0 |
+| ingest | 来源登记（新群/新私聊先 pending）→ 幂等键 (platform, self_id, message_id) → 段解析 | 0 |
 | filter | 群白名单、关键词、@我、长度、图片体积 | 0 |
 | aggregate | 同群 3 分钟窗口合并 | 0 |
 | llm | 文本 + 图片摘要 → 结构化判定（JSON Schema 校验） | token |
@@ -208,7 +208,8 @@ score ≥ 0.6（可配）入 important 表并进入推送队列；解析失败�
     media(id, hash UNIQUE, mime, bytes, width, height, path,
           ocr_text, vision_summary, created_at)
     message_media(message_id, media_id, ordinal, PRIMARY KEY(message_id, media_id))
-    groups(id, platform, group_id, name, enabled)
+    sources(id, platform, scope, external_id, name, status,
+            last_seen_at, message_count, preview)   -- scope: group|private, status: pending|enabled|ignored
     rules(id, kind, pattern, action, priority, enabled)
     important(id, message_id, score, category, summary, action,
               deadline, notified, created_at)
