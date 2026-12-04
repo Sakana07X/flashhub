@@ -199,6 +199,11 @@ export const api = {
   important: (limit = 50) => req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`),
   pushes: (limit = 50) => req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`),
   settings: () => req('/api/settings'),
+  pushTest: (text = '') =>
+    req<{ ok: boolean; id: number }>('/api/push/test', {
+      method: 'POST',
+      body: JSON.stringify(text ? { text } : {}),
+    }),
   outbound: () =>
     req<{
       items: Array<{
