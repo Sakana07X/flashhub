@@ -21,7 +21,9 @@ pub async fn require_token(State(st): State<AppState>, req: Request, next: Next)
     if !ok {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "访问令牌无效"}})),
+            Json(
+                json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "访问令牌无效"}}),
+            ),
         )
             .into_response();
     }
@@ -38,7 +40,10 @@ pub struct MessagesQuery {
     pub limit: Option<i64>,
 }
 
-pub async fn list_messages(State(st): State<AppState>, Query(q): Query<MessagesQuery>) -> Json<Value> {
+pub async fn list_messages(
+    State(st): State<AppState>,
+    Query(q): Query<MessagesQuery>,
+) -> Json<Value> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let src = q.source.unwrap_or_default();
     let kw = q.q.unwrap_or_default();
@@ -60,7 +65,9 @@ pub async fn list_messages(State(st): State<AppState>, Query(q): Query<MessagesQ
     {
         Ok(r) => r,
         Err(e) => {
-            return Json(json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}));
+            return Json(
+                json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}),
+            );
         }
     };
     let items: Vec<Value> = rows
@@ -79,7 +86,10 @@ pub async fn list_messages(State(st): State<AppState>, Query(q): Query<MessagesQ
             })
         })
         .collect();
-    let next = items.last().and_then(|v| v.get("id")).and_then(|v| v.as_i64());
+    let next = items
+        .last()
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_i64());
     Json(json!({"ok": true, "items": items, "next_before": next}))
 }
 
@@ -88,7 +98,10 @@ pub struct LimitQuery {
     pub limit: Option<i64>,
 }
 
-pub async fn list_important(State(st): State<AppState>, Query(q): Query<LimitQuery>) -> Json<Value> {
+pub async fn list_important(
+    State(st): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Json<Value> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let rows = match sqlx::query(
         "SELECT i.id, i.message_id, i.score, i.category, i.summary, i.action, i.deadline,
@@ -102,7 +115,9 @@ pub async fn list_important(State(st): State<AppState>, Query(q): Query<LimitQue
     {
         Ok(r) => r,
         Err(e) => {
-            return Json(json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}));
+            return Json(
+                json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}),
+            );
         }
     };
     let items: Vec<Value> = rows
@@ -141,7 +156,9 @@ pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>
     {
         Ok(r) => r,
         Err(e) => {
-            return Json(json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}));
+            return Json(
+                json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}),
+            );
         }
     };
     let items: Vec<Value> = rows
@@ -221,7 +238,9 @@ pub async fn require_collector(State(st): State<AppState>, req: Request, next: N
     if got != Some(expected) {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "采集令牌无效"}})),
+            Json(
+                json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "采集令牌无效"}}),
+            ),
         )
             .into_response();
     }
@@ -257,11 +276,15 @@ pub async fn ingest(State(st): State<AppState>, Json(body): Json<IngestRequest>)
         "group" => Scope::Group,
         "private" => Scope::Private,
         _ => {
-            return Json(json!({"ok": false, "error": {"code": "VALIDATION", "message": "scope 非法"}}));
+            return Json(
+                json!({"ok": false, "error": {"code": "VALIDATION", "message": "scope 非法"}}),
+            );
         }
     };
     if body.external_id.trim().is_empty() {
-        return Json(json!({"ok": false, "error": {"code": "VALIDATION", "message": "external_id 不能为空"}}));
+        return Json(
+            json!({"ok": false, "error": {"code": "VALIDATION", "message": "external_id 不能为空"}}),
+        );
     }
     let self_id = body
         .messages
@@ -306,6 +329,8 @@ pub async fn ingest(State(st): State<AppState>, Json(body): Json<IngestRequest>)
             "pending_source": s.pending_source,
             "ignored": s.ignored,
         })),
-        Err(e) => Json(json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}})),
+        Err(e) => {
+            Json(json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}))
+        }
     }
 }

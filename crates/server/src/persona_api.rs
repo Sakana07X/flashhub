@@ -12,7 +12,10 @@ type Fail = (StatusCode, Json<Value>);
 type Res = Result<Json<Value>, Fail>;
 
 fn bad(msg: impl Into<String>) -> Fail {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg.into() })))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg.into() })),
+    )
 }
 
 fn internal(msg: impl Into<String>) -> Fail {

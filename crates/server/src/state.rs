@@ -19,6 +19,7 @@ pub struct AppState {
     pub llm: Option<Arc<LlmClient>>,
     pub push: Arc<Mutex<PushService>>,
     pub collector_token: Option<String>,
+    pub onebot: im_hub_core::onebot::api::OneBotHttp,
 }
 
 #[derive(Default)]

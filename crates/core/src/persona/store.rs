@@ -24,7 +24,9 @@ fn new_id(prefix: char) -> String {
 fn json_list(v: &Option<Vec<String>>) -> Result<Option<String>, String> {
     match v {
         None => Ok(None),
-        Some(items) => serde_json::to_string(items).map(Some).map_err(|e| e.to_string()),
+        Some(items) => serde_json::to_string(items)
+            .map(Some)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -38,7 +40,7 @@ pub async fn ensure_default(pool: &SqlitePool) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO personas
            (persona_id, name, system_prompt, begin_dialogs, tools, skills, custom_error_message, folder_id, sort_order, created_at, updated_at)
-         VALUES (?1, '', ?2, '[]', NULL, NULL, NULL, NULL, 0, ?3, ?3)
+         VALUES (?1, '默认', ?2, '[]', NULL, NULL, NULL, NULL, 0, ?3, ?3)
          ON CONFLICT (persona_id) DO NOTHING",
     )
     .bind(DEFAULT_PERSONA_ID)
@@ -58,10 +60,12 @@ pub async fn list(pool: &SqlitePool) -> anyhow::Result<Vec<Persona>> {
 }
 
 pub async fn get(pool: &SqlitePool, id: &str) -> anyhow::Result<Option<Persona>> {
-    Ok(sqlx::query_as::<_, Persona>("SELECT * FROM personas WHERE persona_id = ?1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?)
+    Ok(
+        sqlx::query_as::<_, Persona>("SELECT * FROM personas WHERE persona_id = ?1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 pub async fn create(pool: &SqlitePool, input: &PersonaInput) -> Result<Persona, String> {
@@ -232,6 +236,21 @@ pub struct PersonaBinding {
     pub created_at: i64,
 }
 
+/// 查某个作用域绑定到哪个角色卡。
+pub async fn binding_persona(
+    pool: &SqlitePool,
+    scope: &str,
+    target: &str,
+) -> anyhow::Result<Option<String>> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT persona_id FROM persona_bindings WHERE scope = ?1 AND target = ?2")
+            .bind(scope)
+            .bind(target)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(p,)| p))
+}
+
 pub async fn list_bindings(pool: &SqlitePool) -> anyhow::Result<Vec<PersonaBinding>> {
     Ok(sqlx::query_as::<_, PersonaBinding>(
         "SELECT * FROM persona_bindings ORDER BY scope ASC, target ASC",
@@ -297,7 +316,6 @@ pub fn view(p: Persona) -> super::PersonaView {
     p.into()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,8 +335,14 @@ mod tests {
             name: Some("测试".into()),
             system_prompt: "你是测试角色".into(),
             begin_dialogs: vec![
-                Dialog { role: "user".into(), content: "你好".into() },
-                Dialog { role: "assistant".into(), content: "你好呀".into() },
+                Dialog {
+                    role: "user".into(),
+                    content: "你好".into(),
+                },
+                Dialog {
+                    role: "assistant".into(),
+                    content: "你好呀".into(),
+                },
             ],
             tools: Some(vec!["search_messages".into()]),
             skills: None,
@@ -367,9 +391,15 @@ mod tests {
 
         let mut empty = input("y");
         empty.system_prompt = "   ".into();
-        assert!(create(&pool, &empty).await.unwrap_err().contains("system_prompt"));
+        assert!(create(&pool, &empty)
+            .await
+            .unwrap_err()
+            .contains("system_prompt"));
 
-        assert!(create(&pool, &input(DEFAULT_PERSONA_ID)).await.unwrap_err().contains("内置"));
+        assert!(create(&pool, &input(DEFAULT_PERSONA_ID))
+            .await
+            .unwrap_err()
+            .contains("内置"));
     }
 
     #[tokio::test]
@@ -385,12 +415,18 @@ mod tests {
         ensure_default(&pool).await.unwrap();
         create(&pool, &input("a")).await.unwrap();
         create(&pool, &input("b")).await.unwrap();
-        upsert_binding(&pool, "a", "conversation", "panel:web", 5).await.unwrap();
-        let r = upsert_binding(&pool, "b", "conversation", "panel:web", 9).await.unwrap();
+        upsert_binding(&pool, "a", "conversation", "panel:web", 5)
+            .await
+            .unwrap();
+        let r = upsert_binding(&pool, "b", "conversation", "panel:web", 9)
+            .await
+            .unwrap();
         assert_eq!(r.persona_id, "b");
         assert_eq!(r.priority, 9);
         assert_eq!(list_bindings(&pool).await.unwrap().len(), 1);
-        assert!(upsert_binding(&pool, "a", "bad-scope", "", 0).await.is_err());
+        assert!(upsert_binding(&pool, "a", "bad-scope", "", 0)
+            .await
+            .is_err());
     }
 }
 
