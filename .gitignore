@@ -1,0 +1,24 @@
+# Rust
+/target/
+**/target/
+
+# Node / 前端
+node_modules/
+dist/
+web/dist/
+src-tauri/target/
+
+# 本地临时
+.tmp/
+*.log
+.env
+
+# 运行时数据
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# 密钥
+*.key
+*.token
