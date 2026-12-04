@@ -127,13 +127,15 @@ pub trait Collector: Send + Sync {
 | M1 | OneBot 事件 → 幂等入库，双端口 | 9051e77 |
 | M2 | 来源登记 pending/enabled/ignored + 面板 API + CLI | c547249 |
 | M5 | 推送服务（合并/频控/静默/重试）+ 端到端验证 | 0ab233d |
+| M6 | 问答链路（角色卡选择/渲染、上下文、/reset、主人接管） | 117e0be |
+| CI | GitHub Actions 交叉编译 Linux musl 静态二进制 | 117e0be |
 
 待做：
 
 | 阶段 | 内容 | 依赖 |
 |---|---|---|
 | ~~P1~~ | 角色卡迁移 + CRUD + default 初始化（✅ 7ada858，19 测试通过） | — |
-| **M6** | 问答 agent + 工具调用 + 历史 | P1 |
+| **M6b** | 问答工具调用（`max_tool_rounds` 配置项已留） | M6 |
 | **Q1** | SnowLuma 后端 adapter（注入 + 管道 + 解析） | 无 |
 | **Q2** | 发送链路 + 回执 | Q1 |
 | **Q3** | 客户端 supervisor + 安装引导 | Q2 |

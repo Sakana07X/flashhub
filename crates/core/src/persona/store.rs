@@ -48,6 +48,11 @@ pub async fn ensure_default(pool: &SqlitePool) -> anyhow::Result<()> {
     .bind(ts)
     .execute(pool)
     .await?;
+    // 兼容早期版本：default 行曾以空名字写入。
+    sqlx::query("UPDATE personas SET name = '默认' WHERE persona_id = ?1 AND name = ''")
+        .bind(DEFAULT_PERSONA_ID)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
