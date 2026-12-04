@@ -47,7 +47,7 @@ function onSearch() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-3">
+  <div class="mx-auto max-w-3xl space-y-3 stagger">
     <header class="glass flex flex-wrap items-center gap-2 p-3">
       <input
         v-model="q"

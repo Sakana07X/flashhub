@@ -2,20 +2,16 @@
 import { computed } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { setToken } from './api'
+import { installViewTransitions, nav } from './nav'
 
 const route = useRoute()
 const router = useRouter()
+
+// 路由切走动 View Transitions；不支持或用户要求减少动效时自动降级
+installViewTransitions(router)
 const bare = computed(() => route.meta.bare === true)
 
-const nav = [
-  { to: '/dashboard', label: '看板', icon: '◐' },
-  { to: '/inbox', label: '消息', icon: '◧' },
-  { to: '/sources', label: '来源', icon: '◈' },
-  { to: '/personas', label: '角色', icon: '❖' },
-  { to: '/rules', label: '规则', icon: '⚑' },
-  { to: '/pushes', label: '推送', icon: '◉' },
-  { to: '/settings', label: '设置', icon: '⚙' },
-]
+// 导航表在 nav.ts，路由方向判定与桌面/移动两套导航共用同一份
 
 function logout() {
   setToken('')

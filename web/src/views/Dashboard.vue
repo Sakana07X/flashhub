@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, fmtTime, type ImportantRow, type SourceRow, type StatusResp } from '../api'
+import CountUp from '../components/CountUp.vue'
 
 const st = ref<StatusResp | null>(null)
 const important = ref<ImportantRow[]>([])
@@ -57,25 +58,25 @@ onMounted(load)
           {{ st ? `v${st.version} · ${st.llm?.enabled ? 'LLM 已启用' : 'LLM 未配置'}` : '读取中' }}
         </p>
       </div>
-      <button class="btn" :disabled="loading" @click="load">刷新</button>
+      <button class="btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
     </header>
 
     <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
 
-    <section class="grid grid-cols-2 gap-3 md:grid-cols-4">
-      <article v-for="t in tiles" :key="t.label" class="glass px-4 py-3">
+    <section class="stagger grid grid-cols-2 gap-3 md:grid-cols-4">
+      <article v-for="t in tiles" :key="t.label" class="glass lift px-4 py-3">
         <p class="text-[11px] muted">{{ t.label }}</p>
-        <p class="mt-1 text-2xl font-semibold tabular-nums">{{ t.value }}</p>
+        <p class="mt-1 text-2xl font-semibold"><CountUp :value="t.value" /></p>
         <p class="mt-0.5 text-[11px] muted">{{ t.hint }}</p>
       </article>
     </section>
 
     <section class="glass px-4 py-4">
       <h2 class="text-[13px] font-medium">处理管道</h2>
-      <dl class="mt-3 grid grid-cols-2 gap-x-6 gap-y-2 md:grid-cols-4">
+      <dl class="stagger mt-3 grid grid-cols-2 gap-x-6 gap-y-2 md:grid-cols-4">
         <div v-for="p in pipeline" :key="p.k" class="flex items-baseline justify-between gap-2">
           <dt class="text-[12px] muted">{{ p.k }}</dt>
-          <dd class="text-sm tabular-nums">{{ p.v }}</dd>
+          <dd class="text-sm tabular-nums"><CountUp :value="p.v" :duration="260" /></dd>
         </div>
       </dl>
     </section>
@@ -88,15 +89,17 @@ onMounted(load)
       <p v-if="!important.length" class="glass px-4 py-6 text-center text-[13px] muted">
         还没有判定为重要的消息
       </p>
-      <article v-for="m in important" :key="m.id" class="glass px-4 py-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="badge badge-ok">重要</span>
-          <span class="text-sm font-medium">{{ m.group_name || m.group_id }}</span>
-          <span class="ml-auto text-[11px] muted">{{ fmtTime(m.ts) }}</span>
-        </div>
-        <p class="mt-1.5 text-[13px] leading-relaxed">{{ m.summary }}</p>
-        <p v-if="m.deadline" class="mt-1 text-[11px]" style="color: #fbbf24">截止 {{ m.deadline }}</p>
-      </article>
+      <div class="stagger space-y-2">
+        <article v-for="m in important" :key="m.id" class="glass lift px-4 py-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="badge badge-ok">重要</span>
+            <span class="text-sm font-medium">{{ m.group_name || m.group_id }}</span>
+            <span class="ml-auto text-[11px] muted">{{ fmtTime(m.ts) }}</span>
+          </div>
+          <p class="mt-1.5 text-[13px] leading-relaxed">{{ m.summary }}</p>
+          <p v-if="m.deadline" class="mt-1 text-[11px]" style="color: #fbbf24">截止 {{ m.deadline }}</p>
+        </article>
+      </div>
     </section>
 
     <section v-if="pending.length" class="space-y-2">
@@ -106,15 +109,17 @@ onMounted(load)
         </h2>
         <RouterLink to="/sources" class="text-[12px] muted">去处理</RouterLink>
       </div>
-      <article v-for="s in pending.slice(0, 4)" :key="s.id" class="glass px-4 py-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="badge">{{ s.platform === 'qq' ? 'QQ' : '微信' }}</span>
-          <span class="text-sm font-medium">{{ s.name || s.external_id }}</span>
-          <span class="badge">{{ s.scope === 'group' ? '群' : '私聊' }}</span>
-          <span class="ml-auto text-[11px] muted">{{ fmtTime(s.last_seen_at) }}</span>
-        </div>
-        <p v-if="s.preview" class="mt-1 truncate text-[12px] muted">{{ s.preview }}</p>
-      </article>
+      <div class="stagger space-y-2">
+        <article v-for="s in pending.slice(0, 4)" :key="s.id" class="glass lift px-4 py-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="badge">{{ s.platform === 'qq' ? 'QQ' : '微信' }}</span>
+            <span class="text-sm font-medium">{{ s.name || s.external_id }}</span>
+            <span class="badge">{{ s.scope === 'group' ? '群' : '私聊' }}</span>
+            <span class="ml-auto text-[11px] muted">{{ fmtTime(s.last_seen_at) }}</span>
+          </div>
+          <p v-if="s.preview" class="mt-1 truncate text-[12px] muted">{{ s.preview }}</p>
+        </article>
+      </div>
     </section>
   </div>
 </template>
