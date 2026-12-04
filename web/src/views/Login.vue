@@ -17,11 +17,6 @@ const themeLabel = computed(
   () => ({ system: '跟随系统', light: '浅色', dark: '深色' })[theme.value],
 )
 function cycleTheme() {
-  try {
-    navigator.vibrate?.(8)
-  } catch {
-    /* 桌面或不支持振动的浏览器忽略 */
-  }
   theme.value = THEMES[(THEMES.indexOf(theme.value) + 1) % THEMES.length]
   applyTheme(theme.value)
 }
