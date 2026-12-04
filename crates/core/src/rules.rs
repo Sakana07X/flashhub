@@ -42,6 +42,25 @@ pub async fn list_all(pool: &SqlitePool) -> anyhow::Result<Vec<Rule>> {
     Ok(rows)
 }
 
+/// 新建规则前的校验：类型合法、pattern 非空、正则能编译、min_length 是整数。
+pub fn validate(kind: &str, pattern: &str) -> Result<(), String> {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return Err("pattern 不能为空".into());
+    }
+    match kind {
+        "keyword" | "mention" | "regex" | "min_length" => {}
+        other => return Err(format!("未知规则类型: {other}")),
+    }
+    if kind == "regex" && regex::Regex::new(p).is_err() {
+        return Err("正则无法编译".into());
+    }
+    if kind == "min_length" && p.parse::<usize>().is_err() {
+        return Err("min_length 的 pattern 必须是整数".into());
+    }
+    Ok(())
+}
+
 pub async fn add(
     pool: &SqlitePool,
     kind: &str,

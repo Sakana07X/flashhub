@@ -1,5 +1,6 @@
 mod api;
 mod persona_api;
+mod rule_api;
 mod state;
 
 use crate::state::{AppState, Stats};
@@ -128,6 +129,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/important", get(api::list_important))
         .route("/api/pushes", get(api::list_pushes))
         .route("/api/settings", get(api::get_settings))
+        .route("/api/rules", get(rule_api::list).post(rule_api::create))
+        .route(
+            "/api/rules/{id}",
+            patch(rule_api::update).delete(rule_api::remove),
+        )
         .route(
             "/api/personas",
             get(persona_api::list_personas).post(persona_api::create_persona),
