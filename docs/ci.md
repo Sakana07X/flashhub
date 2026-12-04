@@ -33,7 +33,7 @@ Release 附件：`flash-hub-<version>-linux-musl-x86_64.tar.gz`、`flash-hub-<ve
 
 ## 主分支保护（已启用 ruleset）
 
-仓库于 2026-12-05 转为公开，免费计划下可用带 ruleset 的分支保护（私有仓库该功能需要 Pro，API 会返回 403）。现网生效的是 ruleset `main protection`（id `28764854`，target 为 `~DEFAULT_BRANCH`）：
+仓库于 2026-12-05 转为公开，免费计划下可用带 ruleset 的分支保护（私有仓库该功能需要 Pro，API 会返回 403）。现网生效的是 ruleset `main protection`（id `28766710`，target 为 `~DEFAULT_BRANCH`）：
 
 - 禁止删除分支、禁止非快进推送、要求线性历史（squash / rebase）。
 - 所有改动必须经 PR，且评审线程需全部 resolved。
