@@ -146,7 +146,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-4">
+  <div class="mx-auto max-w-3xl space-y-4 stagger">
     <header class="flex items-end justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">角色卡</h1>
@@ -248,7 +248,7 @@ onMounted(load)
 
     <section class="space-y-2">
       <h2 class="px-1 text-[12px] font-medium">角色卡 · {{ personas.length }}</h2>
-      <article v-for="p in personas" :key="p.persona_id" class="glass px-4 py-3">
+      <article v-for="p in personas" :key="p.persona_id" class="glass lift px-4 py-3">
         <div class="flex flex-wrap items-center gap-2">
           <span class="text-sm font-medium">{{ p.name || p.persona_id }}</span>
           <span v-if="p.persona_id === 'default'" class="badge">内置</span>
