@@ -216,6 +216,11 @@ export const api = {
         created_at: number
       }>
     }>('/api/outbound'),
+  testPush: (text?: string) =>
+    req<{ id: number }>('/api/push/test', {
+      method: 'POST',
+      body: JSON.stringify(text ? { text } : {}),
+    }),
   saveSettings: (body: SettingsPatch) =>
     req<{ saved: string[]; warning?: string | null; editable: Record<string, string> }>('/api/settings', {
       method: 'PUT',
