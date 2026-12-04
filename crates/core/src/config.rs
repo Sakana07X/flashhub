@@ -190,23 +190,63 @@ impl Config {
     }
 }
 
-fn default_bind() -> String { "127.0.0.1:8080".into() }
-fn default_ws_bind() -> String { "127.0.0.1:6199".into() }
-fn default_data_dir() -> PathBuf { PathBuf::from("/var/lib/im-hub/data") }
-fn default_media_dir() -> PathBuf { PathBuf::from("/var/lib/im-hub/media") }
-fn default_collector_token_file() -> PathBuf { PathBuf::from("/etc/im-hub/collector.token") }
-fn default_role() -> String { "readonly".into() }
-fn default_max_batch() -> usize { 200 }
-fn default_min_length() -> usize { 8 }
-fn default_min_image_bytes() -> u64 { 20 * 1024 }
-fn default_llm_timeout() -> u64 { 60_000 }
-fn default_vision_mode() -> String { "fallback".into() }
-fn default_max_edge() -> u32 { 1024 }
-fn default_jpeg_quality() -> u8 { 80 }
-fn default_max_image_bytes() -> usize { 512_000 }
-fn default_merge_window() -> u64 { 30 }
-fn default_max_per_minute() -> u32 { 6 }
-fn default_threshold() -> f32 { 0.6 }
-fn default_context_rounds() -> usize { 10 }
-fn default_max_tool_rounds() -> usize { 3 }
-fn default_tool_timeout() -> u64 { 5_000 }
+fn default_bind() -> String {
+    "127.0.0.1:8080".into()
+}
+fn default_ws_bind() -> String {
+    "127.0.0.1:6199".into()
+}
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("/var/lib/im-hub/data")
+}
+fn default_media_dir() -> PathBuf {
+    PathBuf::from("/var/lib/im-hub/media")
+}
+fn default_collector_token_file() -> PathBuf {
+    PathBuf::from("/etc/im-hub/collector.token")
+}
+fn default_role() -> String {
+    "readonly".into()
+}
+fn default_max_batch() -> usize {
+    200
+}
+fn default_min_length() -> usize {
+    8
+}
+fn default_min_image_bytes() -> u64 {
+    20 * 1024
+}
+fn default_llm_timeout() -> u64 {
+    60_000
+}
+fn default_vision_mode() -> String {
+    "fallback".into()
+}
+fn default_max_edge() -> u32 {
+    1024
+}
+fn default_jpeg_quality() -> u8 {
+    80
+}
+fn default_max_image_bytes() -> usize {
+    512_000
+}
+fn default_merge_window() -> u64 {
+    30
+}
+fn default_max_per_minute() -> u32 {
+    6
+}
+fn default_threshold() -> f32 {
+    0.6
+}
+fn default_context_rounds() -> usize {
+    10
+}
+fn default_max_tool_rounds() -> usize {
+    3
+}
+fn default_tool_timeout() -> u64 {
+    5_000
+}
