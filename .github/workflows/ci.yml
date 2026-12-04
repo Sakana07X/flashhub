@@ -22,7 +22,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -36,7 +36,7 @@ jobs:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -53,7 +53,7 @@ jobs:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -64,8 +64,8 @@ jobs:
     name: web build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -76,7 +76,7 @@ jobs:
       - name: build（vue-tsc + vite）
         working-directory: web
         run: npm run build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: web-dist
           path: web/dist
@@ -85,13 +85,22 @@ jobs:
   audit:
     name: cargo audit（仅提示）
     runs-on: ubuntu-24.04
-    continue-on-error: true
     permissions:
       contents: read
-      issues: write
-      checks: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2.0.0
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      # RUSTSEC-2023-0071（rsa 的 Marvin 时序）只出现在桌面端 Tauri 依赖链，服务端/relay 不加载该代码路径。
+      - name: 扫描已知漏洞
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo audit --ignore RUSTSEC-2023-0071 2>&1 | tee audit.log
+          {
+            echo "### cargo audit"
+            echo '```'
+            tail -40 audit.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
