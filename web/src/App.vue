@@ -88,24 +88,24 @@ function logout() {
       </aside>
 
       <!-- 内容区 -->
-      <main class="min-w-0 flex-1 px-4 pt-4 pb-24 md:pb-6 md:pr-6">
+      <main class="min-w-0 flex-1 px-4 pt-4 pb-28 md:pb-6 md:pr-6">
         <RouterView />
       </main>
 
       <!-- 移动底部导航 -->
       <nav
-        class="glass fixed inset-x-2 z-20 flex items-stretch gap-0.5 rounded-2xl px-1 py-1.5 md:hidden"
+        class="glass fixed inset-x-2 z-20 flex items-center justify-around rounded-2xl px-1 py-1.5 md:hidden"
         style="bottom: max(8px, env(safe-area-inset-bottom))"
       >
         <RouterLink
           v-for="item in nav"
           :key="item.to"
           :to="item.to"
-          class="flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-xl px-0.5 py-1 text-[10px] leading-tight muted"
+          class="flex shrink-0 flex-col items-center gap-1 rounded-xl px-1.5 py-1 text-[10.5px] leading-none muted"
           active-class="nav-active"
         >
           <component :is="item.icon" class="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
-          <span>{{ item.label }}</span>
+          <span class="whitespace-nowrap">{{ item.label }}</span>
         </RouterLink>
       </nav>
     </div>
