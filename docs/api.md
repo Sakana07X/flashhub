@@ -189,6 +189,35 @@ status：pending / sent / failed
 
 与 QQ 私聊共用同一套工具与会话体系，区别只是 conv_key 为 panel:web。
 
+### 2.11 角色卡
+
+    GET    /api/personas
+    200 {"items":[{"persona_id":"default","name":"","system_prompt":"You are a helpful and friendly assistant.",
+                   "begin_dialogs":[],"tools":null,"skills":null,"custom_error_message":null,
+                   "folder_id":null,"sort_order":0,"created_at":1764800000,"updated_at":1764800000}]}
+
+    POST   /api/personas
+    {"persona_id":"lab-ta","name":"实验室助教","system_prompt":"你是实验室助教……",
+     "begin_dialogs":[{"role":"user","content":"今天有什么安排"},
+                      {"role":"assistant","content":"我看看群里"}],
+     "tools":["search_messages"],"sort_order":10}
+
+    PATCH  /api/personas/:persona_id      # 全量覆盖，字段同 POST
+    DELETE /api/personas/:persona_id      # default 不可删
+
+    GET    /api/persona-folders
+    POST   /api/persona-folders           {"name":"实验室","parent_id":null,"description":"..."}
+    DELETE /api/persona-folders/:folder_id
+
+    GET    /api/persona-bindings
+    POST   /api/persona-bindings          {"persona_id":"lab-ta","scope":"conversation","target":"panel:web","priority":10}
+    DELETE /api/persona-bindings/:id
+
+- begin_dialogs 必须偶数条，role 依次为 user / assistant
+- tools、skills 三态：字段缺省=全部工具，[]=禁用，列表=白名单
+- scope：global / platform / account / conversation，优先级依次递增；同一 (scope,target) 只有一条，重复 POST 即覆盖
+- created_at / updated_at 为 Unix 秒
+
 ## 三、错误码
 
 | code | HTTP | 含义 |

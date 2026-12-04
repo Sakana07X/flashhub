@@ -6,6 +6,7 @@
 node_modules/
 dist/
 web/dist/
+*.tsbuildinfo
 src-tauri/target/
 
 # 本地临时

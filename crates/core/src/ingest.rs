@@ -165,3 +165,82 @@ pub fn normalize(ev: &MessageEvent) -> Option<Message> {
         db_id: None,
     })
 }
+
+/// 采集器批量入站统计。
+#[derive(Debug, Default, Clone)]
+pub struct BatchStats {
+    pub accepted: usize,
+    pub duplicated: usize,
+    pub pending_source: bool,
+    pub ignored: bool,
+}
+
+/// 通用采集器入口：先登记来源，enabled 才落库。
+pub async fn ingest_batch(
+    pool: &SqlitePool,
+    platform: &str,
+    scope: Scope,
+    external_id: &str,
+    name: Option<&str>,
+    messages: &[Message],
+) -> anyhow::Result<BatchStats> {
+    let mut stats = BatchStats::default();
+    if messages.is_empty() {
+        return Ok(stats);
+    }
+    let preview: String = messages
+        .last()
+        .map(|m| m.text.chars().take(120).collect())
+        .unwrap_or_default();
+    let ts = messages.last().map(|m| m.ts).unwrap_or(0);
+    let status = sources::touch(
+        pool,
+        &SourceTouch {
+            platform,
+            scope,
+            external_id,
+            name,
+            preview: Some(&preview),
+            ts,
+        },
+    )
+    .await?;
+    match status {
+        SourceStatus::Ignored => {
+            stats.ignored = true;
+            return Ok(stats);
+        }
+        SourceStatus::Pending => {
+            stats.pending_source = true;
+            return Ok(stats);
+        }
+        SourceStatus::Enabled => {}
+    }
+    for m in messages {
+        let raw = serde_json::to_string(m).unwrap_or_default();
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO messages
+             (platform, self_id, group_id, group_name, sender_id, sender_name,
+              message_id, text, ts, raw)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .bind(platform)
+        .bind(&m.self_id)
+        .bind(&m.group_id)
+        .bind(&m.group_name)
+        .bind(&m.sender_id)
+        .bind(&m.sender_name)
+        .bind(&m.message_id)
+        .bind(&m.text)
+        .bind(m.ts)
+        .bind(raw)
+        .execute(pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            stats.duplicated += 1;
+        } else {
+            stats.accepted += 1;
+        }
+    }
+    Ok(stats)
+}
