@@ -1,6 +1,8 @@
 mod api;
 mod persona_api;
+mod hotcfg;
 mod rule_api;
+mod settings_api;
 mod state;
 
 use crate::state::{AppState, Stats};
@@ -83,14 +85,21 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    let overrides = im_hub_core::runtime::load(&pool).await.unwrap_or_default();
+    let report = hotcfg::build(&cfg, &overrides);
+    if let Some(err) = &report.error {
+        tracing::warn!(%err, "运行时配置有问题");
+    }
+    let hot_cfg = report.cfg;
+
     let onebot_http = OneBotHttp::new(
         &cfg.onebot.small.http,
         cfg.onebot.small.access_token.clone(),
     )?;
     let pusher = PushService::new(
         pool.clone(),
-        cfg.push.clone(),
-        cfg.owner.qq.clone(),
+        hot_cfg.push.clone(),
+        hot_cfg.owner_qq.clone(),
         onebot_http.clone(),
     );
     tracing::info!(
@@ -109,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
         stats: Arc::new(Mutex::new(Stats::default())),
         llm,
         push: Arc::new(Mutex::new(pusher)),
+        hot: Arc::new(RwLock::new(Arc::new(hot_cfg))),
         onebot: onebot_http.clone(),
         collector_token: std::fs::read_to_string(&collector_token_path)
             .ok()
@@ -128,7 +138,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/messages", get(api::list_messages))
         .route("/api/important", get(api::list_important))
         .route("/api/pushes", get(api::list_pushes))
-        .route("/api/settings", get(api::get_settings))
+        .route("/api/settings", get(api::get_settings).put(settings_api::put_settings))
         .route("/api/rules", get(rule_api::list).post(rule_api::create))
         .route(
             "/api/rules/{id}",
@@ -216,7 +226,7 @@ fn spawn_batch_flush(state: AppState) {
             };
             for batch in batches {
                 state.stats.lock().await.batches += 1;
-                let Some(llm) = state.llm.clone() else {
+                let Some(llm) = state.snapshot().await.llm.clone() else {
                     tracing::info!(
                         group = %batch.group_id,
                         count = batch.messages.len(),
@@ -228,7 +238,7 @@ fn spawn_batch_flush(state: AppState) {
                 let pool = state.pool.clone();
                 let stats = state.stats.clone();
                 let push_for_judge = state.push.clone();
-                let threshold = state.cfg.push.important_threshold;
+                let threshold = state.snapshot().await.push.important_threshold;
                 tokio::spawn(async move {
                     match im_hub_core::llm::judge(&llm, &batch).await {
                         Ok(j) => {
@@ -337,8 +347,8 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
         "ok": true,
         "version": im_hub_core::VERSION,
         "uptime_s": s.started_at.elapsed().as_secs(),
-        "owner_configured": !s.cfg.owner.qq.is_empty(),
-        "llm_enabled": s.llm.is_some(),
+        "owner_configured": !s.snapshot().await.owner_qq.is_empty(),
+        "llm_enabled": s.snapshot().await.llm.is_some(),
     }))
 }
 
@@ -366,7 +376,7 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "pending_sources": counts.3,
         "filter": { "passed": st.passed, "rejected": st.rejected },
         "aggregate": { "pending_windows": pending, "batches": st.batches },
-        "llm": { "enabled": s.llm.is_some(), "judged": st.judged, "important": st.important, "failed": st.judge_failed },
+        "llm": { "enabled": s.snapshot().await.llm.is_some(), "judged": st.judged, "important": st.important, "failed": st.judge_failed },
         "rules": rules,
         "onebot": {"small": "unknown", "big": "unknown"},
         "collectors": [],
@@ -423,7 +433,7 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
         }
     };
 
-    let ingest = Ingest::new(st.pool.clone(), st.cfg.owner.qq.clone());
+    let ingest = Ingest::new(st.pool.clone(), st.snapshot().await.owner_qq.clone());
     tracing::info!(%account, %role, "OneBot 实例已连接");
 
     while let Some(Ok(msg)) = socket.recv().await {
@@ -432,11 +442,11 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                 let text = t.as_str();
                 match serde_json::from_str::<Event>(text) {
                     Ok(ev) => {
-                        if let Some(q) = im_hub_core::qa::pick(&ev, role, &st.cfg.owner.qq) {
+                        if let Some(q) = im_hub_core::qa::pick(&ev, role, &st.snapshot().await.owner_qq) {
                             let pool = st.pool.clone();
-                            let llm = st.llm.clone();
+                            let llm = st.snapshot().await.llm.clone();
                             let onebot = st.onebot.clone();
-                            let qa_cfg = st.cfg.qa.clone();
+                            let qa_cfg = st.snapshot().await.qa.clone();
                             tokio::spawn(async move {
                                 let Some(llm) = llm else {
                                     let _ = im_hub_core::qa::send_text(
@@ -470,7 +480,7 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                             Ok(IngestOutcome::Stored { id, message }) => {
                                 let decision = {
                                     let rs = st.rules.read().await;
-                                    evaluate(&message, &st.cfg.filter, &rs)
+                                    evaluate(&message, &st.snapshot().await.filter, &rs)
                                 };
                                 match decision {
                                     Decision::Pass { reason } => {

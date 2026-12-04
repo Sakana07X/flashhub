@@ -11,6 +11,7 @@ pub mod persona;
 pub mod push;
 pub mod qa;
 pub mod rules;
+pub mod runtime;
 pub mod sources;
 pub mod store;
 

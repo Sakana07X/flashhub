@@ -1,0 +1,158 @@
+//! 设置写接口：PUT /api/settings。
+
+use crate::hotcfg;
+use crate::state::AppState;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use im_hub_core::runtime as rt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+type Fail = (StatusCode, Json<Value>);
+type Res = Result<Json<Value>, Fail>;
+
+fn bad(msg: impl Into<String>) -> Fail {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "ok": false, "error": { "code": "VALIDATION", "message": msg.into() } })),
+    )
+}
+
+fn internal(msg: impl Into<String>) -> Fail {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "ok": false, "error": { "code": "INTERNAL", "message": msg.into() } })),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SettingsPatch {
+    pub owner_qq: Option<String>,
+    pub llm_base_url: Option<String>,
+    pub llm_text_model: Option<String>,
+    pub llm_vision_model: Option<String>,
+    pub llm_api_key: Option<String>,
+    pub push_max_per_minute: Option<u32>,
+    pub push_quiet_hours: Option<Vec<String>>,
+    pub push_important_threshold: Option<f32>,
+    pub filter_min_length: Option<usize>,
+    pub filter_keywords: Option<Vec<String>>,
+}
+
+pub async fn put_settings(
+    State(st): State<AppState>,
+    Json(p): Json<SettingsPatch>,
+) -> Res {
+    let mut kv = BTreeMap::new();
+
+    if let Some(v) = p.owner_qq {
+        let v = v.trim().to_string();
+        if !v.is_empty() && (v.len() < 5 || v.len() > 12 || !v.chars().all(|c| c.is_ascii_digit())) {
+            return Err(bad("主人 QQ 必须是 5-12 位数字，留空表示清除"));
+        }
+        kv.insert(rt::OWNER_QQ.to_string(), v);
+    }
+
+    if let Some(v) = p.llm_base_url {
+        let v = v.trim().trim_end_matches('/').to_string();
+        if !v.is_empty() && !(v.starts_with("http://") || v.starts_with("https://")) {
+            return Err(bad("模型地址必须以 http:// 或 https:// 开头"));
+        }
+        kv.insert(rt::LLM_BASE_URL.to_string(), v);
+    }
+
+    if let Some(v) = p.llm_text_model {
+        kv.insert(rt::LLM_TEXT_MODEL.to_string(), v.trim().to_string());
+    }
+
+    if let Some(v) = p.llm_vision_model {
+        kv.insert(rt::LLM_VISION_MODEL.to_string(), v.trim().to_string());
+    }
+
+    if let Some(v) = p.llm_api_key {
+        kv.insert(rt::LLM_API_KEY.to_string(), v.trim().to_string());
+    }
+
+    if let Some(v) = p.push_max_per_minute {
+        if v == 0 || v > 60 {
+            return Err(bad("每分钟推送上限需在 1-60 之间"));
+        }
+        kv.insert(rt::PUSH_MAX_PER_MINUTE.to_string(), v.to_string());
+    }
+
+    if let Some(v) = p.push_quiet_hours {
+        for w in &v {
+            let ok = w
+                .split_once('-')
+                .map(|(a, b)| is_hhmm(a) && is_hhmm(b))
+                .unwrap_or(false);
+            if !ok {
+                return Err(bad(format!("静默时段格式应为 HH:MM-HH:MM，收到：{w}")));
+            }
+        }
+        kv.insert(rt::PUSH_QUIET_HOURS.to_string(), v.join(","));
+    }
+
+    if let Some(v) = p.push_important_threshold {
+        if !(0.0..=1.0).contains(&v) {
+            return Err(bad("重要阈值需在 0-1 之间"));
+        }
+        kv.insert(rt::PUSH_THRESHOLD.to_string(), format!("{v:.2}"));
+    }
+
+    if let Some(v) = p.filter_min_length {
+        if v > 2000 {
+            return Err(bad("最短长度不能超过 2000"));
+        }
+        kv.insert(rt::FILTER_MIN_LENGTH.to_string(), v.to_string());
+    }
+
+    if let Some(v) = p.filter_keywords {
+        kv.insert(
+            rt::FILTER_KEYWORDS.to_string(),
+            v.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+
+    if kv.is_empty() {
+        return Err(bad("没有需要修改的字段"));
+    }
+
+    rt::put(&st.pool, &kv).await.map_err(|e| internal(e.to_string()))?;
+
+    let overrides = rt::load(&st.pool).await.map_err(|e| internal(e.to_string()))?;
+    let report = hotcfg::build(&st.cfg, &overrides);
+    let warning = report.error.clone();
+    let hot = report.cfg;
+    let push_cfg = hot.push.clone();
+    let owner = hot.owner_qq.clone();
+    st.set_hot(hot).await;
+    st.push.lock().await.set_runtime(push_cfg, owner);
+
+    Ok(Json(json!({
+        "ok": true,
+        "saved": kv.keys().cloned().collect::<Vec<_>>(),
+        "warning": warning,
+        "editable": st.snapshot().await.overrides,
+    })))
+}
+
+fn is_hhmm(s: &str) -> bool {
+    let s = s.trim();
+    let Some((h, m)) = s.split_once(':') else {
+        return false;
+    };
+    if h.len() != 2 || m.len() != 2 {
+        return false;
+    }
+    match (h.parse::<u32>(), m.parse::<u32>()) {
+        (Ok(h), Ok(m)) => h < 24 && m < 60,
+        _ => false,
+    }
+}

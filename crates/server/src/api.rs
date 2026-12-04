@@ -180,26 +180,29 @@ pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>
 }
 
 pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
+    let hot = st.snapshot().await;
     Json(json!({
         "ok": true,
-        "owner_qq": mask(&st.cfg.owner.qq),
+        "owner_qq": mask(&hot.owner_qq),
+        "editable": hot.overrides,
+        "api_key_set": hot.api_key_set,
         "llm": {
-            "base_url": st.cfg.llm.base_url,
-            "text_model": st.cfg.llm.text_model,
-            "vision_model": st.cfg.llm.vision_model,
-            "enabled": st.llm.is_some(),
+            "base_url": hot.llm_base_url,
+            "text_model": hot.llm_text_model,
+            "vision_model": hot.llm_vision_model,
+            "enabled": hot.llm.is_some(),
         },
         "vision": { "mode": st.cfg.vision.mode, "max_edge_px": st.cfg.vision.max_edge_px },
         "push": {
-            "quiet_hours": st.cfg.push.quiet_hours,
-            "max_per_minute": st.cfg.push.max_per_minute,
-            "important_threshold": (st.cfg.push.important_threshold as f64 * 100.0).round() / 100.0,
-            "merge_window_sec": st.cfg.push.merge_window_sec,
+            "quiet_hours": hot.push.quiet_hours,
+            "max_per_minute": hot.push.max_per_minute,
+            "important_threshold": (hot.push.important_threshold as f64 * 100.0).round() / 100.0,
+            "merge_window_sec": hot.push.merge_window_sec,
         },
         "filter": {
-            "min_length": st.cfg.filter.min_length,
-            "keywords": st.cfg.filter.keywords,
-            "group_allow": st.cfg.filter.group_allow,
+            "min_length": hot.filter.min_length,
+            "keywords": hot.filter.keywords,
+            "group_allow": hot.filter.group_allow,
         },
         "onebot": {
             "ws_bind": st.cfg.onebot.ws_bind,
