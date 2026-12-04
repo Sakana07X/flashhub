@@ -106,6 +106,22 @@ export interface BindingRow {
   priority: number
 }
 
+export interface RuleRow {
+  id: number
+  kind: string
+  pattern: string
+  action: string
+  priority: number
+  enabled: number
+}
+
+export interface RuleInput {
+  kind: string
+  pattern: string
+  action: string
+  priority: number
+}
+
 export interface MessageRow {
   id: number
   platform: string
@@ -170,6 +186,13 @@ export const api = {
   important: (limit = 50) => req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`),
   pushes: (limit = 50) => req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`),
   settings: () => req('/api/settings'),
+  rules: () => req<{ items: RuleRow[] }>('/api/rules'),
+  addRule: (body: RuleInput) =>
+    req<{ id: number }>('/api/rules', { method: 'POST', body: JSON.stringify(body) }),
+  setRule: (id: number, enabled: boolean) =>
+    req(`/api/rules/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+  removeRule: (id: number) =>
+    req<{ deleted: boolean }>(`/api/rules/${id}`, { method: 'DELETE' }),
   personas: () => req<{ items: PersonaRow[] }>('/api/personas'),
   createPersona: (body: PersonaInput) =>
     req<PersonaRow>('/api/personas', { method: 'POST', body: JSON.stringify(body) }),

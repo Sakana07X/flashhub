@@ -8,6 +8,7 @@ const routes = [
   { path: '/pushes', component: () => import('./views/Pushes.vue') },
   { path: '/dashboard', component: () => import('./views/Dashboard.vue') },
   { path: '/personas', component: () => import('./views/Personas.vue') },
+  { path: '/rules', component: () => import('./views/Rules.vue') },
   { path: '/settings', component: () => import('./views/Settings.vue') },
 ]
 

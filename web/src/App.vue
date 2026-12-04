@@ -12,6 +12,7 @@ const nav = [
   { to: '/inbox', label: '消息', icon: '◧' },
   { to: '/sources', label: '来源', icon: '◈' },
   { to: '/personas', label: '角色', icon: '❖' },
+  { to: '/rules', label: '规则', icon: '⚑' },
   { to: '/pushes', label: '推送', icon: '◉' },
   { to: '/settings', label: '设置', icon: '⚙' },
 ]
