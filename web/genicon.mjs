@@ -1,39 +1,25 @@
-// im-hub 品牌标识：一个气泡里三条来自不同渠道的消息，只有一条是实的。
-// 语义 = 多来源汇入一处，筛完只留重要的；形态只有一个容器 + 三条负形，16px 仍可辨。
-// 界面内的功能图标一律用 lucide，不在这里画。
-import { writeFileSync, mkdirSync } from 'node:fs'
+// im-hub 品牌标识：一束光柱从右上角穿入，三条断开的环套在柱身上。
+// 源图由生图模型产出，落在 docs/logo/icon-source.png（1024 见方、圆角外透明），
+// 本脚本只做尺寸派生与打包，不再手绘几何——保证仓库里图标和最终成图完全一致。
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs'
 import { Resvg } from '@resvg/resvg-js'
 import pngToIco from 'png-to-ico'
 
-const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs>
-    <radialGradient id="glow" cx="0.22" cy="0.12" r="0.95">
-      <stop offset="0" stop-color="#7C6CFF" stop-opacity="0.22"/>
-      <stop offset="1" stop-color="#7C6CFF" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="228" y1="244" x2="796" y2="772">
-      <stop offset="0" stop-color="#9A86FF"/>
-      <stop offset="0.5" stop-color="#5B8BF5"/>
-      <stop offset="1" stop-color="#22D3EE"/>
-    </linearGradient>
-  </defs>
+// 圆角半径：原图四角自带黑色三角底，取小于它的半径把它整块裁掉，得到透明圆角
+const RADIUS = 205
+const SOURCE = '../docs/logo/icon-source.png'
 
-  <rect width="1024" height="1024" rx="228" fill="#14161F"/>
-  <rect width="1024" height="1024" rx="228" fill="url(#glow)"/>
-
-  <g fill="url(#g)">
-    <rect x="228" y="244" width="568" height="528" rx="126"/>
-    <path d="M300 706 L300 848 L428 734 Z"/>
-  </g>
-
-  <g fill="#FFFFFF">
-    <rect x="312" y="348" width="400" height="76" rx="38" opacity="0.40"/>
-    <rect x="312" y="450" width="332" height="76" rx="38" opacity="0.66"/>
-    <rect x="312" y="552" width="262" height="76" rx="38"/>
-  </g>
+function shell(b64, size, clip) {
+  const r = (RADIUS * size) / 1024
+  const mask = clip
+    ? `<defs><clipPath id="card"><rect width="${size}" height="${size}" rx="${r}" ry="${r}"/></clipPath></defs><g clip-path="url(#card)">`
+    : '<g>'
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
+  ${mask}<image x="0" y="0" width="${size}" height="${size}" preserveAspectRatio="xMidYMid slice" xlink:href="data:image/png;base64,${b64}"/></g>
 </svg>`
+}
 
-function render(size) {
+function render(svg, size) {
   return new Resvg(svg, { fitTo: { mode: 'width', value: size }, background: undefined }).render().asPng()
 }
 
@@ -42,21 +28,32 @@ mkdirSync('../crates/desktop/icons', { recursive: true })
 mkdirSync('../docs/logo', { recursive: true })
 mkdirSync('.tmp', { recursive: true })
 
-writeFileSync('../docs/logo/im-hub.svg', svg)
-writeFileSync('../docs/logo/im-hub-1024.png', render(1024))
-writeFileSync('../docs/logo/im-hub-512.png', render(512))
-
-for (const [size, out] of Object.entries({ 512: 'public/icon-512.png', 192: 'public/icon-192.png', 180: 'public/apple-touch-icon.png' })) {
-  writeFileSync(out, render(Number(size)))
+// 首次运行：把原始成图裁成 1024 圆角透明版并入库；之后直接复用它
+if (!existsSync(SOURCE)) {
+  const raw = readFileSync('../.tmp/gen/icon-raw.png').toString('base64')
+  writeFileSync(SOURCE, render(shell(raw, 1024, true), 1024))
+  console.log('icon-source.png created from .tmp/gen/icon-raw.png')
 }
-writeFileSync('../crates/desktop/icons/icon.png', render(512))
 
+const source = readFileSync(SOURCE).toString('base64')
+const at = (size) => render(shell(source, size, false), size)
+
+writeFileSync('../docs/logo/im-hub.svg', shell(at(256).toString('base64'), 256, false))
+writeFileSync('../docs/logo/im-hub-1024.png', at(1024))
+writeFileSync('../docs/logo/im-hub-512.png', at(512))
+
+writeFileSync('public/icon-512.png', at(512))
+writeFileSync('public/icon-192.png', at(192))
+writeFileSync('public/apple-touch-icon.png', at(180))
+
+writeFileSync('../crates/desktop/icons/icon.png', at(512))
 const ico = await pngToIco(
   [256, 128, 64, 48, 32, 16].map((s) => {
     const p = `.tmp/imhub-${s}.png`
-    writeFileSync(p, render(s))
+    writeFileSync(p, at(s))
     return p
   }),
 )
 writeFileSync('../crates/desktop/icons/icon.ico', ico)
-console.log('identity rendered')
+
+console.log('identity rendered from artwork')
