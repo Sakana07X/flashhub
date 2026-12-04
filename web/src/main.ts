@@ -21,6 +21,16 @@ installTheme()
 
 createApp(App).use(router).mount('#app')
 
+/* 首屏遮罩：样式表与模块脚本都在路上时先盖一层纯背景色，
+   等应用挂载完成再淡出——避免闪出未排版好的裸 DOM */
+const boot = document.getElementById('boot')
+if (boot) {
+  requestAnimationFrame(() => {
+    boot.style.opacity = '0'
+    window.setTimeout(() => boot.remove(), 280)
+  })
+}
+
 // 背景由 WebGL2 接管；不可用时自动回退 CSS 极光
 installBackdrop()
 
