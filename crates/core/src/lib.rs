@@ -7,6 +7,7 @@ pub mod ingest;
 pub mod llm;
 pub mod model;
 pub mod onebot;
+pub mod persona;
 pub mod push;
 pub mod rules;
 pub mod sources;

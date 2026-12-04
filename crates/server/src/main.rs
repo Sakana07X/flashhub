@@ -1,3 +1,8 @@
+mod api;
+mod persona_api;
+mod state;
+
+use crate::state::{AppState, Stats};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
@@ -10,39 +15,16 @@ use im_hub_core::llm::client::LlmClient;
 use im_hub_core::onebot::api::OneBotHttp;
 use im_hub_core::onebot::event::Event;
 use im_hub_core::push::{PushPayload, PushService};
-use im_hub_core::rules::{self, Rule};
+use im_hub_core::rules;
 use im_hub_core::sources::{self, SourceStatus};
 use im_hub_core::{store, Config};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
-
-#[derive(Clone)]
-struct AppState {
-    pool: SqlitePool,
-    started_at: std::time::Instant,
-    cfg: Arc<Config>,
-    rules: Arc<RwLock<Vec<Rule>>>,
-    agg: Arc<Mutex<Aggregator>>,
-    stats: Arc<Mutex<Stats>>,
-    llm: Option<Arc<LlmClient>>,
-    push: Arc<Mutex<PushService>>,
-}
-
-#[derive(Default)]
-struct Stats {
-    passed: u64,
-    rejected: u64,
-    batches: u64,
-    judged: u64,
-    important: u64,
-    judge_failed: u64,
-}
 
 #[derive(Deserialize)]
 struct SourcesQuery {
@@ -75,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = store::open(&db_path).await?;
     store::migrate(&pool).await?;
+    im_hub_core::persona::store::ensure_default(&pool).await?;
     if !preload.is_empty() {
         let n = sources::preload_enabled(&pool, "qq", &preload).await?;
         tracing::info!(count = n, "已预启用配置中的群");
@@ -115,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
         "推送服务已初始化"
     );
 
+    let collector_token_path = cfg.ingest.collector_token_file.clone();
     let state = AppState {
         pool: pool.clone(),
         started_at: std::time::Instant::now(),
@@ -124,17 +108,62 @@ async fn main() -> anyhow::Result<()> {
         stats: Arc::new(Mutex::new(Stats::default())),
         llm,
         push: Arc::new(Mutex::new(pusher)),
+        collector_token: std::fs::read_to_string(&collector_token_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
     };
 
     spawn_rule_refresh(state.clone());
     spawn_batch_flush(state.clone());
     spawn_push_loop(state.clone());
 
-    let api_app = Router::new()
-        .route("/api/health", get(health))
+    let public_api = Router::new().route("/api/health", get(health));
+    let panel_api = Router::new()
         .route("/api/status", get(status))
         .route("/api/sources", get(list_sources))
         .route("/api/sources/{id}", patch(patch_source))
+        .route("/api/messages", get(api::list_messages))
+        .route("/api/important", get(api::list_important))
+        .route("/api/pushes", get(api::list_pushes))
+        .route("/api/settings", get(api::get_settings))
+        .route(
+            "/api/personas",
+            get(persona_api::list_personas).post(persona_api::create_persona),
+        )
+        .route(
+            "/api/personas/{id}",
+            patch(persona_api::update_persona).delete(persona_api::delete_persona),
+        )
+        .route(
+            "/api/persona-folders",
+            get(persona_api::list_folders).post(persona_api::create_folder),
+        )
+        .route(
+            "/api/persona-folders/{id}",
+            axum::routing::delete(persona_api::delete_folder),
+        )
+        .route(
+            "/api/persona-bindings",
+            get(persona_api::list_bindings).post(persona_api::upsert_binding),
+        )
+        .route(
+            "/api/persona-bindings/{id}",
+            axum::routing::delete(persona_api::delete_binding),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::require_token,
+        ));
+    let collector_api = Router::new()
+        .route("/api/ingest", axum::routing::post(api::ingest))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::require_collector,
+        ));
+    let api_app = public_api
+        .merge(panel_api)
+        .merge(collector_api)
         .with_state(state.clone());
 
     let ws_app = Router::new()
