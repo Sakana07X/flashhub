@@ -1,231 +1,312 @@
-# 接口文档
+# im-hub 接口文档
 
-约定：
+版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-- 面板与 API 均走同一个 origin，路径前缀 /api
-- 鉴权：`Authorization: Bearer <token>`（面板 token）
-- 采集端单独用 collector-token，不复用面板 token
-- 请求/响应均为 application/json; charset=utf-8
-- 时间戳统一为 Unix 毫秒（整数）
-- 错误格式：
+最后同步：2026-12-04（里程碑 M7）。
 
-    401 {"ok":false,"error":{"code":"UNAUTHORIZED","message":"请先配对"}}
-    400 {"ok":false,"error":{"code":"VALIDATION","message":"请求格式不正确"}}
-    429 {"ok":false,"error":{"code":"RATE","message":"请求过于频繁"}}
+---
 
-## 一、入站接口
+## 0. 通用约定
 
-### 1.1 OneBot v11（QQ）
+- 面板与 API 同源，路径前缀 `/api`；面板静态资源由 nginx 托管，`/api` 反代到 `127.0.0.1:8080`
+- 时间戳统一 Unix 毫秒（整数）
+- 请求与响应均为 `application/json; charset=utf-8`
+- 列表接口 `limit` 默认 50，范围 1-200（越界按 200 截断）
 
-本服务作为 WebSocket 服务端，SnowLuma 主动连入。
+### 0.1 两套鉴权，互不复用
 
-    小号：ws://127.0.0.1:6199/onebot/small
-    大号：ws://127.0.0.1:6199/onebot/big
+| 用途 | 请求头 | 中间件 |
+|---|---|---|
+| 面板（浏览器、CLI、脚本） | `Authorization: Bearer <panel-token>` | `api::require_token` |
+| 采集端（Windows 客户端、外部采集器） | `Authorization: Bearer <collector-token>` | `api::require_collector` |
+| 健康检查 | 无 | 无 |
 
-- 连接时可带 `Authorization: Bearer <onebot-token>` 或 query `?access_token=`
-- 接收事件：post_type = message / notice / meta_event
-- 出站调用：各实例 `http` 配置的 OneBot HTTP API
+panel-token 来自 `/etc/im-hub/config.toml` 的 `server.token`（文件 640 root:im-hub）；collector-token 是 `server.collector_token`。拿面板 token 调 `/api/ingest` 会被拒，反之亦然。
 
-事件处理要点：
+### 0.2 响应形状（写前端必须注意）
 
-| post_type | 处理 |
+项目历史上有两种形状，**必须同时兼容**：
+
+- 带 ok 的：成功 `{"ok":true,"items":[...]}`；失败 `{"ok":false,"error":{"code":"...","message":"..."}}`
+- 不带 ok 的（早期接口）：`{"items":[...]}`
+
+| 接口 | 是否带 ok |
 |---|---|
-| message / group | 归一化入库，进入管线 |
-| message / private | 仅当 sender_id == owner.qq 且实例 role=interactive 时进入问答 |
-| notice | 记录，不推送 |
-| meta_event / heartbeat | 更新实例在线状态 |
+| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` | 带 |
+| `/api/personas` `/api/persona-folders` `/api/persona-bindings` `/api/settings` | **不带** |
 
-### 1.2 微信采集端
+`web/src/api.ts` 的统一判断是 `if (!res.ok || data?.ok === false)`，新增接口请统一带 ok。
 
-**POST /api/ingest**
+### 0.3 错误码
+
+| code | HTTP | 含义 |
+|---|---|---|
+| `UNAUTHORIZED` | 401 | 未带 token、token 错误或不匹配该接口的 token 类型 |
+| `VALIDATION` | 400 | 字段校验失败，`message` 是可展示的中文原因 |
+| `NOT_FOUND` | 404 | 资源不存在（如删除不存在的角色卡） |
+| `INTERNAL` | 500 | 数据库或上游（LLM / OneBot）失败 |
+
+---
+
+## 1. 公开接口
+
+### GET /api/health
+
+    200 {"ok":true,"version":"0.1.0","llm_enabled":false,"owner_configured":true,"uptime_s":2}
+
+`llm_enabled` 反映**热配置**：`llm.base_url` 与 `llm.api_key` 都非空且能构造客户端才为 true。部署占位符（以 `__` 开头）一律视为未配置。
+
+---
+
+## 2. 入站
+
+### 2.1 OneBot v11（WebSocket，服务端）
+
+本服务是 WS **服务端**，协议端主动连入：
+
+    ws://127.0.0.1:6199/onebot/small   小号（role=interactive，可被问答接管）
+    ws://127.0.0.1:6199/onebot/big     大号（role=readonly，只读采集）
+
+- 鉴权：握手头 `Authorization: Bearer <onebot-token>` 或 query `?access_token=`
+- 接收 `post_type` = message / notice / meta_event；未知类型记日志后忽略
+- 幂等：`message_id` 唯一，重复投递不重复入库
+- 群消息一律走采集管线；私聊只有 `sender_id == owner.qq` 且实例 role=interactive 时进入问答
+- 出站调用走各实例的 OneBot HTTP API（`push.*_base`、`qa.*`）
+
+### 2.2 POST /api/ingest（采集端）
+
+请求：
 
     Authorization: Bearer <collector-token>
     Content-Type: application/json
 
     {
       "platform": "wechat",
-      "self_id": "wxid_owner",
-      "events": [
+      "scope": "group",
+      "external_id": "12345678@chatroom",
+      "name": "实验室群",
+      "messages": [
         {
-          "kind": "message",
-          "group_id": "12345678@chatroom",
-          "group_name": "实验室群",
+          "message_id": "8812345678",
           "sender_id": "wxid_abc",
           "sender_name": "张三",
-          "message_id": "8812345678",
           "text": "明天10点实验室集合，带报名表",
           "ts": 1764899999000,
-          "media": [
-            {"kind": "image", "path": "C:\\wx\\img\\a.jpg", "hash": "sha256:..."}
-          ]
+          "segments": [{"type": "text", "data": {"text": "..."}}],
+          "self_id": "wxid_owner"
         }
       ]
     }
 
-响应：
-
-    200 {"ok":true,"accepted":1,"duplicated":0,"rejected":0}
-
-规则：
-
-- 单批最多 200 条，超过返回 400
-- 幂等键 (platform, self_id, message_id)，重复计入 duplicated
-- 失败返回 5xx 时采集端保留队列并退避重试
-
-**POST /api/ingest/heartbeat**
-
-    Authorization: Bearer <collector-token>
-    {"name":"windows-pc","version":"0.1.0"}
+- `scope` 仅接受 `group` / `private`，其他值返回 VALIDATION
+- `external_id` 不能为空；私聊时会内部改写成 `private:<external_id>` 作为会话键
+- `platform` 缺省 `qq`；`self_id` 取第一条消息的，缺省 `collector`
 
 响应：
 
-    200 {"ok":true,"server_time":1764900000000}
+    200 {"ok":true,"accepted":3,"duplicated":1,"pending_source":false,"ignored":0}
 
-## 二、面板 API
-
-### 2.1 健康与状态
-
-    GET /api/health
-    200 {"ok":true,"version":"0.1.0","uptime_s":3600}
-
-    GET /api/status
-    200 {
-      "onebot":{"small":"online","big":"online"},
-      "collectors":[{"name":"windows-pc","last_seen":1764899990000,"online":true}],
-      "queue":{"pending_push":0,"pending_llm":2}
-    }
-
-### 2.2 消息
-
-    GET /api/messages?group=&from=&to=&q=&has_image=&limit=50&cursor=
-
-| 参数 | 说明 |
+| 字段 | 含义 |
 |---|---|
-| group | group_id，可选 |
-| from / to | 时间范围（毫秒） |
-| q | 全文检索（FTS5 trigram） |
-| has_image | true 时只返回带图消息 |
-| limit | 默认 50，最大 200 |
-| cursor | 上一页返回的 next_cursor |
+| `accepted` | 真正入库条数 |
+| `duplicated` | 因 message_id 已存在被跳过 |
+| `pending_source` | 来源未确认，本条只更新预览未入库 |
+| `ignored` | 来源被标记 ignored，直接丢弃 |
 
-    200 {
-      "items":[
-        {"id":123,"platform":"qq","group_id":"...","group_name":"实验室群",
-         "sender_name":"张三","text":"明天10点集合","ts":1764899999000,
-         "important":true,"media":[{"hash":"...","w":800,"h":600}]}
-      ],
-      "next_cursor":"1764899999000:123"
+---
+
+## 3. 面板读接口
+
+全部需要 `Authorization: Bearer <panel-token>`。
+
+### GET /api/status
+
+    200 {"ok":true,"version":"0.1.0","messages":0,"important":0,"pending_push":0,
+         "pending_sources":0,"rules":0,
+         "filter":{"passed":0,"rejected":0},
+         "aggregate":{"pending_windows":0,"batches":0},
+         "llm":{"enabled":false,"judged":0,"important":0,"failed":0},
+         "onebot":{"small":"unknown","big":"unknown"},
+         "collectors":[]}
+
+`onebot` 取值 `unknown` / `online` / `offline`，由 WS 连接状态维护。
+
+### GET /api/sources
+
+    {"ok":true,"items":[{"id":1,"platform":"qq","scope":"group","external_id":"555001",
+      "name":"实验室群","status":"pending","last_seen_at":1764899999000,
+      "message_count":0,"preview":"明天10点实验室集合"}]}
+
+`status` = `pending`（新发现待确认）/ `enabled`（入库）/ `ignored`（丢弃）。
+
+### PATCH /api/sources/{id}
+
+    请求 {"status":"enabled"}   或  {"name":"实验室群"}
+    200  {"ok":true,"id":1,"status":"enabled"}
+
+`status` 只接受 `enabled` / `ignored` / `pending`。来源从 pending 改 enabled 后，后续消息才入库。
+
+### GET /api/messages
+
+查询参数：`source`（来源 external_id）、`q`（全文，长度 <3 字符自动回退 LIKE）、`before`（游标 ts）、`limit`
+
+    {"ok":true,"items":[{"id":9,"platform":"qq","group_id":"555001","group_name":"实验室群",
+      "sender_id":"10001","sender_name":"李四","message_id":"-123",
+      "text":"明天10点实验室集合","ts":1764899999000}],"next_before":1764899999000}
+
+### GET /api/important
+
+    {"ok":true,"items":[{"id":1,"message_id":"-123","score":0.86,"category":"通知",
+      "summary":"明天10点实验室集合，需带报名表","action":"带报名表","deadline":"2026-12-05T10:00",
+      "notified":0,"created_at":1764899999000,"text":"...","group_id":"555001",
+      "group_name":"实验室群","sender_name":"李四","ts":1764899999000}]}
+
+### GET /api/pushes
+
+    {"ok":true,"items":[{"id":1,"kind":"push","payload":{"summary":"..."},"status":"pending",
+      "retry":0,"created_at":1764899999000,"sent_at":null}]}
+
+`status` = `pending` / `sent` / `failed`；`retry` 最多 3 次后置 failed。
+
+### GET /api/outbound（最近发送审计，Q2）
+
+    {"ok":true,"items":[{"id":5,"kind":"qa","target":"private:10001",
+      "text":"回复内容","status":"sent","error":null,"created_at":1764899999000}]}
+
+固定返回最近 50 条。`kind` = `push`（重要推送）/ `qa`（问答回复）；`status` = `sent` / `failed`，失败时 `error` 为 OneBot 返回的原文。
+
+### GET /api/rules
+
+    {"ok":true,"items":[{"id":1,"kind":"keyword","pattern":"实验室","action":"include",
+      "priority":10,"enabled":1}]}
+
+### GET /api/personas
+
+    {"items":[{"persona_id":"default","name":"默认","system_prompt":"You are a helpful and friendly assistant.",
+      "begin_dialogs":[],"tools":null,"skills":null,"custom_error_message":null,
+      "folder_id":null,"sort_order":0,"created_at":1796363298,"updated_at":1796363298}]}
+
+注意：`created_at` / `updated_at` 是 **Unix 秒**（历史遗留），其余接口是毫秒。
+
+### GET /api/persona-folders
+
+    {"items":[{"folder_id":"...","name":"学习","parent_id":null,"description":null,"sort_order":0}]}
+
+### GET /api/persona-bindings
+
+    {"items":[{"id":1,"persona_id":"study","scope":"group","target":"555001","priority":0}]}
+
+### GET /api/settings
+
+    {"owner_qq":"10******00","api_key_set":true,
+     "editable":{"filter.min_length":"8","push.max_per_minute":"6"},
+     "llm":{"base_url":"","text_model":"","vision_model":null,"enabled":false},
+     "push":{"max_per_minute":6,"quiet_hours":["23:00-07:00"],"important_threshold":0.6},
+     "filter":{"min_length":8,"keywords":["通知","截止"],"group_allow":[]},
+     "qa":{"context_rounds":8}}
+
+- `owner_qq` 脱敏显示（前 2 后 2）
+- `api_key_set` 只表示有没有 key，**从不回传明文**
+- `editable` 是当前生效的面板覆盖项（存 `settings` 表），值为脱敏后的字符串
+- `push.quiet_hours` 是区间字符串数组，每项 `HH:MM-HH:MM`
+
+---
+
+## 4. 面板写接口
+
+### PUT /api/settings
+
+请求体字段全部可选，只提交要改的（`SettingsPatch`）：
+
+    {
+      "owner_qq": "10001",
+      "llm_base_url": "https://api.example.com/v1",
+      "llm_text_model": "gpt-4o-mini",
+      "llm_vision_model": "gpt-4o-mini",
+      "llm_api_key": "sk-...",
+      "push_max_per_minute": 6,
+      "push_quiet_hours": ["23:00-07:00"],
+      "push_important_threshold": 0.6,
+      "filter_min_length": 8,
+      "filter_keywords": ["通知", "截止"]
     }
 
-### 2.3 群
+校验（失败返回 400 VALIDATION，中文原因）：
 
-    GET  /api/groups
-    200 {"items":[{"id":1,"platform":"qq","group_id":"...","name":"实验室群","enabled":true,"today_count":47}]}
+| 字段 | 规则 |
+|---|---|
+| `owner_qq` | 空=清除；否则 5-12 位纯数字 |
+| `llm_base_url` | 空=清除；否则必须以 `http://` 或 `https://` 开头（自动去尾部斜杠） |
+| `push_max_per_minute` | 1-60 |
+| `push_quiet_hours` | 每项必须是 `HH:MM-HH:MM`，可多项；空数组=清除 |
+| `push_important_threshold` | 0-1 |
+| `filter_min_length` | ≤2000 |
+| `filter_keywords` | 去空去重后逗号拼接 |
 
-    PATCH /api/groups/:id
-    {"enabled":false}
+响应：
 
-### 2.4 规则
+    200 {"ok":true,"saved":["push.max_per_minute","filter.min_length"],
+         "warning":null,"editable":{"filter.min_length":"6"}}
 
-    GET    /api/rules
-    POST   /api/rules          {"kind":"keyword","pattern":"考试","action":"include","priority":100,"enabled":true}
-    PUT    /api/rules/:id
-    DELETE /api/rules/:id
+- 空字符串表示**删除覆盖项、回落到 config.toml**
+- 写库后立即重建热配置并热替换推送服务，**不需要重启进程**
+- `warning` 非空表示配置已存但构造 LLM 客户端失败（例如 key 无效），此时 `llm.enabled` 仍为 false
 
-kind 取值：group_allow / keyword / regex / mention / min_length
+### 规则 CRUD
 
-### 2.5 重要消息
+    POST   /api/rules            {"kind":"keyword","pattern":"实验室","action":"include","priority":10}
+    PATCH  /api/rules/{id}       {"enabled":false}
+    DELETE /api/rules/{id}
 
-    GET  /api/important?since=1764800000000&limit=50
-    200 {"items":[{"id":9,"message_id":123,"score":0.86,"category":"通知",
-                   "summary":"明天10点实验室集合","action":"携带报名表",
-                   "deadline":"2026-12-05T10:00","notified":true}]}
+`kind` = `keyword` / `mention` / `regex` / `min_length`；`action` = `include` / `exclude`；`priority` 越大越先匹配。
+`regex` 校验时会编译一次，无法编译返回 400「正则无法编译」。
+响应 `{"ok":true,"id":1}` / `{"ok":true,"enabled":false}` / `{"ok":true,"deleted":true}`。
 
-    POST /api/important/:id/push      # 手动重推
-    200 {"ok":true,"push_id":77}
+过滤顺序（`crates/core/src/filter.rs`）：① exclude 命中即拒 ② include 命中即过 ③ 配置关键词包含即过 ④ 文本含 `@{self_id}` 即过 ⑤ 有图片段即过 ⑥ 字数 < min_length 拒 ⑦ 其余拒（`no_rule_matched`）。
 
-### 2.6 媒体
+### 角色卡 CRUD
 
-    GET /api/media/:hash?w=512&token=<signed>
-    200 image/jpeg
+    POST   /api/personas         {"persona_id":"study","name":"学习助手","system_prompt":"...",
+                                  "begin_dialogs":[],"tools":null,"skills":null,
+                                  "custom_error_message":null,"sort_order":0}
+    PATCH  /api/personas/{id}    同 POST 字段，全部可选
+    DELETE /api/personas/{id}
 
-w 可选，服务端按需缩放；token 为短期签名（默认 10 分钟）。
+- `persona_id` 最长 255；`system_prompt` 必填非空（仅 POST 时）
+- `begin_dialogs` 必须是偶数条 user/assistant 交替
+- `tools` / `skills` 为 `null` 表示不限，`[]` 表示禁用，数组表示白名单
+- `default` 角色**不可删除**，删除返回 400「default 角色不能删除」
 
-### 2.7 推送记录
+### 角色卡文件夹
 
-    GET /api/pushes?limit=50
-    200 {"items":[{"id":77,"kind":"important","status":"sent",
-                   "created_at":1764899990000,"sent_at":1764899991000}]}
+    POST   /api/persona-folders   {"name":"学习","parent_id":null,"description":null}
+    DELETE /api/persona-folders/{id}
 
-status：pending / sent / failed
+### 角色卡绑定
 
-### 2.8 统计
+    POST   /api/persona-bindings  {"persona_id":"study","scope":"group","target":"555001","priority":0}
+    DELETE /api/persona-bindings/{id}
 
-    GET /api/stats/daily?days=30
-    200 {"items":[{"date":"2026-12-04","total":412,"important":3,"groups":6,"images":28}]}
+`scope` ∈ `global` / `platform` / `account` / `conversation`；`global` 时 `target` 固定 `*`。
+选择优先级：`conversation` > `account` > `platform` > `global` > 内置 default；同 scope 内 `priority` 大者优先。
 
-### 2.9 实时事件（SSE）
+---
 
-    GET /api/events
-    Accept: text/event-stream
+## 5. 内部契约（非 HTTP，但影响排障）
 
-    event: message
-    data: {"id":124,"group_name":"实验室群","text":"...","ts":1764900000000}
+| 项 | 说明 |
+|---|---|
+| 会话键 `conv_key` | `qq:{self_id}:private:{uid}` 或 `qq:{self_id}:group:{gid}` |
+| `/reset` | 主人在会话里发 `/reset` 清空该会话上下文并回复确认 |
+| 推送文本 | 单条 `🔴 重要 · 群名` + 摘要 + `截止：xxx`；多条带序号 |
+| 静默 | `quiet_hours` 支持多区间与跨午夜，`tz_offset_minutes` 默认 480 |
+| LLM 判定 | 输出 JSON：`important` / `score` / `category` / `summary` / `action` / `deadline`；解析失败计入 `llm.failed` |
 
-    event: push
-    data: {"id":78,"kind":"important","status":"sent"}
+---
 
-    event: status
-    data: {"onebot":{"small":"online"},"collectors":[{"name":"windows-pc","online":true}]}
+## 6. 变更记录
 
-心跳注释每 20s 发送一次 `: ping`。
-
-### 2.10 问答（面板内）
-
-    POST /api/qa/ask
-    {"q":"昨天实验室群说了什么"}
-
-    200 {"answer":"昨天实验室群有 3 条通知……","tool_calls":["search_messages"]}
-
-与 QQ 私聊共用同一套工具与会话体系，区别只是 conv_key 为 panel:web。
-
-### 2.11 角色卡
-
-    GET    /api/personas
-    200 {"items":[{"persona_id":"default","name":"","system_prompt":"You are a helpful and friendly assistant.",
-                   "begin_dialogs":[],"tools":null,"skills":null,"custom_error_message":null,
-                   "folder_id":null,"sort_order":0,"created_at":1764800000,"updated_at":1764800000}]}
-
-    POST   /api/personas
-    {"persona_id":"lab-ta","name":"实验室助教","system_prompt":"你是实验室助教……",
-     "begin_dialogs":[{"role":"user","content":"今天有什么安排"},
-                      {"role":"assistant","content":"我看看群里"}],
-     "tools":["search_messages"],"sort_order":10}
-
-    PATCH  /api/personas/:persona_id      # 全量覆盖，字段同 POST
-    DELETE /api/personas/:persona_id      # default 不可删
-
-    GET    /api/persona-folders
-    POST   /api/persona-folders           {"name":"实验室","parent_id":null,"description":"..."}
-    DELETE /api/persona-folders/:folder_id
-
-    GET    /api/persona-bindings
-    POST   /api/persona-bindings          {"persona_id":"lab-ta","scope":"conversation","target":"panel:web","priority":10}
-    DELETE /api/persona-bindings/:id
-
-- begin_dialogs 必须偶数条，role 依次为 user / assistant
-- tools、skills 三态：字段缺省=全部工具，[]=禁用，列表=白名单
-- scope：global / platform / account / conversation，优先级依次递增；同一 (scope,target) 只有一条，重复 POST 即覆盖
-- created_at / updated_at 为 Unix 秒
-
-## 三、错误码
-
-| code | HTTP | 含义 |
-|---|---|---|
-| UNAUTHORIZED | 401 | 未带或 token 错误 |
-| FORBIDDEN | 403 | 来源不被允许（如 readonly 实例尝试发送） |
-| VALIDATION | 400 | 请求体字段不合法 |
-| NOT_FOUND | 404 | 资源不存在 |
-| RATE | 429 | 频率限制 |
-| UPSTREAM | 502 | LLM 或 OneBot 上游失败 |
-| INTERNAL | 500 | 其他 |
+| 日期 | 变更 |
+|---|---|
+| 2026-12-04 | 新增 `/api/outbound`（Q2 出站审计）；`/api/settings` 支持 PUT 热生效；静默时段改为区间语义 |
+| 2026-12-03 | 新增 `/api/rules` CRUD、`/api/personas` 系列、`/api/settings` GET |
