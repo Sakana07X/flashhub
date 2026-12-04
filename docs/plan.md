@@ -140,7 +140,9 @@ pub trait Collector: Send + Sync {
 | **Q2** | 发送链路 + 回执 | Q1 |
 | **Q3** | 客户端 supervisor + 安装引导 | Q2 |
 | **M7** | 采集接口对齐（`docs/api.md` 修正） | Q1 |
-| **M8** | Vue 面板（看板/来源/规则/推送/角色卡/设置） | M6 |
+| **M8a** | 面板：看板 + 角色卡 + 反代缓存调优（✅ 已上线 18447） | M6 |
+| **M8b** | 面板：规则页（缺 rules API）、设置页字段补全、移动端细节 | M8a |
+| **Q4** | 微信群采集：Windows 客户端内置 hook 采集器（WCF 路线，用户自备微信 3.9.x + SDK，见下方边界） | Q3 |
 | **M9** | Tauri 打包（Windows 优先） | Q3 + M8 |
 | **M10** | 端到端联调 + 压测 | 全部 |
 
@@ -179,6 +181,8 @@ im-hub-setup.exe            不含 SnowLuma 二进制
 | AstrBot | AGPL-3.0 | 只对齐字段与语义，不抄代码 |
 | NapCat | 未确认 | 只做协议对接，不打包 |
 | LiteLoaderQQNT | MIT | 未来插件路线时才用 |
+| WeChatFerry (WCF) | 仓库许可待核对，SDK 含闭源 dll | 只对接本地 RPC 协议，dll 由用户自备，发行包不打包 |
+| wxauto / uiautomation | MIT（UI 自动化） | 备选：只读当前窗口，不做实时群轮询 |
 
 README 必须写清：本项目的 `snowluma` 后端需要用户自行获取 SnowLuma，本项目不提供其二进制；使用风险自负。
 
@@ -187,6 +191,7 @@ README 必须写清：本项目的 `snowluma` 后端需要用户自行获取 Sno
 | 风险 | 影响 | 对策 |
 |---|---|---|
 | QQ 封号 | 小号被封 | 只用小号；不做群发/加好友；README 明示 |
+| 微信封号 | 主号被风控 | 只用独立小号 + 旧版客户端；采集器默认关闭，需手动开启并确认风险；群消息只读 |
 | SnowLuma 版本绑定 | QQ 更新后失效 | `compat/qq.json` 记录已验证版本；失败给明确提示 |
 | 内存（2G 机器） | OOM | 服务端限 512M 堆；客户端在本地跑 |
 | LLM 成本 | 账单 | 批量判定 + 缓存 + 每日上限 |
