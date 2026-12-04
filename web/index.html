@@ -36,13 +36,21 @@
       body {
         margin: 0;
         padding: 0;
+      }
+      /* overflow-x: hidden 会把 html/body 各自变成滚动容器，移动端就成了嵌套滚动：
+         滑一下内层到底，外层不再跟手。clip 只裁剪不建立滚动容器。 */
+      html,
+      body {
         overflow-x: hidden;
       }
-      html {
-        height: 100%;
+      @supports (overflow-x: clip) {
+        html,
+        body {
+          overflow-x: clip;
+        }
       }
       body {
-        min-height: 100%;
+        min-height: 100dvh;
       }
       html {
         background: #0a0b0f;
