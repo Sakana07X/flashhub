@@ -1,4 +1,4 @@
-# im-hub 接口文档
+# flashhub 接口文档
 
 版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
@@ -21,7 +21,7 @@
 | 采集端（Windows 客户端、外部采集器） | `Authorization: Bearer <collector-token>` | `api::require_collector` |
 | 健康检查 | 无 | 无 |
 
-panel-token 来自 `/etc/im-hub/config.toml` 的 `server.token`（文件 640 root:im-hub）；collector-token 是 `server.collector_token`。拿面板 token 调 `/api/ingest` 会被拒，反之亦然。
+panel-token 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；collector-token 是 `server.collector_token`。拿面板 token 调 `/api/ingest` 会被拒，反之亦然。
 
 ### 0.2 响应形状（写前端必须注意）
 

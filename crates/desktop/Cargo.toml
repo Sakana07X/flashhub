@@ -1,11 +1,11 @@
 [package]
-name = "im-hub-desktop"
+name = "flash-hub-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "im-hub-desktop"
+name = "flash-hub-desktop"
 path = "src/main.rs"
 
 [build-dependencies]

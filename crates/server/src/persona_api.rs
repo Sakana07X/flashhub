@@ -4,7 +4,7 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use im_hub_core::persona::{store, PersonaInput, PersonaView};
+use flash_hub_core::persona::{store, PersonaInput, PersonaView};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

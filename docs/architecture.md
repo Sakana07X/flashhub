@@ -1,4 +1,4 @@
-# im-hub 架构 · v1.1
+# FlashHub 架构 · v1.1
 
 > 自托管群消息中枢：QQ / 微信三源采集 → 规则 + LLM 筛选 → QQ 小号推送 → 私聊问答。
 > Rust 全栈，Vue 3 单一前端，桌面（Tauri）与手机（PWA）共用同一套 UI。
@@ -16,7 +16,7 @@
 
     Windows 电脑（常开）
     ┌──────────────────────────────────┐
-    │ im-hub-desktop（Tauri，托盘常驻）│
+    │ flash-hub-desktop（Tauri，托盘常驻）│
     │  ├ 主窗口 Vue                    │
     │  └ Rust 采集任务                 │
     └───────────────┬──────────────────┘
@@ -27,7 +27,7 @@
                     │ ② HTTPS POST /api/ingest
                     ▼
     ┌──────────────────────────────────┐
-    │ im-hub-server（Linux, Rust）     │
+    │ flash-hub-server（Linux, Rust）     │
     │                                  │
     │  OneBot WS ─┐                    │
     │  /api/ingest┼─► ingest           │
@@ -66,7 +66,7 @@
 
 ## 四、Rust Workspace
 
-    im-hub/
+    FlashHub/
     ├─ Cargo.toml                  # workspace
     ├─ crates/
     │  ├─ core/                    # 领域核心（无框架依赖）
@@ -243,7 +243,7 @@ score ≥ 0.6（可配）入 important 表并进入推送队列；解析失败�
     qq = "你的QQ"
 
     [ingest]
-    collector_token_file = "/etc/im-hub/collector.token"
+    collector_token_file = "/etc/flashhub/collector.token"
     max_batch = 200
 
     [filter]
@@ -254,7 +254,7 @@ score ≥ 0.6（可配）入 important 表并进入推送队列；解析失败�
 
     [llm]
     base_url     = "http://your-llm/v1"
-    api_key_file = "/etc/im-hub/llm.key"
+    api_key_file = "/etc/flashhub/llm.key"
     text_model   = "your-text-model"
     vision_model = "your-vision-model"
     timeout_ms   = 60000
@@ -356,13 +356,13 @@ score ≥ 0.6（可配）入 important 表并进入推送队列；解析失败�
 
 | 资源 | 位置 |
 |---|---|
-| 服务端 | /opt/im-hub/releases/<ver> + current |
-| 数据 | /var/lib/im-hub/data/hub.sqlite |
-| 媒体 | /var/lib/im-hub/media/<hash>.jpg |
-| 配置 | /etc/im-hub/{config.toml, llm.key, collector.token}（0600） |
+| 服务端 | /opt/flashhub/releases/<ver> + current |
+| 数据 | /var/lib/flashhub/data/hub.sqlite |
+| 媒体 | /var/lib/flashhub/media/<hash>.jpg |
+| 配置 | /etc/flashhub/{config.toml, llm.key, collector.token}（0600） |
 | 内部端口 | 8080（API+前端）、6199（OneBot WS） |
 | 对外 | nginx → hub.example.com:18445 |
-| 系统服务 | im-hub.service（独立用户 im-hub） |
+| 系统服务 | flashhub.service（独立用户 flashhub） |
 | 现有业务 | 零影响（不碰 15555/15556/18443/7000/18790） |
 
 Windows 端：托盘常驻 + 开机自启 + 关窗不退。

@@ -4,7 +4,7 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use im_hub_core::rules;
+use flash_hub_core::rules;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -70,9 +70,15 @@ pub async fn create(State(st): State<AppState>, Json(input): Json<RuleInput>) ->
     if !matches!(action.as_str(), "include" | "exclude") {
         return Err(bad("action 只能是 include 或 exclude"));
     }
-    let id = rules::add(&st.pool, &kind, input.pattern.trim(), &action, input.priority)
-        .await
-        .map_err(|e| bad(e.to_string()))?;
+    let id = rules::add(
+        &st.pool,
+        &kind,
+        input.pattern.trim(),
+        &action,
+        input.priority,
+    )
+    .await
+    .map_err(|e| bad(e.to_string()))?;
     reload(&st).await;
     Ok(Json(json!({ "ok": true, "id": id })))
 }

@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "./motion.css";
 @import "./glass.css";
+@import "./layout.css";
 
 @theme {
   --color-ink: #0a0b0f;

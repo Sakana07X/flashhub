@@ -1,0 +1,9 @@
+# 采集端转存配置（flash-hub-relay）
+# 用法：flash-hub-relay relay.toml
+listen = "127.0.0.1:6198"          # 只绑本机，协议端连 ws://127.0.0.1:6198/onebot/small
+db = "relay.sqlite"                 # 相对本文件所在目录
+server = "https://flashhub.example.com:18447"
+token = "REPLACE_WITH_COLLECTOR_TOKEN"   # 服务端 x-collector-token
+account = "small"                   # 只接受这个账号路径
+batch = 20
+poll_secs = 2

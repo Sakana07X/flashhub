@@ -1,11 +1,11 @@
-# im-hub 配置示例
-# 复制到 /etc/im-hub/config.toml 并修改
+# FlashHub 配置示例
+# 复制到 /etc/flashhub/config.toml 并修改
 
 [server]
 bind  = "127.0.0.1:8080"
 token = "请替换为面板 Bearer Token"
-data_dir  = "/var/lib/im-hub/data"
-media_dir = "/var/lib/im-hub/media"
+data_dir  = "/var/lib/flashhub/data"
+media_dir = "/var/lib/flashhub/media"
 
 [onebot]
 ws_bind = "127.0.0.1:6199"
@@ -24,7 +24,7 @@ role    = "readonly"
 qq = "100000000"
 
 [ingest]
-collector_token_file = "/etc/im-hub/collector.token"
+collector_token_file = "/etc/flashhub/collector.token"
 max_batch = 200
 
 [filter]
@@ -35,7 +35,7 @@ min_image_bytes = 20480
 
 [llm]
 base_url     = "http://127.0.0.1:11434/v1"
-api_key_file = "/etc/im-hub/llm.key"
+api_key_file = "/etc/flashhub/llm.key"
 text_model   = "your-text-model"
 vision_model = "your-vision-model"
 timeout_ms   = 60000

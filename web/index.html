@@ -10,7 +10,7 @@
       /* 首屏前套用已存主题，避免刷新时白闪（内联，必须早于样式与脚本） */
       (function () {
         try {
-          var stored = localStorage.getItem('imhub.theme') || 'system';
+          var stored = localStorage.getItem('flashhub.theme') || 'system';
           var light = window.matchMedia('(prefers-color-scheme: light)').matches;
           var theme = stored === 'light' || stored === 'dark' ? stored : light ? 'light' : 'dark';
           var root = document.documentElement;
@@ -22,13 +22,13 @@
       })();
     </script>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="icon" href="/icon-192.png?v=3" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3" />
+    <link rel="icon" href="/icon-192.png?v=6" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=6" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="im-hub" />
-    <title>im-hub 消息中枢</title>
+    <meta name="apple-mobile-web-app-title" content="flashhub" />
+    <title>FlashHub 消息中枢</title>
     <style>
       /* 关键 CSS 内联：样式表还在路上时先给正确底色与满屏高度。
          否则刷新瞬间会看到未套样式的裸 DOM 堆叠（手机上尤其明显） */

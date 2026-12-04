@@ -69,7 +69,7 @@ async function submit() {
           ih
         </div>
         <div>
-          <h1 class="text-lg font-semibold tracking-tight">im-hub</h1>
+          <h1 class="text-lg font-semibold tracking-tight">FlashHub</h1>
           <p class="text-[12px] muted">QQ / 微信消息中枢</p>
         </div>
       </div>
@@ -91,7 +91,7 @@ async function submit() {
       </form>
 
       <p class="mt-5 text-[11px] leading-5 muted">
-        令牌位于服务器 <code class="font-mono">/etc/im-hub/config.toml</code> 的
+        令牌位于服务器 <code class="font-mono">/etc/flashhub/config.toml</code> 的
         <code class="font-mono">server.token</code>。
       </p>
     </div>

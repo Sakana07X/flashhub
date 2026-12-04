@@ -1,6 +1,6 @@
-// im-hub service worker：应用外壳可离线，API 永不缓存。
-const CACHE = 'im-hub-v3';
-const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png?v=3', '/icon-512.png?v=3'];
+// FlashHub service worker：应用外壳可离线，API 永不缓存。
+const CACHE = 'flashhub-v6';
+const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png?v=6', '/icon-512.png?v=6'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

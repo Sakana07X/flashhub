@@ -8,7 +8,7 @@
 
 - Tauri 2 + WebView2，窗口 1120×760（最小 900×600），深色主题；
 - 窗口直接加载面板地址，**不做本地静态托管**，因此不会出现「桌面端版本落后于服务器」的漂移；
-- 面板地址可由 `%APPDATA%\im-hub\desktop.json` 覆盖，字段 `server`：
+- 面板地址可由 `%APPDATA%\flashhub\desktop.json` 覆盖，字段 `server`：
 
 ```json
 { "server": "https://flashhub.example.com:18447" }
@@ -26,18 +26,18 @@
 
 ## 验收（本机已做）
 
-- `cargo build -p im-hub-desktop` 通过（tauri 2.13 / tao 0.38 / webview2-com 0.39）；
-- 启动后窗口标题「im-hub 消息中枢」，正确渲染面板登录卡与极光背景，说明远程地址与 TLS 均通。
+- `cargo build -p flash-hub-desktop` 通过（tauri 2.13 / tao 0.38 / webview2-com 0.39）；
+- 启动后窗口标题「FlashHub 消息中枢」，正确渲染面板登录卡与极光背景，说明远程地址与 TLS 均通。
 
 ## 构建与分发
 
 ```bash
 # 开发运行（debug）
-cargo run -p im-hub-desktop
+cargo run -p flash-hub-desktop
 
 # 发布版可执行文件
-cargo build --release -p im-hub-desktop
-# 产物：target/release/im-hub-desktop.exe
+cargo build --release -p flash-hub-desktop
+# 产物：target/release/flash-hub-desktop.exe
 ```
 
 打 NSIS 安装包需要 Tauri CLI（`npm i -D @tauri-apps/cli` 或 `cargo install tauri-cli --version "^2"`），本机尚未安装；一阶段先分发免安装 exe。

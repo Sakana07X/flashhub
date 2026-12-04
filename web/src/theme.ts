@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
 // 深浅模式：三态（system / light / dark），落 localStorage，首屏由 index.html 内联脚本先套一次防闪。
 export type Theme = 'system' | 'light' | 'dark'
@@ -6,7 +6,7 @@ export type Theme = 'system' | 'light' | 'dark'
 /** 全局当前选择：侧栏、登录页、设置页共用这一份，在哪切都一样 */
 export const themeState = ref<Theme>(readTheme())
 
-const KEY = 'imhub.theme'
+const KEY = 'flashhub.theme'
 const MQ = '(prefers-color-scheme: light)'
 
 export function readTheme(): Theme {
@@ -63,6 +63,17 @@ export function applyTheme(t: Theme): void {
   }
   paint(t)
 }
+
+/** 三态循环：跟随系统 → 浅色 → 深色。侧栏、顶栏、登录页共用这一处 */
+export function cycleTheme(): void {
+  const order: Theme[] = ['system', 'light', 'dark']
+  setTheme(order[(order.indexOf(themeState.value) + 1) % order.length])
+}
+
+/** 当前选择的中文名，按钮文案与 aria-label 共用 */
+export const themeLabel = computed(
+  () => ({ system: '跟随系统', light: '浅色', dark: '深色' })[themeState.value],
+)
 
 let watching = false
 

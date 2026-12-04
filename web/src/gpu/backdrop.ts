@@ -3,8 +3,8 @@
 import { FRAG_SRC, PALETTE, VERT_SRC } from './shader'
 import './backdrop.css'
 
-const PREF_KEY = 'imhub.bg'
-const ECO_KEY = 'imhub.bg.eco'
+const PREF_KEY = 'flashhub.bg'
+const ECO_KEY = 'flashhub.bg.eco'
 const MAX_DPR = 2
 const ECO_FRAME_MS = 1000 / 30
 
@@ -53,7 +53,7 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
   gl.shaderSource(sh, src)
   gl.compileShader(sh)
   if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    console.warn('[im-hub] shader 编译失败', gl.getShaderInfoLog(sh))
+    console.warn('[FlashHub] shader 编译失败', gl.getShaderInfoLog(sh))
     gl.deleteShader(sh)
     return null
   }
@@ -72,7 +72,7 @@ function link(gl: WebGL2RenderingContext): WebGLProgram | null {
   gl.deleteShader(vs)
   gl.deleteShader(fs)
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    console.warn('[im-hub] program 链接失败', gl.getProgramInfoLog(prog))
+    console.warn('[FlashHub] program 链接失败', gl.getProgramInfoLog(prog))
     gl.deleteProgram(prog)
     return null
   }

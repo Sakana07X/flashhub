@@ -1,16 +1,16 @@
 <div align="center">
 
-<img src="docs/logo/im-hub.svg" width="128" height="128" alt="im-hub" />
+<img src="docs/logo/flashhub.svg" width="128" height="128" alt="flashhub" />
 
-# im-hub
+# FlashHub
 
 **Instant Messaging Hub · 即时消息中枢**
 
 把散在 QQ、微信里的群消息收进一处，规则先砍噪音，LLM 再判「值不值得打扰你」，
 最后经一个 QQ 小号私聊推到手边；也能直接在私聊里问它「昨天实验室群说了什么」。
 
-[![Build Linux](https://github.com/Sakana07X/im-hub/actions/workflows/build-linux.yml/badge.svg)](https://github.com/Sakana07X/im-hub/actions/workflows/build-linux.yml)
-[![Build Windows](https://github.com/Sakana07X/im-hub/actions/workflows/build-windows.yml/badge.svg)](https://github.com/Sakana07X/im-hub/actions/workflows/build-windows.yml)
+[![Build Linux](https://github.com/Sakana07X/flashhub/actions/workflows/build-linux.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/build-linux.yml)
+[![Build Windows](https://github.com/Sakana07X/flashhub/actions/workflows/build-windows.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/build-windows.yml)
 [![License](https://img.shields.io/badge/license-MIT-2ea043.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.1.0-7C6CFF.svg)](#)
 
@@ -32,7 +32,7 @@
 ## 它解决什么
 
 群里的通知、作业、考试、活动，总被闲聊淹掉。市面上的方案要么只能收一家（一个 bot 框架接一个平台），
-要么要求采集时电脑一直开着、提醒只在网页里躺着。im-hub 的做法是：
+要么要求采集时电脑一直开着、提醒只在网页里躺着。FlashHub 的做法是：
 
 - **多源入，一处看** —— QQ（OneBot v11）与微信（Windows 端采集器）归一到同一个 `ChatEvent`，落进同一张消息表
 - **先过滤，再打扰** —— 关键词 / 正则 / @我 / 含图，七步规则链先砍掉九成，剩下的才进 LLM 判定
@@ -60,7 +60,7 @@
 ```text
    Windows 电脑                              Linux 服务器（2C2G 够用）
   ┌───────────────┐                          ┌──────────────────────────┐
-  │ im-hub-desktop│  ① HTTPS /api/ingest     │  im-hub-server (Rust)    │
+  │ flash-hub-desktop│  ① HTTPS /api/ingest     │  flash-hub-server (Rust)    │
   │  Tauri 托盘    │ ───────────────────────► │  ├ axum: REST + WS       │
   │  ├ 微信采集    │                          │  ├ ingest → 来源登记      │
   │  └ 本地队列    │                          │  ├ filter: 七步规则链     │
@@ -95,16 +95,16 @@
 
 ```bash
 # 1. 构建
-cargo build --release -p im-hub-server -p im-hub-cli
+cargo build --release -p flash-hub-server -p flash-hub-cli
 
 # 2. 面板
 cd web && npm ci && npm run build
 
 # 3. 起服务
-./target/release/im-hub-server --config ./config.toml
+./target/release/flash-hub-server --config ./config.toml
 
 # 4. 检索
-./target/release/im-hub-cli search 实验室
+./target/release/flash-hub-cli search 实验室
 ```
 
 面板 REST 默认 `8080`，OneBot 反向 WS 默认 `6199`（路径 `/onebot/{small|big}`）。
@@ -112,12 +112,12 @@ cd web && npm ci && npm run build
 
 生产部署（systemd + nginx 反代 + 证书 + 缓存头）见 [docs/deployment.md](docs/deployment.md)，
 仓库里带了两份现成配置：`deploy/server-mobile/ultimate-calendar.service` 同款 unit 写法，
-以及 `deploy/nginx-imhub.conf`（含 `/sw.js`、`manifest.webmanifest` 的 MIME 与不缓存头）。
+以及 `deploy/nginx-flashhub.conf`（含 `/sw.js`、`manifest.webmanifest` 的 MIME 与不缓存头）。
 
 ## 目录结构
 
 ```text
-im-hub/
+FlashHub/
 ├─ crates/
 │  ├─ core/     领域核心：onebot · ingest · sources · filter · llm · push · qa · persona · store
 │  ├─ server/   axum：REST + OneBot WS + 静态资源，热配置

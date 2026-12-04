@@ -1,4 +1,4 @@
-//! im-hub 桌面端：Tauri 2 壳。窗口加载远程面板，常驻托盘，关窗不退出。
+//! FlashHub 桌面端：Tauri 2 壳。窗口加载远程面板，常驻托盘，关窗不退出。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))?;
-    Some(base.join("im-hub").join("desktop.json"))
+    Some(base.join("flashhub").join("desktop.json"))
 }
 
 /// 优先读配置文件里的 server，读不到就用打包时的默认地址。
@@ -77,7 +77,7 @@ fn main() {
         let url = server_url();
         let parsed = tauri::Url::parse(&url)?;
         let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
-            .title("im-hub 消息中枢")
+            .title("FlashHub 消息中枢")
             .inner_size(1120.0, 760.0)
             .min_inner_size(900.0, 600.0)
             .center()
@@ -99,7 +99,7 @@ fn main() {
         let browser_item = MenuItem::with_id(app, "browser", "在浏览器中打开", true, None::<&str>)?;
         let autostart_item =
             CheckMenuItem::with_id(app, "autostart", "开机启动", true, autostart_on, None::<&str>)?;
-        let quit_item = MenuItem::with_id(app, "quit", "退出 im-hub", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "quit", "退出 FlashHub", true, None::<&str>)?;
         let menu = Menu::with_items(
             app,
             &[
@@ -115,7 +115,7 @@ fn main() {
 
         TrayIconBuilder::with_id("main")
             .icon(app.default_window_icon().cloned().ok_or("缺少窗口图标")?)
-            .tooltip("im-hub 消息中枢")
+            .tooltip("FlashHub 消息中枢")
             .menu(&menu)
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id.as_ref() {
@@ -156,5 +156,5 @@ fn main() {
 
     builder
         .run(tauri::generate_context!())
-        .expect("im-hub desktop 启动失败");
+        .expect("FlashHub desktop 启动失败");
 }

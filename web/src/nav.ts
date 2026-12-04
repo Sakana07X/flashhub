@@ -46,6 +46,8 @@ export function installViewTransitions(router: Router) {
   const doc = document as VTDocument
   if (typeof doc.startViewTransition !== 'function') return
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  // 移动端地址栏一收一放就重排，两块快照会并排露出来；这里只在桌面启用
+  if (!window.matchMedia('(min-width: 768px)').matches) return
   installed = true
 
   const wrap = <T extends (...args: any[]) => any>(fn: T) =>

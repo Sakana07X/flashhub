@@ -1,6 +1,6 @@
 # 微信群采集方案（Q4）
 
-状态：方案稿，未实现。目标是在 **Windows 客户端**里内置采集器，把微信群消息汇聚进 im-hub 的同一个入站管线。
+状态：方案稿，未实现。目标是在 **Windows 客户端**里内置采集器，把微信群消息汇聚进 FlashHub 的同一个入站管线。
 
 ## 1. 为什么只能在 Windows 上做
 
@@ -28,13 +28,13 @@
     ┌─────────────── Windows（用户机器） ───────────────┐
     │  微信客户端 3.9.x                                  │
     │      ↑ UIA / hook                                  │
-    │  im-hub-client（Rust + Tauri）                     │
+    │  flash-hub-client（Rust + Tauri）                     │
     │    collect::WxSource  ──►  归一化 ChatEvent        │
     │                              │                     │
     │                    HTTPS POST /api/ingest           │
     └──────────────────────────────┼─────────────────────┘
                                    ▼
-                       im-hub-server（服务器）
+                       flash-hub-server（服务器）
 
 `WxSource` trait（已在 `docs/plan.md` 第 4 章定型）：
 
@@ -49,7 +49,7 @@
 
 ## 4. 数据映射
 
-| im-hub 字段 | 微信来源 | 备注 |
+| FlashHub 字段 | 微信来源 | 备注 |
 |---|---|---|
 | `platform` | 固定 `wechat` | |
 | `scope` | `group` / `private` | 群聊 vs 单聊 |

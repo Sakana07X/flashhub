@@ -1,17 +1,18 @@
 [package]
-name = "im-hub-server"
+name = "flash-hub-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "im-hub-server"
+name = "flash-hub-server"
 path = "src/main.rs"
 
 [dependencies]
-im-hub-core = { path = "../core" }
+flash-hub-core = { path = "../core" }
 axum.workspace = true
 tokio.workspace = true
+futures-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true

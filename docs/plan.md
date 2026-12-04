@@ -1,6 +1,6 @@
-# im-hub 完整计划与架构（v2）
+# FlashHub 完整计划与架构（v2）
 
-状态：2026-12-04 · 对应决策 m01178（默认 SnowLuma，预留可替换）
+状态：2026-12-04 · 决策更新：**只做 OneBot v11 适配，不为任何具体协议端写专属代码**
 配套文档：`architecture.md`（14 章设计）· `api.md`（接口）· `deployment.md`（部署）· `qq-collector.md`（采集）· `persona.md`（角色卡）
 
 ## 0. 一页看完
@@ -12,7 +12,7 @@
 | 服务端 | Rust（axum + sqlx/SQLite），阿里云 2C2G，systemd + nginx |
 | 桌面客户端 | Tauri 2（复用同一份 Vue 构建产物），负责 QQ 采集与本地桥 |
 | 手机 | PWA，同域 HTTPS，可添加到主屏 |
-| 采集后端 | **默认 SnowLuma**（注入 QQ.exe + QHP1 管道），架构留 OneBot / 自研插件槽位 |
+| 采集后端 | **只认 OneBot v11**：任何实现（NapCat / LLOneBot / Lagrange / SnowLuma…）走同一条反向 WS，服务端不认具体实现 |
 | 身份 | 小号做推送与问答入口，大号只读 |
 | 分发 | MIT；**发行包不含任何第三方专有二进制** |
 
@@ -21,8 +21,8 @@
 ```
 ┌─────────────────────── 桌面客户端 (Tauri / Rust) ───────────────────────┐
 │                                                                        │
-│  QQ.exe ──注入──> SnowLuma runtime ──QHP1 命名管道──> qq::snowluma      │
-│                                    （或）OneBot v11 WS ──> qq::onebot   │
+│  协议端(OneBot v11) ──反向 WS──> /onebot/{small|big} ──> ingest      │
+│                                    ↑ 事件与发送共用这一条连接   │
 │                                                       │                │
 │                                        normalize → ChatEvent           │
 │                                                       │                │
@@ -77,13 +77,13 @@ pub trait Collector: Send + Sync {
 
 | 后端 | 状态 | 说明 |
 |---|---|---|
-| `snowluma` | **默认，本期实现** | 定位 QQ.exe → 加载 native → 连 QHP1 管道 → 解析 proto → ChatEvent |
-| `onebot` | 兼容，低成本 | 连 OneBot v11 正向/反向 WS，SnowLuma 与 NapCat 都适用 |
-| `plugin` | **预留，不实现** | 将来换成自研 QQNT 插件（LiteLoader），只需实现同一 trait |
+| `onebot` | **唯一实现** | 连 OneBot v11 反向 WS（也支持正向），事件进 ChatEvent；协议端由使用者自选 |
+| `wechat` | 规划中 | Windows 本地桥，与服务端同一条 `/api/ingest`（见 `docs/wechat-collector.md`） |
+| ~~`plugin`~~ | 已删 | 自研 QQNT 插件路线不再计划：多维护一个与 QQ 版本强绑定的注入点 |
 
-工厂：`collect::build(config.collect.backend)`。换后端不改上层一行代码。
+协议端不是我们的依赖：换实现不改 FlashHub 一行代码，也不需要 FlashHub 认识它。
 
-**这就是"以后再改"的落点。**
+**这就是「以后再改」的落点：改的是协议端的选型，不是我们的代码。**
 
 ## 4. 服务端流水线
 
@@ -128,7 +128,7 @@ pub trait Collector: Send + Sync {
 - **Q2c** ✅ `POST /api/push/test` 测试推送；真机演练验证「入队 → tick → 发送 → 失败 → 回执 → 重试上限 → failed」全链路
 - **Q4（文档）** ✅ `docs/wechat-collector.md`：三条路线对比、`WxSource` trait、C1–C3 分期、许可边界
 - **M8b** ✅ 规则页 + rules CRUD，`/api/rules` 已上线 18447
-- **M8d** ✅ PWA：三档图标 + `manifest.webmanifest`（Web Install API 语义，稳定 `id`）+ `sw.js`（外壳离线，`/api/` 永不缓存）；nginx 为 `sw.js`/`manifest` 单设 no-store 与正确 MIME，配置文件见 `deploy/nginx-imhub.conf`
+- **M8d** ✅ PWA：三档图标 + `manifest.webmanifest`（Web Install API 语义，稳定 `id`）+ `sw.js`（外壳离线，`/api/` 永不缓存）；nginx 为 `sw.js`/`manifest` 单设 no-store 与正确 MIME，配置文件见 `deploy/nginx-flashhub.conf`
 
 已完成：
 
@@ -150,7 +150,8 @@ pub trait Collector: Send + Sync {
 |---|---|---|
 | ~~P1~~ | 角色卡迁移 + CRUD + default 初始化（✅ 7ada858，19 测试通过） | — |
 | **M6b** | 问答工具调用（`max_tool_rounds` 配置项已留） | M6 |
-| **Q1** | SnowLuma 后端 adapter（注入 + 管道 + 解析） | 无 |
+| ~~Q1a~~ | OneBot v11 接收：`/onebot/{account}` 反向 WS + access_token 校验 + 来源登记（✅ 已上线） | — |
+| **Q1b** | 协议端实测：任一 OneBot v11 实现连入 → 群消息入库 → 推送回执 | 用户配合 |
 | ~~Q2~~ | 发送链路 + 回执（✅ Q2b / Q2c） | — |
 | **Q3** | 客户端 supervisor + 安装引导 | Q2 |
 | ~~M7~~ | 接口文档对齐（✅ 210c031） | — |
@@ -160,7 +161,7 @@ pub trait Collector: Send + Sync {
 | **M8c** | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏 | M8b |
 | **Q4** | 微信群采集实现（方案文档 ✅ 3f7cd41，见 `docs/wechat-collector.md`；WCF 路线，用户自备微信 3.9.x + SDK） | Q3 |
 | **M9** | 桌面端（壳+托盘+单实例+窗口记忆+开机自启 ✅；Windows CI 产物 ✅；待 NSIS 安装包、采集 supervisor，见 `docs/desktop.md`） | Q3 + M8 |
-| **Q5** | 采集端本地队列（ingest 失败落本地、退避重放、死信提示） | Q1 |
+| **Q5** | 采集端本地队列（✅ 代码完成：`crates/core/src/outbox.rs` 队列 + `crates/relay` 转存进程，8 测试通过；待部署验收，见 `docs/relay.md`） | Q1 |
 | **M9b** | 桌面端离线兜底（健康探测 + 内置 dist 离线页 + IndexedDB 缓存） | M9 |
 | **M8f** | 配对码流程（一次性码换长期 token、设备列表与吊销） | M8c |
 | **M10** | 端到端联调 + 压测 | 全部 |
@@ -182,7 +183,7 @@ pub trait Collector: Send + Sync {
 - 目标：服务器不可达时桌面壳不白屏。
 - 实现：启动时 `HEAD /api/health`（3s 超时）探测；可达 → 加载 `DEFAULT_SERVER`；不可达 → 加载内置 `web/dist` 的离线页（`?offline=1`），页面从 IndexedDB 读缓存的重要消息与推送队列，顶部标注「离线 · 最后同步 xx:xx」。
 - 缓存策略：面板每次成功拉取 `/api/important`、`/api/pushes` 后写 IndexedDB（保留最近 200 条）。
-- 验收：停掉 im-hub 进程后启动桌面端 → 5 秒内出现离线页与缓存条数；恢复后重启回到在线。
+- 验收：停掉 FlashHub 进程后启动桌面端 → 5 秒内出现离线页与缓存条数；恢复后重启回到在线。
 - 依赖：M9（a2c4d4b）。
 
 ### M8f 配对码流程
@@ -202,40 +203,40 @@ Q5 → M9b → M8f：先堵丢消息，再做离线可读，最后换配对体�
 服务端（已跑起来）：
 
 ```
-/opt/im-hub/current          → releases/0.1.0
-  im-hub-server / im-hub-cli  静态 musl（static-pie，零 glibc 依赖）
+/opt/flashhub/current          → releases/0.1.0
+  flash-hub-server / flash-hub-cli  静态 musl（static-pie，零 glibc 依赖）
   web/                        Vue dist，由 nginx 托管
-/var/lib/im-hub/{data,media}  数据与媒体
-/etc/im-hub/config.toml       (640 root:im-hub)
-systemd: im-hub.service       (8080 api / 6199 ws，均 127.0.0.1)
-nginx:   conf.d/imhub-panel.conf  listen 18447 ssl，静态 + /api/ 反代
+/var/lib/flashhub/{data,media}  数据与媒体
+/etc/flashhub/config.toml       (640 root:flashhub)
+systemd: flashhub.service       (8080 api / 6199 ws，均 127.0.0.1)
+nginx:   conf.d/flashhub-panel.conf  listen 18447 ssl，静态 + /api/ 反代
 
 构建与发布：本机与服务器都不编译，一律走 GitHub Actions
   .github/workflows/build-linux.yml（ubuntu-22.04 + musl-tools，3m30s）
-  cargo build --release --target x86_64-unknown-linux-musl -p im-hub-server -p im-hub-cli
+  cargo build --release --target x86_64-unknown-linux-musl -p flash-hub-server -p flash-hub-cli
   bash .tmp/deploy-linux.sh   # gh run download → scp → 解包 → 重启 → health
 ```
 
 客户端：
 
 ```
-im-hub-setup.exe            不含 SnowLuma 二进制
-首次运行 → 引导导入 SnowLuma 目录 → 校验 → 启动
+flashhub-setup.exe            发行包不含任何第三方协议端
+首次运行 → 填服务器地址与面板令牌 → 打开面板；QQ 由你自选的 OneBot v11 实现提供
 ```
 
 ## 9. License 与分发边界
 
 | 组件 | 许可 | 我们的处理 |
 |---|---|---|
-| im-hub 自身 | MIT | — |
-| SnowLuma | Source-Available 非商业 + native 专有 | 只调用，不分发；用户自备；文档明确标注 |
+| FlashHub 自身 | MIT | — |
+| SnowLuma（举例，非依赖） | Source-Available 非商业 + native 专有 | 与 FlashHub 零耦合：只认 OneBot v11，用户自备、自行部署、自担风险 |
 | AstrBot | AGPL-3.0 | 只对齐字段与语义，不抄代码 |
 | NapCat | 未确认 | 只做协议对接，不打包 |
 | LiteLoaderQQNT | MIT | 未来插件路线时才用 |
 | WeChatFerry (WCF) | 仓库许可待核对，SDK 含闭源 dll | 只对接本地 RPC 协议，dll 由用户自备，发行包不打包 |
 | wxauto / uiautomation | MIT（UI 自动化） | 备选：只读当前窗口，不做实时群轮询 |
 
-README 必须写清：本项目的 `snowluma` 后端需要用户自行获取 SnowLuma，本项目不提供其二进制；使用风险自负。
+README 必须写清：FlashHub 只实现 OneBot v11 协议，不捆绑也不适配任何具体协议端；协议端由使用者自选并自行承担账号与许可风险。
 
 ## 10. 风险
 
@@ -243,16 +244,16 @@ README 必须写清：本项目的 `snowluma` 后端需要用户自行获取 Sno
 |---|---|---|
 | QQ 封号 | 小号被封 | 只用小号；不做群发/加好友；README 明示 |
 | 微信封号 | 主号被风控 | 只用独立小号 + 旧版客户端；采集器默认关闭，需手动开启并确认风险；群消息只读 |
-| SnowLuma 版本绑定 | QQ 更新后失效 | `compat/qq.json` 记录已验证版本；失败给明确提示 |
+| 协议端随 QQ 更新失效 | 收不到消息 | 与 FlashHub 解耦：换一个 OneBot v11 实现即可；`/api/status` 的 onebot 字段给出连接状态 |
 | 内存（2G 机器） | OOM | 服务端限 512M 堆；客户端在本地跑 |
 | LLM 成本 | 账单 | 批量判定 + 缓存 + 每日上限 |
-| License 变更 | 被动 | 后端抽象已留 slot，可切 onebot / plugin |
+| 协议端许可变更 | 被动 | 无耦合：本项目不含任何协议端代码或二进制，替换成本为零 |
 
 ## 11. 本周要动的四件事
 
-1. **等你给两个值**：小号 QQ 号、LLM 的 base_url/model/api_key —— 填进 `/etc/im-hub/config.toml` 后重启
+1. **等你给两个值**：小号 QQ 号、LLM 的 base_url/model/api_key —— 填进 `/etc/flashhub/config.toml` 后重启
 2. ~~**P1 角色卡**~~ ✅ 迁移 0006 + store + CRUD API 已完成，default 角色启动自建
-3. **Q1 SnowLuma adapter**：先在 Windows 本机跑通"注入 → 收到一条群消息 → ChatEvent"，再接 ingest
+3. **Q1b 协议端实测**：任一 OneBot v11 实现 → 反向 WS 连 `wss://flashhub.example.com:18447/onebot/small?access_token=…` → 群里发一句看是否入库
 4. **修 `docs/api.md`**：ingest 契约按现实现改写
 
 ## 12. 不做的事

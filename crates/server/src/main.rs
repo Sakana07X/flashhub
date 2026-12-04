@@ -1,6 +1,6 @@
 mod api;
-mod persona_api;
 mod hotcfg;
+mod persona_api;
 mod rule_api;
 mod settings_api;
 mod state;
@@ -11,16 +11,18 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::routing::{get, patch};
 use axum::{Json, Router};
-use im_hub_core::aggregate::Aggregator;
-use im_hub_core::filter::{evaluate, Decision};
-use im_hub_core::ingest::{Ingest, IngestOutcome};
-use im_hub_core::llm::client::LlmClient;
-use im_hub_core::onebot::api::OneBotHttp;
-use im_hub_core::onebot::event::Event;
-use im_hub_core::push::{PushPayload, PushService};
-use im_hub_core::rules;
-use im_hub_core::sources::{self, SourceStatus};
-use im_hub_core::{store, Config};
+use flash_hub_core::aggregate::Aggregator;
+use flash_hub_core::filter::{evaluate, Decision};
+use flash_hub_core::ingest::{Ingest, IngestOutcome};
+use flash_hub_core::llm::client::LlmClient;
+use flash_hub_core::onebot::api::OneBotHttp;
+use flash_hub_core::onebot::event::Event;
+use flash_hub_core::onebot::ws_sink::{ActionReq, Sender, WsSink};
+use flash_hub_core::push::{PushPayload, PushService};
+use flash_hub_core::rules;
+use flash_hub_core::sources::{self, SourceStatus};
+use flash_hub_core::{store, Config};
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -50,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg_path = parse_args()?;
     let cfg = Config::load(&cfg_path)?;
-    tracing::info!(version = im_hub_core::VERSION, config = %cfg_path.display(), "im-hub-server 启动");
+    tracing::info!(version = flash_hub_core::VERSION, config = %cfg_path.display(), "flash-hub-server 启动");
 
     let api_addr: SocketAddr = cfg.server.bind.parse()?;
     let ws_addr: SocketAddr = cfg.onebot.ws_bind.parse()?;
@@ -60,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = store::open(&db_path).await?;
     store::migrate(&pool).await?;
-    im_hub_core::persona::store::ensure_default(&pool).await?;
+    flash_hub_core::persona::store::ensure_default(&pool).await?;
     if !preload.is_empty() {
         let n = sources::preload_enabled(&pool, "qq", &preload).await?;
         tracing::info!(count = n, "已预启用配置中的群");
@@ -68,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     let initial_rules = rules::load_enabled(&pool).await?;
     tracing::info!(count = initial_rules.len(), "已加载过滤规则");
 
-    let llm = match std::fs::read_to_string(&cfg.llm.api_key_file) {
+    let _llm = match std::fs::read_to_string(&cfg.llm.api_key_file) {
         Ok(key) if !key.trim().is_empty() => {
             let client = LlmClient::new(
                 &cfg.llm.base_url,
@@ -85,7 +87,9 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let overrides = im_hub_core::runtime::load(&pool).await.unwrap_or_default();
+    let overrides = flash_hub_core::runtime::load(&pool)
+        .await
+        .unwrap_or_default();
     let report = hotcfg::build(&cfg, &overrides);
     if let Some(err) = &report.error {
         tracing::warn!(%err, "运行时配置有问题");
@@ -96,11 +100,19 @@ async fn main() -> anyhow::Result<()> {
         &cfg.onebot.small.http,
         cfg.onebot.small.access_token.clone(),
     )?;
+    // 反向 WS 发送槽：small 账号的 socket 连上后挂载；配置 send = "http" 时退回 HTTP。
+    let ws_small = WsSink::new();
+    let sender = if cfg.onebot.small.send.as_deref() == Some("http") {
+        Sender::Http(onebot_http.clone())
+    } else {
+        Sender::Ws(ws_small.clone())
+    };
+
     let pusher = PushService::new(
         pool.clone(),
         hot_cfg.push.clone(),
         hot_cfg.owner_qq.clone(),
-        onebot_http.clone(),
+        sender.clone(),
     );
     tracing::info!(
         quiet = ?cfg.push.quiet_hours,
@@ -116,14 +128,14 @@ async fn main() -> anyhow::Result<()> {
         rules: Arc::new(RwLock::new(initial_rules)),
         agg: Arc::new(Mutex::new(Aggregator::new(span_ms))),
         stats: Arc::new(Mutex::new(Stats::default())),
-        llm,
         push: Arc::new(Mutex::new(pusher)),
         hot: Arc::new(RwLock::new(Arc::new(hot_cfg))),
-        onebot: onebot_http.clone(),
         collector_token: std::fs::read_to_string(&collector_token_path)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        ws_small: ws_small.clone(),
+        sender: sender.clone(),
     };
 
     spawn_rule_refresh(state.clone());
@@ -140,7 +152,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/pushes", get(api::list_pushes))
         .route("/api/outbound", get(api::list_outbound))
         .route("/api/push/test", axum::routing::post(api::push_test))
-        .route("/api/settings", get(api::get_settings).put(settings_api::put_settings))
+        .route(
+            "/api/settings",
+            get(api::get_settings).put(settings_api::put_settings),
+        )
         .route("/api/rules", get(rule_api::list).post(rule_api::create))
         .route(
             "/api/rules/{id}",
@@ -242,7 +257,7 @@ fn spawn_batch_flush(state: AppState) {
                 let push_for_judge = state.push.clone();
                 let threshold = state.snapshot().await.push.important_threshold;
                 tokio::spawn(async move {
-                    match im_hub_core::llm::judge(&llm, &batch).await {
+                    match flash_hub_core::llm::judge(&llm, &batch).await {
                         Ok(j) => {
                             let mut s = stats.lock().await;
                             s.judged += 1;
@@ -326,7 +341,7 @@ fn now_ms() -> i64 {
 
 fn parse_args() -> anyhow::Result<PathBuf> {
     let mut args = std::env::args().skip(1);
-    let mut cfg = PathBuf::from("/etc/im-hub/config.toml");
+    let mut cfg = PathBuf::from("/etc/flashhub/config.toml");
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => {
@@ -335,7 +350,7 @@ fn parse_args() -> anyhow::Result<PathBuf> {
                 }
             }
             "--help" | "-h" => {
-                println!("用法: im-hub-server [--config <path>]");
+                println!("用法: flash-hub-server [--config <path>]");
                 std::process::exit(0);
             }
             other => anyhow::bail!("未知参数: {other}"),
@@ -347,7 +362,7 @@ fn parse_args() -> anyhow::Result<PathBuf> {
 async fn health(State(s): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
-        "version": im_hub_core::VERSION,
+        "version": flash_hub_core::VERSION,
         "uptime_s": s.started_at.elapsed().as_secs(),
         "owner_configured": !s.snapshot().await.owner_qq.is_empty(),
         "llm_enabled": s.snapshot().await.llm.is_some(),
@@ -371,7 +386,7 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
 
     Json(json!({
         "ok": true,
-        "version": im_hub_core::VERSION,
+        "version": flash_hub_core::VERSION,
         "messages": counts.0,
         "important": counts.1,
         "pending_push": counts.2,
@@ -438,20 +453,55 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
     let ingest = Ingest::new(st.pool.clone(), st.snapshot().await.owner_qq.clone());
     tracing::info!(%account, %role, "OneBot 实例已连接");
 
-    while let Some(Ok(msg)) = socket.recv().await {
+    let (mut sink, mut stream) = socket.split();
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<ActionReq>(128);
+    // 只有 small 账号会把反向 WS 当作发送通道挂上去。
+    let conn_id = if account == "small" {
+        Some(st.ws_small.attach(action_tx).await)
+    } else {
+        None
+    };
+    loop {
+        let msg = tokio::select! {
+            maybe = stream.next() => match maybe {
+                Some(Ok(m)) => m,
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "OneBot 读取失败");
+                    break;
+                }
+                None => break,
+            },
+            Some(req) = action_rx.recv() => {
+                if let Err(e) = sink.send(WsMessage::Text(req.payload.to_string().into())).await {
+                    tracing::warn!(error = %e, "OneBot action 回写失败");
+                    break;
+                }
+                continue;
+            }
+        };
         match msg {
             WsMessage::Text(t) => {
                 let text = t.as_str();
+                // 带 echo 的是 action 响应，先交给等待方，别当事件解析。
+                if let Ok(v) = serde_json::from_str::<Value>(text) {
+                    if let Some(echo) = v.get("echo").and_then(Value::as_str) {
+                        let echo = echo.to_string();
+                        st.ws_small.resolve(&echo, v).await;
+                        continue;
+                    }
+                }
                 match serde_json::from_str::<Event>(text) {
                     Ok(ev) => {
-                        if let Some(q) = im_hub_core::qa::pick(&ev, role, &st.snapshot().await.owner_qq) {
+                        if let Some(q) =
+                            flash_hub_core::qa::pick(&ev, role, &st.snapshot().await.owner_qq)
+                        {
                             let pool = st.pool.clone();
                             let llm = st.snapshot().await.llm.clone();
-                            let onebot = st.onebot.clone();
+                            let onebot = st.sender.clone();
                             let qa_cfg = st.snapshot().await.qa.clone();
                             tokio::spawn(async move {
                                 let Some(llm) = llm else {
-                                    let _ = im_hub_core::qa::send_text(
+                                    let _ = flash_hub_core::qa::send_text(
                                         &onebot,
                                         &q.target,
                                         "问答未启用：缺少 LLM 配置",
@@ -459,7 +509,7 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                                     .await;
                                     return;
                                 };
-                                match im_hub_core::qa::answer(&pool, &llm, &onebot, &qa_cfg, &q)
+                                match flash_hub_core::qa::answer(&pool, &llm, &onebot, &qa_cfg, &q)
                                     .await
                                 {
                                     Ok(o) => {
@@ -467,7 +517,7 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                                     }
                                     Err(e) => {
                                         tracing::warn!(error = %e, "问答失败");
-                                        let _ = im_hub_core::qa::send_text(
+                                        let _ = flash_hub_core::qa::send_text(
                                             &onebot,
                                             &q.target,
                                             "问答失败，稍后再试",
@@ -518,5 +568,8 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
         }
     }
 
+    if let Some(id) = conn_id {
+        st.ws_small.detach(id).await;
+    }
     tracing::info!(%account, "OneBot 实例断开");
 }

@@ -1,0 +1,135 @@
+/* ============================================================================
+ * 应用外壳：桌面侧栏 + 移动抽屉 + 底部五个主入口
+ *
+ * 规范来源（AGENTS.md 前端闸门）：
+ * · modern-web-guidance · form-factor-adaptation —— 控制件 ≥44×44（pointer: coarse）、
+ *   内容避开系统 UI（safe-area-inset）、组件按容器而非视口响应
+ * · modern-web-guidance · navigation-drawer —— 移动端导航收进抽屉，
+ *   用原生 <dialog> + showModal()（自带 top-layer、Esc、焦点陷阱、背景 inert）
+ *
+ * 上一版的病根：七个入口塞进一条底部栏，390px 宽下每项只剩 50px，
+ * 图标和文字挤成一串。这里拆成「底部五个高频」+「抽屉里七个全部」。
+ * ========================================================================== */
+
+/* 图标按钮：视觉 18px，命中区 44px（WCAG 2.5.5） */
+.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-dim);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.icon-btn:hover {
+  background: color-mix(in oklab, var(--fg) 9%, transparent);
+}
+.icon-btn:active {
+  transform: scale(0.94);
+}
+.icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 抽屉容器：dialog 在 top-layer，默认 1em margin 与 auto 尺寸都要抹掉 */
+.drawer {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: min(288px, 84vw);
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+.drawer::backdrop {
+  background: rgba(6, 8, 14, 0.46);
+  backdrop-filter: blur(4px);
+}
+.drawer-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: 100%;
+  padding: max(14px, env(safe-area-inset-top)) 12px max(14px, env(safe-area-inset-bottom));
+  border-radius: 0 22px 22px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 底部主入口：五等分，每项 52px 高，命中区远大于 44px */
+.dock {
+  position: fixed;
+  left: max(10px, env(safe-area-inset-left));
+  right: max(10px, env(safe-area-inset-right));
+  bottom: max(10px, env(safe-area-inset-bottom));
+  z-index: 20;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 20px;
+}
+/* 未分层规则会赢过 Tailwind 的 md:hidden，桌面端必须在这里关掉 */
+@media (min-width: 768px) {
+  .dock {
+    display: none;
+  }
+}
+.dock-item {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 52px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px 2px;
+  border-radius: 14px;
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--fg-mute);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.dock-item span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-item.nav-active {
+  color: var(--fg);
+}
+.dock-item.nav-active::after {
+  content: '';
+  position: absolute;
+  bottom: 5px;
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.dock-item {
+  position: relative;
+}
+
+/* 移动顶栏：吸顶玻璃条，滚动时仍是「浮在内容上的玻璃」 */
+.topbar {
+  position: sticky;
+  top: max(6px, env(safe-area-inset-top));
+  z-index: 30;
+}

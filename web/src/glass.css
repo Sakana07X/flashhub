@@ -1,5 +1,5 @@
 /* ============================================================================
- * im-hub 玻璃材质层 · 按 glisse（0kzh/glisse）的 Liquid Glass 模型实现
+ * FlashHub 玻璃材质层 · 按 glisse（0kzh/glisse）的 Liquid Glass 模型实现
  *
  * glisse 是 React 组件库，本面板是 Vue 3，无法直接引用；这里复刻它的
  * 材质模型与主题 API：
@@ -28,19 +28,19 @@
   --lg-corner-shape: round;
 
   /* frost / tint */
-  --lg-blur: 22px;
-  --lg-blur-soft: 14px;
-  --lg-saturate: 170%;
-  --lg-brightness: 1.05;
+  --lg-blur: 16px;
+  --lg-blur-soft: 10px;
+  --lg-saturate: 200%;
+  --lg-brightness: 1.14;
   /* glisse: --lg-glass。必须给足不透明度：没有深底时文字会掉到 4.5:1 以下 */
-  --lg-glass: rgba(12, 14, 20, 0.42);
+  --lg-glass: rgba(26, 30, 44, 0.34);
 
   /* rim：边缘受光 */
-  --lg-rim: 1px;
-  --lg-rim-gain: 1.9;
+  --lg-rim: 1.4px;
+  --lg-rim-gain: 2.1;
   --lg-rim-saturate: 210%;
   --lg-rim-blur: 0.4px;
-  --lg-rim-shine: 0.55;
+  --lg-rim-shine: 0.62;
 
   /* dispersion：边缘色散 */
   --lg-glass-dispersion: 0.5;
@@ -59,13 +59,13 @@
 }
 
 :root[data-theme='light'] {
-  --lg-blur: 18px;
-  --lg-blur-soft: 12px;
-  --lg-saturate: 220%;
-  --lg-glass: rgba(255, 255, 255, 0.22);
+  --lg-blur: 14px;
+  --lg-blur-soft: 10px;
+  --lg-saturate: 250%;
+  --lg-glass: rgba(255, 255, 255, 0.16);
   --lg-rim-gain: 1.35;
   --lg-rim-saturate: 150%;
-  --lg-rim-shine: 0.68;
+  --lg-rim-shine: 0.86;
   --lg-glass-dispersion: 0.55;
   --lg-glass-bend: 0.45;
   --lg-shadow:
@@ -110,7 +110,8 @@
   box-shadow:
     var(--lg-shadow),
     inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.18)),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.3);
+    inset 0 0 26px rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.07)),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.28);
 }
 
 .glass-soft {
@@ -162,7 +163,7 @@
   background:
     linear-gradient(
       158deg,
-      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.55)) 0%,
+      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.34)) 0%,
       rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.1)) 20%,
       rgba(255, 255, 255, 0) 44%,
       rgba(255, 255, 255, 0) 74%,
@@ -234,8 +235,8 @@
   z-index: 20;
   display: grid;
   place-items: center;
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border-radius: 999px;
   color: var(--fg-dim);
