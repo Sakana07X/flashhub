@@ -109,12 +109,12 @@ onMounted(load)
 
 <template>
   <div class="mx-auto max-w-3xl space-y-3 stagger">
-    <header class="flex items-end justify-between gap-3">
-      <div>
+    <header class="flex items-center justify-between gap-3">
+      <div class="min-w-0">
         <h1 class="text-xl font-semibold tracking-tight">设置</h1>
         <p class="text-[12px] muted">面板里改的值存数据库，保存即生效，不必重启服务</p>
       </div>
-      <button class="btn btn-primary" :disabled="saving || loading" @click="save">
+      <button class="btn btn-primary shrink-0" :disabled="saving || loading" @click="save">
         {{ saving ? '保存中…' : '保存' }}
       </button>
     </header>
