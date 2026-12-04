@@ -1,5 +1,5 @@
-// im-hub 品牌标识：三条来自不同渠道的流，从左涌入同一个消息核心。
-// 语义 = 多来源汇聚到一处（hub）；形态只由几条粗线和两个几何体构成，缩小到 32px 仍可辨。
+// im-hub 品牌标识：一个气泡里三条来自不同渠道的消息，只有一条是实的。
+// 语义 = 多来源汇入一处，筛完只留重要的；形态只有一个容器 + 三条负形，16px 仍可辨。
 // 界面内的功能图标一律用 lucide，不在这里画。
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { Resvg } from '@resvg/resvg-js'
@@ -7,31 +7,29 @@ import pngToIco from 'png-to-ico'
 
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="g" x1="0.12" y1="0" x2="0.88" y2="1">
-      <stop offset="0" stop-color="#8B7CFF"/>
-      <stop offset="0.52" stop-color="#5B8BF5"/>
+    <radialGradient id="glow" cx="0.22" cy="0.12" r="0.95">
+      <stop offset="0" stop-color="#7C6CFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#7C6CFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="228" y1="244" x2="796" y2="772">
+      <stop offset="0" stop-color="#9A86FF"/>
+      <stop offset="0.5" stop-color="#5B8BF5"/>
       <stop offset="1" stop-color="#22D3EE"/>
     </linearGradient>
-    <radialGradient id="sheen" cx="0.28" cy="0.12" r="0.85">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.20"/>
-      <stop offset="0.6" stop-color="#FFFFFF" stop-opacity="0.03"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
-    </radialGradient>
   </defs>
 
-  <rect width="1024" height="1024" rx="228" fill="url(#g)"/>
-  <rect width="1024" height="1024" rx="228" fill="url(#sheen)"/>
+  <rect width="1024" height="1024" rx="228" fill="#14161F"/>
+  <rect width="1024" height="1024" rx="228" fill="url(#glow)"/>
 
-  <g fill="none" stroke="#FFFFFF" stroke-width="58" stroke-linecap="round">
-    <path d="M-40 224 C 220 224 450 330 620 386"/>
-    <path d="M-40 512 H 596"/>
-    <path d="M-40 800 C 220 800 450 694 620 638"/>
+  <g fill="url(#g)">
+    <rect x="228" y="244" width="568" height="528" rx="126"/>
+    <path d="M300 706 L300 848 L428 734 Z"/>
   </g>
 
-  <circle cx="716" cy="512" r="186" fill="#FFFFFF"/>
-  <g fill="url(#g)">
-    <rect x="628" y="448" width="176" height="40" rx="20"/>
-    <rect x="628" y="536" width="176" height="40" rx="20"/>
+  <g fill="#FFFFFF">
+    <rect x="312" y="348" width="400" height="76" rx="38" opacity="0.40"/>
+    <rect x="312" y="450" width="332" height="76" rx="38" opacity="0.66"/>
+    <rect x="312" y="552" width="262" height="76" rx="38"/>
   </g>
 </svg>`
 
@@ -42,6 +40,7 @@ function render(size) {
 mkdirSync('public', { recursive: true })
 mkdirSync('../crates/desktop/icons', { recursive: true })
 mkdirSync('../docs/logo', { recursive: true })
+mkdirSync('.tmp', { recursive: true })
 
 writeFileSync('../docs/logo/im-hub.svg', svg)
 writeFileSync('../docs/logo/im-hub-1024.png', render(1024))
@@ -54,7 +53,7 @@ writeFileSync('../crates/desktop/icons/icon.png', render(512))
 
 const ico = await pngToIco(
   [256, 128, 64, 48, 32, 16].map((s) => {
-    const p = `${process.env.TEMP ?? '.'}/imhub-${s}.png`
+    const p = `.tmp/imhub-${s}.png`
     writeFileSync(p, render(s))
     return p
   }),
