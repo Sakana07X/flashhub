@@ -64,6 +64,36 @@ impl OneBotHttp {
         .map(|_| ())
     }
 
+    /// 发送私聊消息并返回 OneBot message_id（发送回执用）。
+    pub async fn send_private_msg_id(
+        &self,
+        user_id: &str,
+        text: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        let v = self
+            .call(
+                "send_private_msg",
+                json!({ "user_id": parse_id(user_id), "message": text }),
+            )
+            .await?;
+        Ok(v["data"]["message_id"].as_i64())
+    }
+
+    /// 发送群消息并返回 OneBot message_id。
+    pub async fn send_group_msg_id(
+        &self,
+        group_id: &str,
+        text: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        let v = self
+            .call(
+                "send_group_msg",
+                json!({ "group_id": parse_id(group_id), "message": text }),
+            )
+            .await?;
+        Ok(v["data"]["message_id"].as_i64())
+    }
+
     pub async fn get_login_info(&self) -> anyhow::Result<(String, String)> {
         let v = self.call("get_login_info", json!({})).await?;
         let uid = v["data"]["user_id"]

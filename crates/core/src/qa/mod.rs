@@ -97,10 +97,14 @@ pub fn pick(ev: &Event, role: &str, owner_qq: &str) -> Option<QaMessage> {
     })
 }
 
-pub async fn send_text(api: &OneBotHttp, target: &ReplyTarget, text: &str) -> anyhow::Result<()> {
+pub async fn send_text(
+    api: &OneBotHttp,
+    target: &ReplyTarget,
+    text: &str,
+) -> anyhow::Result<Option<i64>> {
     match target {
-        ReplyTarget::Private(uid) => api.send_private_msg(uid, text).await,
-        ReplyTarget::Group(gid) => api.send_group_msg(gid, text).await,
+        ReplyTarget::Private(uid) => api.send_private_msg_id(uid, text).await,
+        ReplyTarget::Group(gid) => api.send_group_msg_id(gid, text).await,
     }
 }
 
@@ -120,16 +124,16 @@ async fn send_and_log(
     api: &OneBotHttp,
     target: &ReplyTarget,
     text: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<i64>> {
     let r = send_text(api, target, text).await;
     let key = target.as_key();
     match &r {
-        Ok(()) => {
-            let _ = crate::outbound::record(pool, "qa", &key, text, Ok(())).await;
+        Ok(id) => {
+            let _ = crate::outbound::record(pool, "qa", &key, text, Ok(*id)).await;
         }
         Err(e) => {
             let msg = e.to_string();
-            let _ = crate::outbound::record(pool, "qa", &key, text, Err(msg.as_str())).await;
+            let _ = crate::outbound::record(pool, "qa", &key, text, Err(msg)).await;
         }
     }
     r

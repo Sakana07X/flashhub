@@ -108,15 +108,15 @@ impl PushService {
             let text = render(&group_id, &items);
             let ids: Vec<i64> = items.iter().map(|(id, _)| *id).collect();
 
-            match self.onebot.send_private_msg(&self.owner_qq, &text).await {
-                Ok(()) => {
+            match self.onebot.send_private_msg_id(&self.owner_qq, &text).await {
+                Ok(mid) => {
                     self.recent_sends.push_back(now);
                 let _ = crate::outbound::record(
                     &self.pool,
                     "push",
                     &format!("private:{}", self.owner_qq),
                     &text,
-                    Ok(()),
+                    Ok(mid),
                 )
                 .await;
                     report.sent += 1;
@@ -138,7 +138,7 @@ impl PushService {
                     "push",
                     &format!("private:{}", self.owner_qq),
                     &text,
-                    Err(msg.as_str()),
+                    Err(msg),
                 )
                 .await;
                     for id in ids {

@@ -1,0 +1,1 @@
+ALTER TABLE outbound ADD COLUMN msg_id INTEGER;

@@ -81,6 +81,7 @@ onMounted(load)
         <span :class="statusClass(o.status)">{{ o.status === 'sent' ? '已送达' : '失败' }}</span>
         <span class="badge">{{ kindLabel(o.kind) }}</span>
         <span class="text-[11px] muted">{{ o.target }}</span>
+        <span v-if="o.msg_id" class="text-[11px] muted">#{{ o.msg_id }}</span>
         <span class="ml-auto text-[11px] muted">{{ fmtTime(o.created_at) }}</span>
       </div>
       <p class="mt-2 text-[13px] leading-6 whitespace-pre-wrap">{{ o.text }}</p>
