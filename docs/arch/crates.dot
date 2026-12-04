@@ -1,0 +1,11 @@
+digraph {
+    0 [ label = "flash-hub-core" shape = box]
+    1 [ label = "flash-hub-server" shape = box]
+    2 [ label = "flash-hub-cli" shape = box]
+    3 [ label = "flash-hub-desktop" shape = box]
+    4 [ label = "flash-hub-relay" shape = box]
+    1 -> 0 [ ]
+    2 -> 0 [ ]
+    4 -> 0 [ ]
+}
+
