@@ -9,21 +9,11 @@
 把散在 QQ、微信里的群消息收进一处，规则先砍噪音，LLM 再判「值不值得打扰你」，
 最后经一个 QQ 小号私聊推到手边；也能直接在私聊里问它「昨天实验室群说了什么」。
 
-[![CI](https://github.com/Sakana07X/flashhub/actions/workflows/ci.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/ci.yml)
-[![Release](https://github.com/Sakana07X/flashhub/actions/workflows/release.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/release.yml)
-[![License](https://img.shields.io/badge/license-MIT-2ea043.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.1.0-7C6CFF.svg)](#)
-
 ![Rust](https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white)
 ![axum](https://img.shields.io/badge/axum-0.8-1f425f)
 ![SQLite](https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3.5-41B883?logo=vue.js&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
-![PWA](https://img.shields.io/badge/PWA-installable-5A0FC8?logo=pwa&logoColor=white)
-
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Web-6e7681)
-![Backend](https://img.shields.io/badge/backend-2C2G%20VPS%20friendly-4c8bf5)
-![Runtime](https://img.shields.io/badge/binary-musl%20static--pie-8B7CFF)
 
 </div>
 
