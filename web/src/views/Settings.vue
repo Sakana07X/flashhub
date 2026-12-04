@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, type Component } from 'vue'
+import { Monitor, Moon, Sun } from 'lucide-vue-next'
 import { api, type SettingsPatch } from '../api'
+import { setTheme, themeState as theme, type Theme } from '../theme'
 
 const loading = ref(true)
 const saving = ref(false)
@@ -22,6 +24,12 @@ const form = ref({
   filter_min_length: 4,
   keywordsText: '',
 })
+
+const appearances: { value: Theme; label: string; icon: Component }[] = [
+  { value: 'system', label: '跟随系统', icon: Monitor },
+  { value: 'light', label: '浅色', icon: Sun },
+  { value: 'dark', label: '深色', icon: Moon },
+]
 
 function covered(k: string) {
   return k in editable.value
@@ -118,6 +126,22 @@ onMounted(load)
         {{ saving ? '保存中…' : '保存' }}
       </button>
     </header>
+
+    <section class="glass px-4 py-4">
+      <h2 class="text-[13px] font-medium">外观</h2>
+      <div class="mt-3 grid grid-cols-3 gap-2">
+        <button
+          v-for="o in appearances"
+          :key="o.value"
+          class="btn justify-center gap-2"
+          :class="{ 'btn-primary': theme === o.value }"
+          @click="setTheme(o.value)"
+        >
+          <component :is="o.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{{ o.label }}</span>
+        </button>
+      </div>
+    </section>
 
     <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
     <p v-if="msg" class="glass px-4 py-3 text-[13px]" style="color: var(--ok)">{{ msg }}</p>
