@@ -183,20 +183,22 @@ fn render(group_id: &str, items: &[(i64, PushPayload)]) -> String {
 
 /// 纯函数：判断给定时刻是否落在静默区间（支持跨午夜）。
 pub fn is_quiet(quiet_hours: &[String], tz_offset_minutes: i32, now_ms: i64) -> bool {
-    if quiet_hours.len() != 2 {
+    if quiet_hours.len() < 2 || quiet_hours.len() % 2 != 0 {
         return false;
     }
-    let (Some(start), Some(end)) = (parse_hhmm(&quiet_hours[0]), parse_hhmm(&quiet_hours[1]))
-    else {
-        return false;
-    };
     let local = now_ms + (tz_offset_minutes as i64) * 60_000;
     let minute_of_day = (local / 60_000).rem_euclid(1440);
-    if start <= end {
-        minute_of_day >= start && minute_of_day < end
-    } else {
-        minute_of_day >= start || minute_of_day < end
-    }
+    // 支持多个区间：配置与面板都把一对起止时间视作一个区间。
+    quiet_hours.chunks_exact(2).any(|w| {
+        let (Some(start), Some(end)) = (parse_hhmm(&w[0]), parse_hhmm(&w[1])) else {
+            return false;
+        };
+        if start <= end {
+            minute_of_day >= start && minute_of_day < end
+        } else {
+            minute_of_day >= start || minute_of_day < end
+        }
+    })
 }
 
 fn parse_hhmm(s: &str) -> Option<i64> {

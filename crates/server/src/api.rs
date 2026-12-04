@@ -194,7 +194,7 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
         },
         "vision": { "mode": st.cfg.vision.mode, "max_edge_px": st.cfg.vision.max_edge_px },
         "push": {
-            "quiet_hours": hot.push.quiet_hours,
+            "quiet_hours": quiet_ranges(&hot.push.quiet_hours),
             "max_per_minute": hot.push.max_per_minute,
             "important_threshold": (hot.push.important_threshold as f64 * 100.0).round() / 100.0,
             "merge_window_sec": hot.push.merge_window_sec,
@@ -210,6 +210,14 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
             "big_http": st.cfg.onebot.big.http,
         }
     }))
+}
+
+/// 成对的起止时间渲染成「HH:MM-HH:MM」，前端每行一个区间。
+fn quiet_ranges(pairs: &[String]) -> Vec<String> {
+    pairs
+        .chunks_exact(2)
+        .map(|w| format!("{}-{}", w[0], w[1]))
+        .collect()
 }
 
 fn mask(s: &str) -> String {
