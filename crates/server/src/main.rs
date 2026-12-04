@@ -1,4 +1,10 @@
-use axum::{extract::State, routing::get, Json, Router};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
+use im_hub_core::ingest::{Ingest, IngestOutcome};
+use im_hub_core::onebot::event::Event;
 use im_hub_core::{store, Config};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -26,8 +32,10 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::load(&cfg_path)?;
     tracing::info!(version = im_hub_core::VERSION, config = %cfg_path.display(), "im-hub-server 启动");
 
-    let bind = cfg.server.bind.clone();
+    let api_addr: SocketAddr = cfg.server.bind.parse()?;
+    let ws_addr: SocketAddr = cfg.onebot.ws_bind.parse()?;
     let db_path = cfg.server.data_dir.join("hub.sqlite");
+
     let pool = store::open(&db_path).await?;
     store::migrate(&pool).await?;
     tracing::info!(db = %db_path.display(), "数据库就绪");
@@ -38,15 +46,28 @@ async fn main() -> anyhow::Result<()> {
         cfg: Arc::new(cfg),
     };
 
-    let app = Router::new()
+    let api_app = Router::new()
         .route("/api/health", get(health))
         .route("/api/status", get(status))
+        .route("/onebot/{account}", get(onebot_ws))
+        .with_state(state.clone());
+
+    let ws_app = Router::new()
+        .route("/onebot/{account}", get(onebot_ws))
         .with_state(state);
 
-    let addr: SocketAddr = bind.parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "HTTP 监听中");
-    axum::serve(listener, app).await?;
+    let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
+    let ws_listener = tokio::net::TcpListener::bind(ws_addr).await?;
+    tracing::info!(api = %api_addr, ws = %ws_addr, "监听中");
+
+    let ws_task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(ws_listener, ws_app).await {
+            tracing::error!(error = %e, "OneBot WS 服务退出");
+        }
+    });
+
+    axum::serve(api_listener, api_app).await?;
+    ws_task.abort();
     Ok(())
 }
 
@@ -75,7 +96,7 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
         "ok": true,
         "version": im_hub_core::VERSION,
         "uptime_s": s.started_at.elapsed().as_secs(),
-        "origin": s.cfg.owner.qq.is_empty(),
+        "owner_configured": !s.cfg.owner.qq.is_empty(),
     }))
 }
 
@@ -98,4 +119,50 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "onebot": {"small": "unknown", "big": "unknown"},
         "collectors": [],
     }))
+}
+
+async fn onebot_ws(
+    ws: WebSocketUpgrade,
+    Path(account): Path<String>,
+    State(st): State<AppState>,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, account, st))
+}
+
+async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
+    let role = match account.as_str() {
+        "small" => "interactive",
+        "big" => "readonly",
+        _ => {
+            tracing::warn!(%account, "未知 OneBot 账号路径");
+            let _ = socket.send(WsMessage::Close(None)).await;
+            return;
+        }
+    };
+
+    let ingest = Ingest::new(st.pool.clone());
+    tracing::info!(%account, %role, "OneBot 实例已连接");
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        match msg {
+            WsMessage::Text(t) => {
+                let text = t.as_str();
+                match serde_json::from_str::<Event>(text) {
+                    Ok(ev) => match ingest.handle(role, ev, text).await {
+                        Ok(IngestOutcome::Stored(id)) => {
+                            tracing::debug!(id, %account, "消息已入库");
+                        }
+                        Ok(other) => tracing::trace!(?other, "跳过的消息"),
+                        Err(e) => tracing::warn!(error = %e, "入库失败"),
+                    },
+                    Err(e) => tracing::debug!(error = %e, "事件解析失败"),
+                }
+            }
+            WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+            WsMessage::Close(_) => break,
+            WsMessage::Binary(_) => {}
+        }
+    }
+
+    tracing::info!(%account, "OneBot 实例断开");
 }

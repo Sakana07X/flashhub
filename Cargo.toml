@@ -5,9 +5,7 @@ members = ["crates/core", "crates/server", "crates/cli", "crates/desktop"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
 license = "MIT"
-authors = ["Sakana07X"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -18,7 +16,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 thiserror = "2"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 
