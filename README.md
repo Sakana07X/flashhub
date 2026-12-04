@@ -12,7 +12,7 @@
 [![License](https://img.shields.io/badge/license-MIT-2ea043.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.1.0-7C6CFF.svg)](#)
 
-![Rust](https://img.shields.io/badge/Rust-2021-000000?logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white)
 ![axum](https://img.shields.io/badge/axum-0.8-1f425f)
 ![SQLite](https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3.5-41B883?logo=vue.js&logoColor=white)
