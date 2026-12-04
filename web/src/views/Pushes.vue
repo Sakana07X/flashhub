@@ -75,7 +75,7 @@ onMounted(load)
     </header>
 
     <p v-if="testMsg" class="glass px-4 py-3 text-[13px]">{{ testMsg }}</p>
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
+    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
 
     <div v-if="!items.length && !loading" class="glass px-6 py-12 text-center">
       <p class="text-sm">还没有推送</p>
@@ -91,7 +91,7 @@ onMounted(load)
         </span>
       </div>
       <p class="mt-2 text-[13px] leading-6 whitespace-pre-wrap">{{ summary(p.payload) }}</p>
-      <p v-if="p.retry" class="mt-1 text-[11px]" style="color: #fbbf24">重试 {{ p.retry }} 次</p>
+      <p v-if="p.retry" class="mt-1 text-[11px]" style="color: var(--warn)">重试 {{ p.retry }} 次</p>
     </article>
 
     <h2 class="pt-3 text-[13px] font-medium">最近发送 · 出站审计</h2>
@@ -107,7 +107,7 @@ onMounted(load)
         <span class="ml-auto text-[11px] muted">{{ fmtTime(o.created_at) }}</span>
       </div>
       <p class="mt-2 text-[13px] leading-6 whitespace-pre-wrap">{{ o.text }}</p>
-      <p v-if="o.error" class="mt-1 text-[11px]" style="color: #ff7b7b">{{ o.error }}</p>
+      <p v-if="o.error" class="mt-1 text-[11px]" style="color: var(--danger)">{{ o.error }}</p>
     </article>
   </div>
 </template>

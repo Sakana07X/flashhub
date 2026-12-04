@@ -59,3 +59,28 @@
 
 - 把着色器参数（强度/速度/配色）暴露到设置页，写入 `settings` 表，无需改代码调氛围。
 - 若将来要做 3D 消息星系或万点级图表，再引入 WebGPU compute；届时复用同一套「装饰层 canvas + DOM 内容层」结构。
+## 8. 移动端修正与深浅模式
+
+移动端实测定位到三类显示问题（切割感、极光偏淡、缺少深浅切换），根因与修复如下：
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 手机上出现硬边/块状「切割」 | 旧着色器大量使用反向 `smoothstep(high, low, x)`。GLSL 规范要求 `edge0 < edge1`，反向是**未定义行为**：桌面 GPU 多数容错，移动 GPU（Mali/Adreno/Apple）直接退化成硬边 | 全部改写为 `1.0 - smoothstep(low, high, x)` |
+| 移动端图案被拉伸、边缘撕裂 | 缓冲区尺寸取 `window.innerWidth/innerHeight`，而 CSS 尺寸由 `inset:0` 决定；iOS 地址栏收放时二者错位 | 改取 `canvas.clientWidth/clientHeight`，并用 `ResizeObserver` + `visualViewport` 去抖 100ms |
+| 竖屏画面中段被压暗成一条横带 | 坐标按 `min(w,h)` 归一化，竖屏时 `p.y` 到 ±1.5，晕影半径固定 → 暗环落在画面中部 | 坐标改 `(uv - 0.5) * vec2(aspect, 1.0)`，晕影用 uv 椭圆 + 宽过渡（`0.05 → 0.90`） |
+| 极光「不明显」 | 三层强度只有 0.52/0.26/0.20，又被中心压暗乘到 0.48 | 提到 0.95/0.55/0.45，中心不再压到 0.48（改为 `mix(1.06, 0.66, d)`，中心略提亮、四角压暗） |
+
+### 深浅模式
+
+- 三态：`system`（默认）/ `light` / `dark`，写 `localStorage.imhub.theme`；`?theme=light|dark|system` 可一次性覆盖（手机分享链接即可切）。
+- 首屏防闪：`index.html` 里一段内联脚本在样式加载前算好 `data-theme` 并同步 `<meta name="theme-color">`；同时声明 `<meta name="color-scheme" content="light dark">`，让原生滚动条/表单控件一起换肤。
+- 令牌化：`style.css` 的 `:root` 定义暗色，`:root[data-theme='light']` 覆盖亮色（背景、文字、玻璃基底、边框、阴影、强调色、徽章色全部换一套）。玻璃卡片自带基底色（暗色 `rgba(17,19,27,.55)`、亮色 `rgba(255,255,255,.62)`），保证极光再亮文字对比度也 ≥ 4.5:1。
+- 着色器跟随：`backdrop.ts` 用 `MutationObserver` 盯 `data-theme`，切换时只换 4 个颜色 uniform，不重建 WebGL 上下文；亮色用更深的青/粉，避免白底上糊成一片。
+- 切换入口：侧栏底部「外观：跟随系统 / 浅色 / 深色」按钮循环切换（移动端默认跟随系统，或用 URL 参数）。
+
+### 刷新率
+
+- 去掉 30fps 节流，默认每个 `requestAnimationFrame` 都渲染，即跟着设备刷新率跑（60Hz / 120Hz 都满帧）。
+- 页面隐藏立即停帧；`?bg=eco` 可切省电模式（DPR 1 + 30fps），作为移动端发热时的退路。
+- DPR 上限 2：3x 屏按 2x 渲染，视觉几乎无差，填充率省一半，反而更容易顶满高刷。
+- 尺寸检测移出渲染循环（只由 ResizeObserver 触发），避免每帧读 `clientWidth` 造成强制布局。

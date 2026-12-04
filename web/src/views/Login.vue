@@ -34,8 +34,8 @@ async function submit() {
     <div class="glass w-full max-w-sm p-6">
       <div class="mb-6 flex items-center gap-3">
         <div
-          class="grid h-11 w-11 place-items-center rounded-2xl text-base font-bold text-[#08090d]"
-          style="background: linear-gradient(135deg, #7c6cff, #22d3ee)"
+          class="grid h-11 w-11 place-items-center rounded-2xl text-base font-bold text-[var(--accent-ink)]"
+          style="background: linear-gradient(135deg, var(--accent), var(--accent-alt))"
         >
           ih
         </div>
@@ -55,7 +55,7 @@ async function submit() {
           autocomplete="current-password"
           placeholder="粘贴服务器面板令牌"
         />
-        <p v-if="err" class="text-[12px]" style="color: #ff7b7b">{{ err }}</p>
+        <p v-if="err" class="text-[12px]" style="color: var(--danger)">{{ err }}</p>
         <button class="btn btn-primary w-full" :disabled="busy" type="submit">
           {{ busy ? '验证中…' : '进入' }}
         </button>

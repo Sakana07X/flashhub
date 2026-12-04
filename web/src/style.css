@@ -13,8 +13,98 @@
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", monospace;
 }
 
+/* ── 主题令牌：暗色为默认，[data-theme="light"] 覆盖 ─────────────────
+   用变量而不是 light-dark()：两套配色差异大（玻璃底、阴影、强调色都要换），
+   显式覆盖比逐个 light-dark() 更好读，也不受 color-scheme 继承影响。      */
 :root {
   color-scheme: dark;
+
+  --bg: #0a0b0f;
+  --bg-soft: #0f1117;
+  --fg: #f5f7fa;
+  --fg-dim: rgba(245, 247, 250, 0.72);
+  --fg-mute: rgba(245, 247, 250, 0.55);
+  --line: rgba(255, 255, 255, 0.12);
+  --line-strong: rgba(255, 255, 255, 0.22);
+
+  /* 玻璃卡片自带深色基底，极光再亮也不影响文字对比度 */
+  --glass-bg: rgba(17, 19, 27, 0.55);
+  --glass-bg-hover: rgba(24, 27, 38, 0.72);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-border-hover: rgba(255, 255, 255, 0.24);
+  --glass-shadow: 0 8px 32px rgba(0, 0, 0, 0.42);
+  --glass-shadow-hover: 0 16px 48px rgba(0, 0, 0, 0.55);
+
+  --field-bg: rgba(0, 0, 0, 0.28);
+  --field-border: rgba(255, 255, 255, 0.14);
+  --field-ph: rgba(245, 247, 250, 0.4);
+
+  --accent: #7c6cff;
+  --accent-alt: #22d3ee;
+  --accent-ink: #08090d;
+  --accent-soft: rgba(124, 108, 255, 0.18);
+
+  --ok: #34d399;
+  --ok-bg: rgba(52, 211, 153, 0.1);
+  --ok-line: rgba(52, 211, 153, 0.4);
+  --warn: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.1);
+  --warn-line: rgba(251, 191, 36, 0.4);
+  --danger: #ff7b7b;
+  --danger-bg: rgba(255, 93, 93, 0.1);
+  --danger-line: rgba(255, 93, 93, 0.4);
+
+  --aurora-1: rgba(124, 108, 255, 0.32);
+  --aurora-2: rgba(34, 211, 238, 0.2);
+  --aurora-3: rgba(236, 72, 153, 0.14);
+
+  --scroll-thumb: rgba(255, 255, 255, 0.14);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.26);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --bg: #eef1f7;
+  --bg-soft: #e6ebf3;
+  --fg: #0f131b;
+  --fg-dim: rgba(15, 19, 27, 0.74);
+  --fg-mute: rgba(15, 19, 27, 0.56);
+  --line: rgba(15, 19, 27, 0.1);
+  --line-strong: rgba(15, 19, 27, 0.2);
+
+  --glass-bg: rgba(255, 255, 255, 0.62);
+  --glass-bg-hover: rgba(255, 255, 255, 0.8);
+  --glass-border: rgba(15, 19, 27, 0.1);
+  --glass-border-hover: rgba(15, 19, 27, 0.2);
+  --glass-shadow: 0 8px 32px rgba(16, 24, 40, 0.1);
+  --glass-shadow-hover: 0 16px 48px rgba(16, 24, 40, 0.16);
+
+  --field-bg: rgba(255, 255, 255, 0.75);
+  --field-border: rgba(15, 19, 27, 0.14);
+  --field-ph: rgba(15, 19, 27, 0.42);
+
+  --accent: #5b4be0;
+  --accent-alt: #0e93ad;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(91, 75, 224, 0.14);
+
+  --ok: #0f8a58;
+  --ok-bg: rgba(15, 138, 88, 0.1);
+  --ok-line: rgba(15, 138, 88, 0.32);
+  --warn: #8f5d09;
+  --warn-bg: rgba(143, 93, 9, 0.1);
+  --warn-line: rgba(143, 93, 9, 0.32);
+  --danger: #c02b2b;
+  --danger-bg: rgba(192, 43, 43, 0.09);
+  --danger-line: rgba(192, 43, 43, 0.3);
+
+  --aurora-1: rgba(124, 108, 255, 0.28);
+  --aurora-2: rgba(34, 211, 238, 0.2);
+  --aurora-3: rgba(236, 72, 153, 0.13);
+
+  --scroll-thumb: rgba(15, 19, 27, 0.18);
+  --scroll-thumb-hover: rgba(15, 19, 27, 0.32);
 }
 
 html,
@@ -25,39 +115,45 @@ body,
 
 body {
   margin: 0;
-  background: #0a0b0f;
-  color: #f5f7fa;
+  background: var(--bg);
+  color: var(--fg);
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 22px;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* 极光只画在固定层：模糊一次，而不是每张卡片都 backdrop-filter */
+/* 极光只画在固定层：模糊一次，而不是每张卡片都 backdrop-filter。
+   WebGL2 接管时（html[data-bg='gpu']）这一层被隐藏，见 gpu/backdrop.css。 */
 .aurora {
   position: fixed;
   inset: 0;
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(42% 38% at 16% 10%, rgba(124, 108, 255, 0.32), transparent 70%),
-    radial-gradient(36% 34% at 84% 6%, rgba(34, 211, 238, 0.2), transparent 70%),
-    radial-gradient(46% 44% at 62% 96%, rgba(236, 72, 153, 0.14), transparent 72%);
+    radial-gradient(42% 38% at 16% 10%, var(--aurora-1), transparent 70%),
+    radial-gradient(36% 34% at 84% 6%, var(--aurora-2), transparent 70%),
+    radial-gradient(46% 44% at 62% 96%, var(--aurora-3), transparent 72%);
 }
 
 .glass {
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
   backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.42);
+  box-shadow: var(--glass-shadow);
   border-radius: 16px;
+  transition:
+    background 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .glass-soft {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
   backdrop-filter: blur(12px) saturate(130%);
   -webkit-backdrop-filter: blur(12px) saturate(130%);
   border-radius: 12px;
@@ -71,9 +167,9 @@ body {
     transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .glass-hover:hover {
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.22);
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+  background: var(--glass-bg-hover);
+  border-color: var(--glass-border-hover);
+  box-shadow: var(--glass-shadow-hover);
 }
 
 .btn {
@@ -85,9 +181,9 @@ body {
   padding: 8px 14px;
   font-size: 13px;
   font-weight: 500;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f5f7fa;
+  border: 1px solid var(--field-border);
+  background: var(--field-bg);
+  color: var(--fg);
   cursor: pointer;
   transition:
     background 120ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -95,40 +191,48 @@ body {
     transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .btn:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.24);
+  background: var(--glass-bg-hover);
+  border-color: var(--line-strong);
 }
 .btn:active {
   transform: scale(0.97);
 }
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
 .btn-primary {
-  background: linear-gradient(135deg, #7c6cff, #22d3ee);
+  background: linear-gradient(135deg, var(--accent), var(--accent-alt));
   border-color: transparent;
-  color: #08090d;
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .btn-primary:hover {
   filter: brightness(1.08);
-  background: linear-gradient(135deg, #7c6cff, #22d3ee);
+  background: linear-gradient(135deg, var(--accent), var(--accent-alt));
 }
 
 .field {
   width: 100%;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--field-border);
+  background: var(--field-bg);
   padding: 10px 12px;
-  color: #f5f7fa;
+  color: var(--fg);
   font-size: 14px;
   outline: none;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    background 120ms ease;
 }
 .field::placeholder {
-  color: rgba(245, 247, 250, 0.4);
+  color: var(--field-ph);
 }
 .field:focus {
-  border-color: rgba(124, 108, 255, 0.7);
-  box-shadow: 0 0 0 3px rgba(124, 108, 255, 0.18);
+  border-color: color-mix(in oklab, var(--accent) 70%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .badge {
@@ -138,28 +242,38 @@ body {
   padding: 1px 8px;
   font-size: 11px;
   line-height: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: rgba(245, 247, 250, 0.72);
+  border: 1px solid var(--line);
+  color: var(--fg-dim);
   white-space: nowrap;
 }
 .badge-ok {
-  border-color: rgba(52, 211, 153, 0.4);
-  color: #34d399;
-  background: rgba(52, 211, 153, 0.1);
+  border-color: var(--ok-line);
+  color: var(--ok);
+  background: var(--ok-bg);
 }
 .badge-warn {
-  border-color: rgba(251, 191, 36, 0.4);
-  color: #fbbf24;
-  background: rgba(251, 191, 36, 0.1);
+  border-color: var(--warn-line);
+  color: var(--warn);
+  background: var(--warn-bg);
 }
 .badge-danger {
-  border-color: rgba(255, 93, 93, 0.4);
-  color: #ff7b7b;
-  background: rgba(255, 93, 93, 0.1);
+  border-color: var(--danger-line);
+  color: var(--danger);
+  background: var(--danger-bg);
 }
 
 .muted {
-  color: rgba(245, 247, 250, 0.6);
+  color: var(--fg-mute);
+}
+.dim {
+  color: var(--fg-dim);
+}
+
+/* 当前导航项：亮色下用浅色叠加，暗色下用深色叠加，统一走变量 */
+.nav-active {
+  background: var(--glass-bg-hover);
+  border: 1px solid var(--line-strong);
+  color: var(--fg);
 }
 
 ::-webkit-scrollbar {
@@ -167,13 +281,13 @@ body {
   height: 10px;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--scroll-thumb);
   border-radius: 999px;
   border: 3px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.26);
+  background: var(--scroll-thumb-hover);
   background-clip: content-box;
 }
 ::-webkit-scrollbar-track {

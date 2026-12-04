@@ -1,20 +1,22 @@
-/* WebGL2 背景层：固定满屏、不拦事件；接管后隐藏 CSS 极光作为降级保留。 */
+/* 全屏背景画布：位于所有内容之下，只画氛围，不接收指针 */
 .gpu-backdrop {
   position: fixed;
   inset: 0;
+  z-index: 0;
   display: block;
   width: 100%;
   height: 100%;
-  z-index: 0;
   pointer-events: none;
-  background: #0a0b0f;
+  /* 与主题同色，避免首帧或未覆盖区域出现硬边 */
+  background: var(--bg, #0a0b0f);
 }
 
+/* GPU 接管时隐藏 CSS 极光，避免两层叠加过曝 */
 html[data-bg='gpu'] .aurora {
   display: none;
 }
 
-/* 系统要求减少动效时永不接管，直接走 CSS 静态渐变 */
+/* 用户要求减少动态效果时不画（JS 侧也已跳过创建） */
 @media (prefers-reduced-motion: reduce) {
   .gpu-backdrop {
     display: none;

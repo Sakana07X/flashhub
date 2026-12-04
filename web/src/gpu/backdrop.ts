@@ -1,12 +1,16 @@
 // WebGL2 背景渲染器：接管氛围层，失败则静默回退到 CSS 极光。
-import { FRAG_SRC, VERT_SRC } from './shader'
+// 刷新率：默认每帧渲染（跟着设备刷新率跑）；?bg=eco 省电（DPR 1 + 30fps）。
+import { FRAG_SRC, PALETTE, VERT_SRC } from './shader'
 import './backdrop.css'
 
 const PREF_KEY = 'imhub.bg'
-const MAX_DPR = 1.5
-const FRAME_MS = 1000 / 30
+const ECO_KEY = 'imhub.bg.eco'
+const MAX_DPR = 2
+const ECO_FRAME_MS = 1000 / 30
 
-function wanted(): boolean {
+type Mode = 'off' | 'gpu' | 'eco'
+
+function readMode(): Mode {
   const forced = new URLSearchParams(location.search).get('bg')
   if (forced === 'off') {
     try {
@@ -14,20 +18,31 @@ function wanted(): boolean {
     } catch {
       /* 隐私模式忽略 */
     }
-    return false
+    return 'off'
+  }
+  if (forced === 'eco') {
+    try {
+      localStorage.setItem(PREF_KEY, 'gpu')
+      localStorage.setItem(ECO_KEY, '1')
+    } catch {
+      /* 忽略 */
+    }
+    return 'eco'
   }
   if (forced === 'gpu' || forced === 'on') {
     try {
       localStorage.setItem(PREF_KEY, 'gpu')
+      localStorage.removeItem(ECO_KEY)
     } catch {
       /* 忽略 */
     }
-    return true
+    return 'gpu'
   }
   try {
-    return localStorage.getItem(PREF_KEY) !== 'off'
+    if (localStorage.getItem(PREF_KEY) === 'off') return 'off'
+    return localStorage.getItem(ECO_KEY) === '1' ? 'eco' : 'gpu'
   } catch {
-    return true
+    return 'gpu'
   }
 }
 
@@ -64,9 +79,12 @@ function link(gl: WebGL2RenderingContext): WebGLProgram | null {
 }
 
 export function installBackdrop(): void {
-  if (typeof window === 'undefined' || !wanted()) return
+  if (typeof window === 'undefined') return
+  const mode = readMode()
+  if (mode === 'off') return
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
 
+  const eco = mode === 'eco'
   const canvas = document.createElement('canvas')
   canvas.className = 'gpu-backdrop'
   canvas.setAttribute('aria-hidden', 'true')
@@ -78,7 +96,6 @@ export function installBackdrop(): void {
     stencil: false,
     premultipliedAlpha: false,
     preserveDrawingBuffer: false,
-    powerPreference: 'low-power',
   })
   if (!gl) return
 
@@ -88,6 +105,11 @@ export function installBackdrop(): void {
   const uRes = gl.getUniformLocation(prog, 'u_res')
   const uTime = gl.getUniformLocation(prog, 'u_time')
   const uMotion = gl.getUniformLocation(prog, 'u_motion')
+  const uLight = gl.getUniformLocation(prog, 'u_light')
+  const uBase = gl.getUniformLocation(prog, 'u_base')
+  const uC1 = gl.getUniformLocation(prog, 'u_c1')
+  const uC2 = gl.getUniformLocation(prog, 'u_c2')
+  const uC3 = gl.getUniformLocation(prog, 'u_c3')
 
   gl.useProgram(prog)
   gl.bindVertexArray(gl.createVertexArray())
@@ -96,14 +118,37 @@ export function installBackdrop(): void {
 
   let raf = 0
   let running = false
-  let visible = document.visibilityState === 'visible'
   let lastPaint = 0
+  let theme: 'light' | 'dark' = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
   const t0 = performance.now()
 
+  function pushPalette() {
+    const p = PALETTE[theme]
+    gl!.uniform1f(uLight, theme === 'light' ? 1 : 0)
+    gl!.uniform3f(uBase, p.base[0], p.base[1], p.base[2])
+    gl!.uniform3f(uC1, p.c1[0], p.c1[1], p.c1[2])
+    gl!.uniform3f(uC2, p.c2[0], p.c2[1], p.c2[2])
+    gl!.uniform3f(uC3, p.c3[0], p.c3[1], p.c3[2])
+  }
+  pushPalette()
+
+  // 主题切换（含系统深浅变化）时换调色板，不重建上下文
+  const themeObserver = new MutationObserver(() => {
+    const next = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
+    if (next === theme) return
+    theme = next
+    pushPalette()
+  })
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+
   function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR)
-    const w = Math.max(1, Math.floor(window.innerWidth * dpr))
-    const h = Math.max(1, Math.floor(window.innerHeight * dpr))
+    // 用布局尺寸而不是 window.innerWidth：移动端地址栏收放时二者会错位，旧版因此拉伸/撕裂
+    const cw = canvas.clientWidth || window.innerWidth
+    const ch = canvas.clientHeight || window.innerHeight
+    const cap = eco ? 1 : MAX_DPR
+    const dpr = Math.min(window.devicePixelRatio || 1, cap)
+    const w = Math.max(1, Math.round(cw * dpr))
+    const h = Math.max(1, Math.round(ch * dpr))
     if (canvas.width === w && canvas.height === h) return
     canvas.width = w
     canvas.height = h
@@ -111,9 +156,8 @@ export function installBackdrop(): void {
   }
 
   function paint(now: number) {
-    if (now - lastPaint < FRAME_MS) return
+    if (eco && now - lastPaint < ECO_FRAME_MS) return
     lastPaint = now
-    resize()
     gl!.uniform2f(uRes, canvas.width, canvas.height)
     gl!.uniform1f(uTime, (now - t0) / 1000)
     gl!.uniform1f(uMotion, 1)
@@ -123,47 +167,54 @@ export function installBackdrop(): void {
   function loop(now: number) {
     if (!running) return
     raf = requestAnimationFrame(loop)
-    if (!visible) return
+    if (document.visibilityState !== 'visible') return
     paint(now)
   }
 
   function start() {
     if (running) return
     running = true
-    document.documentElement.dataset.bg = 'gpu'
     resize()
-    // 先画一帧，避免首帧空白
-    paint(performance.now())
+    document.documentElement.dataset.bg = 'gpu'
     raf = requestAnimationFrame(loop)
   }
 
   function stop() {
     running = false
-    if (raf) cancelAnimationFrame(raf)
-    raf = 0
-    delete document.documentElement.dataset.bg
+    cancelAnimationFrame(raf)
   }
 
+  start()
+
+  // 尺寸变化：ResizeObserver + 可视视口（iOS 地址栏）双保险，100ms 去抖避免频繁重建缓冲
+  let rt = 0
+  const onResize = () => {
+    window.clearTimeout(rt)
+    rt = window.setTimeout(() => {
+      if (!running) return
+      resize()
+      paint(performance.now())
+    }, 100)
+  }
+  try {
+    new ResizeObserver(onResize).observe(canvas)
+  } catch {
+    window.addEventListener('resize', onResize, { passive: true })
+  }
+  window.visualViewport?.addEventListener('resize', onResize, { passive: true })
+  window.addEventListener('orientationchange', onResize, { passive: true })
+
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      running = false
-      if (raf) cancelAnimationFrame(raf)
-      raf = 0
-    } else if (!running) {
-      running = true
-      visible = true
-      raf = requestAnimationFrame(loop)
-    }
-    visible = document.visibilityState === 'visible'
+    if (document.visibilityState === 'visible') start()
+    else stop()
   })
 
-  window.addEventListener('resize', resize)
   canvas.addEventListener('webglcontextlost', (e) => {
     e.preventDefault()
     stop()
-    document.documentElement.dataset.bg = ''
+    delete document.documentElement.dataset.bg
   })
-  canvas.addEventListener('webglcontextrestored', () => start())
-
-  start()
+  canvas.addEventListener('webglcontextrestored', () => {
+    start()
+  })
 }
