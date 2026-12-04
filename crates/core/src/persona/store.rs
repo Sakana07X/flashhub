@@ -297,6 +297,103 @@ pub fn view(p: Persona) -> super::PersonaView {
     p.into()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store as db;
+
+    async fn fresh() -> SqlitePool {
+        let dir = std::env::temp_dir().join(format!("imhub-persona-{}", new_id('t')));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pool = db::open(&dir.join("t.sqlite")).await.expect("open");
+        db::migrate(&pool).await.expect("migrate");
+        pool
+    }
+
+    fn input(id: &str) -> PersonaInput {
+        PersonaInput {
+            persona_id: Some(id.to_string()),
+            name: Some("测试".into()),
+            system_prompt: "你是测试角色".into(),
+            begin_dialogs: vec![
+                Dialog { role: "user".into(), content: "你好".into() },
+                Dialog { role: "assistant".into(), content: "你好呀".into() },
+            ],
+            tools: Some(vec!["search_messages".into()]),
+            skills: None,
+            custom_error_message: None,
+            folder_id: None,
+            sort_order: Some(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_persona_is_created_once() {
+        let pool = fresh().await;
+        ensure_default(&pool).await.unwrap();
+        ensure_default(&pool).await.unwrap();
+        let all = list(&pool).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].persona_id, DEFAULT_PERSONA_ID);
+        assert_eq!(all[0].system_prompt, DEFAULT_SYSTEM_PROMPT);
+    }
+
+    #[tokio::test]
+    async fn create_update_delete_roundtrip() {
+        let pool = fresh().await;
+        let p = create(&pool, &input("lab-ta")).await.unwrap();
+        assert_eq!(p.persona_id, "lab-ta");
+        assert_eq!(dialogs_of(&p).len(), 2);
+        assert_eq!(p.tools.as_deref(), Some("[\"search_messages\"]"));
+
+        let mut upd = input("lab-ta");
+        upd.system_prompt = "改过的".into();
+        upd.begin_dialogs.clear();
+        let p2 = update(&pool, "lab-ta", &upd).await.unwrap().unwrap();
+        assert_eq!(p2.system_prompt, "改过的");
+        assert_eq!(p2.begin_dialogs, "[]");
+
+        assert!(remove(&pool, "lab-ta").await.unwrap());
+        assert!(get(&pool, "lab-ta").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn validation_rejects_bad_input() {
+        let pool = fresh().await;
+        let mut odd = input("x");
+        odd.begin_dialogs.pop();
+        assert!(create(&pool, &odd).await.unwrap_err().contains("偶数"));
+
+        let mut empty = input("y");
+        empty.system_prompt = "   ".into();
+        assert!(create(&pool, &empty).await.unwrap_err().contains("system_prompt"));
+
+        assert!(create(&pool, &input(DEFAULT_PERSONA_ID)).await.unwrap_err().contains("内置"));
+    }
+
+    #[tokio::test]
+    async fn default_cannot_be_deleted() {
+        let pool = fresh().await;
+        ensure_default(&pool).await.unwrap();
+        assert!(remove(&pool, DEFAULT_PERSONA_ID).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn binding_upsert_overwrites_same_scope() {
+        let pool = fresh().await;
+        ensure_default(&pool).await.unwrap();
+        create(&pool, &input("a")).await.unwrap();
+        create(&pool, &input("b")).await.unwrap();
+        upsert_binding(&pool, "a", "conversation", "panel:web", 5).await.unwrap();
+        let r = upsert_binding(&pool, "b", "conversation", "panel:web", 9).await.unwrap();
+        assert_eq!(r.persona_id, "b");
+        assert_eq!(r.priority, 9);
+        assert_eq!(list_bindings(&pool).await.unwrap().len(), 1);
+        assert!(upsert_binding(&pool, "a", "bad-scope", "", 0).await.is_err());
+    }
+}
+
 /// 便捷：解析开场对话。
 pub fn dialogs_of(p: &Persona) -> Vec<Dialog> {
     serde_json::from_str(&p.begin_dialogs).unwrap_or_default()
