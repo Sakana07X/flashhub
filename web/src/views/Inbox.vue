@@ -51,17 +51,17 @@ function onSearch() {
     <header class="glass flex flex-wrap items-center gap-2 p-3">
       <input
         v-model="q"
-        class="field flex-1 min-w-[180px]"
+        class="field w-full sm:w-auto sm:flex-1 sm:min-w-[180px]"
         placeholder="搜索消息内容"
         @keyup.enter="onSearch"
       />
-      <select v-model="source" class="field shrink-0" style="width: auto; max-width: 180px" @change="onSearch">
+      <select v-model="source" class="field min-w-0 flex-1 sm:w-auto sm:flex-none" style="max-width: 180px" @change="onSearch">
         <option value="">全部来源</option>
         <option v-for="s in sources" :key="s.id" :value="s.external_id">
           {{ s.name || s.external_id }}
         </option>
       </select>
-      <button class="btn" @click="onSearch">查询</button>
+      <button class="btn shrink-0" @click="onSearch">查询</button>
     </header>
 
     <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
@@ -78,7 +78,7 @@ function onSearch() {
       :key="m.id"
       class="glass glass-hover flex gap-3 px-4 py-3"
     >
-      <time class="w-[78px] shrink-0 pt-0.5 text-[11px] leading-4 tabular-nums whitespace-nowrap muted">{{ fmtTime(m.ts) }}</time>
+      <time class="w-[62px] shrink-0 pt-0.5 text-[11px] sm:w-[78px] leading-4 tabular-nums whitespace-nowrap muted">{{ fmtTime(m.ts) }}</time>
       <div class="min-w-0 flex-1">
         <div class="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
           <span class="badge">{{ m.platform === 'qq' ? 'QQ' : '微信' }}</span>

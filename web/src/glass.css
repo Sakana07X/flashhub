@@ -207,6 +207,26 @@
 /* ── 悬浮圆形玻璃钮（登录页主题切换）。
       .glass 自带 position: relative，特异性与 Tailwind 的 .fixed 相同且后定义，
       会把它压回文档流里被 grid 居中——所以定位必须写在这里。 */
+/* .glass 为了给伪元素做定位上下文要 position: relative，
+   但它未分层，而 Tailwind 的 .fixed 在 @layer utilities 里，
+   未分层样式永远赢——于是 class="glass fixed" 的元素会被压回文档流。
+   这里按定位类补回更高特异性的声明。 */
+.glass.fixed,
+.glass-soft.fixed,
+.glass.theme-fab {
+  position: fixed;
+}
+
+.glass.absolute,
+.glass-soft.absolute {
+  position: absolute;
+}
+
+.glass.sticky,
+.glass-soft.sticky {
+  position: sticky;
+}
+
 .theme-fab {
   position: fixed;
   inset: auto max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom))
