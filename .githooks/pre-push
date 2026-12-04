@@ -1,0 +1,25 @@
+#!/bin/sh
+# 阻止直接推送 main：仓库仅有本地防线（GitHub 免费私有库不支持分支保护）。
+# 确需直推：FLASHHUB_ALLOW_MAIN_PUSH=1 git push ...
+if [ "${FLASHHUB_ALLOW_MAIN_PUSH:-0}" = "1" ]; then
+  exit 0
+fi
+blocked=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main)
+      blocked=1
+      printf '\033[31m拒绝直推 main\033[0m: %s\n' "$local_sha" >&2
+      ;;
+  esac
+done
+if [ "$blocked" = "1" ]; then
+  cat >&2 <<'MSG'
+
+main 是受保护分支：请开分支 → 提 PR → 走 CI 后合并。
+  git switch -c feat/xxx && git push -u origin feat/xxx && gh pr create --fill
+临时绕过：FLASHHUB_ALLOW_MAIN_PUSH=1 git push origin main
+MSG
+  exit 1
+fi
+exit 0
