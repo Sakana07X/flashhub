@@ -185,5 +185,7 @@ FlashHub/
 
 ## 许可
 
-[MIT](LICENSE)。界面图标来自 [lucide](https://lucide.dev)（ISC）；Liquid Glass 材质模型参考
-[glisse](https://github.com/0kzh/glisse)（MIT）的公开规范移植为 CSS。仓库不包含任何第三方协议端二进制。
+[GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）：分发或修改都要保留同一许可并公开源码；通过网络提供服务时，使用者也有权拿到对应源码。
+
+界面图标来自 [lucide](https://lucide.dev)（ISC）；Liquid Glass 材质模型参考
+[glisse](https://github.com/0kzh/glisse)（MIT）的公开规范移植为 CSS，这两部分仍遵循各自原许可。仓库不包含任何第三方协议端二进制。

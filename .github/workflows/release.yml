@@ -46,7 +46,7 @@ jobs:
              target/x86_64-unknown-linux-musl/release/flash-hub-cli \
              target/x86_64-unknown-linux-musl/release/flash-hub-relay "dist/${OUT}/"
           cp -r web/dist/. "dist/${OUT}/web/"
-          cp config.example.toml deploy/nginx-flashhub.conf "dist/${OUT}/"
+          cp config.example.toml deploy/nginx-flashhub.conf LICENSE "dist/${OUT}/"
           tar -C dist -czf "dist/${OUT}.tar.gz" "${OUT}"
           (cd dist && sha256sum "${OUT}.tar.gz" > "${OUT}.tar.gz.sha256")
       - uses: actions/upload-artifact@v7
@@ -85,7 +85,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$out/web" | Out-Null
           Copy-Item target/release/flash-hub-server.exe, target/release/flash-hub-cli.exe, target/release/flash-hub-relay.exe "dist/$out/"
           Copy-Item -Recurse web/dist/* "dist/$out/web/"
-          Copy-Item config.example.toml "dist/$out/"
+          Copy-Item config.example.toml, LICENSE "dist/$out/"
           $setup = Get-ChildItem target/release/bundle/nsis/*.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($setup) { Copy-Item $setup.FullName "dist/$out/" }
           Compress-Archive -Path "dist/$out" -DestinationPath "dist/$out.zip" -Force
