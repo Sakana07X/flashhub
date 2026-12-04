@@ -26,6 +26,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-depgraph
+      - name: Install graphviz
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends graphviz
       - name: Render crate graph
         run: |
           dot -V
