@@ -141,6 +141,7 @@ pub trait Collector: Send + Sync {
 | M6 | 问答链路（角色卡选择/渲染、上下文、/reset、主人接管） | 117e0be |
 | CI | GitHub Actions 交叉编译 Linux musl 静态二进制 | 117e0be |
 | M8e | 面板动效层（极光漂移 / stagger / lift / View Transitions / CountUp） | 8cd356e |
+| M8g | WebGL2 全屏背景渲染器（域扭曲 fbm 极光，CSS 极光作降级，见 `docs/gpu-backdrop.md`） | 26d2e2e |
 | M9 | Tauri 2 桌面壳（窗口加载面板地址，%APPDATA% 可覆盖） | a2c4d4b |
 
 待做：
