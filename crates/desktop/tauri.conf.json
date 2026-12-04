@@ -19,6 +19,21 @@
     "targets": [
       "nsis"
     ],
+    "publisher": "FlashHub",
+    "copyright": "MIT License",
+    "shortDescription": "im-hub 消息中枢客户端",
+    "longDescription": "把多个来源的聊天收进一处，筛选出重要消息并推送到手机。",
+    "category": "Productivity",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": false
+      }
+    },
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"
