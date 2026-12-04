@@ -27,6 +27,16 @@ pub struct BuildReport {
     pub error: Option<String>,
 }
 
+/// 空值与部署脚本残留的占位符（__XXX__）都视为未配置，避免把假地址当成可用配置。
+fn clean(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.is_empty() || t.starts_with("__") {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
 pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
     let mut filter = cfg.filter.clone();
     if let Some(v) = ov.get(rt::FILTER_MIN_LENGTH).and_then(|v| v.parse::<usize>().ok()) {
@@ -41,7 +51,18 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
         push.max_per_minute = v;
     }
     if let Some(v) = ov.get(rt::PUSH_QUIET_HOURS) {
-        push.quiet_hours = rt::split_list(v);
+        // 面板按「HH:MM-HH:MM」每行一个区间提交，配置里是成对数组，这里统一展开成对。
+        let mut pairs: Vec<String> = Vec::new();
+        for item in rt::split_list(v) {
+            match item.split_once('-') {
+                Some((a, b)) => {
+                    pairs.push(a.trim().to_string());
+                    pairs.push(b.trim().to_string());
+                }
+                None => pairs.push(item.trim().to_string()),
+            }
+        }
+        push.quiet_hours = pairs;
     }
     if let Some(v) = ov.get(rt::PUSH_THRESHOLD).and_then(|v| v.parse::<f32>().ok()) {
         push.important_threshold = v;
@@ -54,21 +75,22 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
 
     let llm_base_url = ov
         .get(rt::LLM_BASE_URL)
-        .cloned()
-        .unwrap_or_else(|| cfg.llm.base_url.clone());
+        .and_then(|v| clean(v))
+        .or_else(|| clean(&cfg.llm.base_url))
+        .unwrap_or_default();
     let llm_text_model = ov
         .get(rt::LLM_TEXT_MODEL)
-        .cloned()
-        .unwrap_or_else(|| cfg.llm.text_model.clone());
+        .and_then(|v| clean(v))
+        .or_else(|| clean(&cfg.llm.text_model))
+        .unwrap_or_default();
     let llm_vision_model = match ov.get(rt::LLM_VISION_MODEL) {
-        Some(v) if v.trim().is_empty() => None,
-        Some(v) => Some(v.clone()),
-        None => cfg.llm.vision_model.clone(),
+        Some(v) => clean(v),
+        None => cfg.llm.vision_model.as_deref().and_then(clean),
     };
-    let api_key = match ov.get(rt::LLM_API_KEY) {
-        Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-        _ => cfg.read_api_key().ok().filter(|s| !s.trim().is_empty()),
-    };
+    let api_key = ov
+        .get(rt::LLM_API_KEY)
+        .and_then(|v| clean(v))
+        .or_else(|| cfg.read_api_key().ok().and_then(|s| clean(&s)));
     let api_key_set = api_key.is_some();
 
     let mut error = None;

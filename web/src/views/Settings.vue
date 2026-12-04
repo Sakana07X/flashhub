@@ -189,7 +189,7 @@ onMounted(load)
           </label>
         </div>
         <label class="block">
-          <span class="text-[11px] muted">静默时段（每行一个，如 23:00-07:00）</span>
+          <span class="text-[11px] muted">静默时段（每行一个 HH:MM-HH:MM 区间，可写多行，支持跨午夜）</span>
           <textarea v-model="form.quietText" rows="2" class="field mt-1" placeholder="23:00-07:00"></textarea>
         </label>
       </section>
