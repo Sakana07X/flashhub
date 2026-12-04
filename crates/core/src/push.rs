@@ -111,6 +111,14 @@ impl PushService {
             match self.onebot.send_private_msg(&self.owner_qq, &text).await {
                 Ok(()) => {
                     self.recent_sends.push_back(now);
+                let _ = crate::outbound::record(
+                    &self.pool,
+                    "push",
+                    &format!("private:{}", self.owner_qq),
+                    &text,
+                    Ok(()),
+                )
+                .await;
                     report.sent += 1;
                     for id in ids {
                         let _ =
@@ -124,6 +132,15 @@ impl PushService {
                 Err(e) => {
                     report.failed += 1;
                     tracing::warn!(error = %e, group = %group_id, "推送失败");
+                let msg = e.to_string();
+                let _ = crate::outbound::record(
+                    &self.pool,
+                    "push",
+                    &format!("private:{}", self.owner_qq),
+                    &text,
+                    Err(msg.as_str()),
+                )
+                .await;
                     for id in ids {
                         let _ = sqlx::query(
                             "UPDATE pushes SET retry = retry + 1,

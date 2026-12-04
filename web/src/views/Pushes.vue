@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue'
 import { api, fmtTime, type PushRow } from '../api'
 
 const items = ref<PushRow[]>([])
+const outs = ref<any[]>([])
 const loading = ref(true)
 const err = ref('')
 
@@ -18,17 +19,25 @@ function statusClass(s: string) {
   return 'badge badge-warn'
 }
 
+function kindLabel(k: string) {
+  if (k === 'push') return '推送'
+  if (k === 'qa') return '问答'
+  return k
+}
+
 async function load() {
   loading.value = true
   err.value = ''
-  try {
-    const res = await api.pushes()
-    items.value = res.items
-  } catch (e: any) {
-    err.value = e?.message || '加载失败'
-  } finally {
-    loading.value = false
+  const [a, b] = await Promise.allSettled([api.pushes(), api.outbound()])
+  if (a.status === 'fulfilled') {
+    items.value = a.value.items
+  } else {
+    err.value = (a.reason as any)?.message || '推送列表加载失败'
   }
+  if (b.status === 'fulfilled') {
+    outs.value = (b.value as any).items ?? []
+  }
+  loading.value = false
 }
 
 onMounted(load)
@@ -39,7 +48,7 @@ onMounted(load)
     <header class="flex items-end justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">推送</h1>
-        <p class="text-[12px] muted">队列与发送记录</p>
+        <p class="text-[12px] muted">队列、发送记录与出站审计</p>
       </div>
       <button class="btn" :disabled="loading" @click="load">刷新</button>
     </header>
@@ -60,9 +69,22 @@ onMounted(load)
         </span>
       </div>
       <p class="mt-2 text-[13px] leading-6 whitespace-pre-wrap">{{ summary(p.payload) }}</p>
-      <p v-if="p.retry" class="mt-1 text-[11px]" style="color: #fbbf24">
-        重试 {{ p.retry }} 次
-      </p>
+      <p v-if="p.retry" class="mt-1 text-[11px]" style="color: #fbbf24">重试 {{ p.retry }} 次</p>
+    </article>
+
+    <h2 class="pt-3 text-[13px] font-medium">最近发送 · 出站审计</h2>
+    <p v-if="!outs.length" class="glass px-4 py-6 text-center text-[12px] muted">
+      还没有主动发出过消息
+    </p>
+    <article v-for="o in outs" :key="o.id" class="glass px-4 py-3">
+      <div class="flex items-center gap-2">
+        <span :class="statusClass(o.status)">{{ o.status === 'sent' ? '已送达' : '失败' }}</span>
+        <span class="badge">{{ kindLabel(o.kind) }}</span>
+        <span class="text-[11px] muted">{{ o.target }}</span>
+        <span class="ml-auto text-[11px] muted">{{ fmtTime(o.created_at) }}</span>
+      </div>
+      <p class="mt-2 text-[13px] leading-6 whitespace-pre-wrap">{{ o.text }}</p>
+      <p v-if="o.error" class="mt-1 text-[11px]" style="color: #ff7b7b">{{ o.error }}</p>
     </article>
   </div>
 </template>

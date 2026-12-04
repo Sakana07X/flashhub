@@ -179,6 +179,13 @@ pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>
     Json(json!({"ok": true, "items": items}))
 }
 
+pub async fn list_outbound(State(st): State<AppState>) -> Json<Value> {
+    let items = im_hub_core::outbound::recent(&st.pool, 50)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "items": items }))
+}
+
 pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
     let hot = st.snapshot().await;
     Json(json!({
