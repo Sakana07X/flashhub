@@ -49,7 +49,7 @@ jobs:
           cp config.example.toml deploy/nginx-flashhub.conf "dist/${OUT}/"
           tar -C dist -czf "dist/${OUT}.tar.gz" "${OUT}"
           (cd dist && sha256sum "${OUT}.tar.gz" > "${OUT}.tar.gz.sha256")
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-musl
           path: dist/*.tar.gz*
@@ -90,7 +90,7 @@ jobs:
           if ($setup) { Copy-Item $setup.FullName "dist/$out/" }
           Compress-Archive -Path "dist/$out" -DestinationPath "dist/$out.zip" -Force
           (Get-FileHash "dist/$out.zip" -Algorithm SHA256).Hash.ToLower() + "  $out.zip" | Set-Content "dist/$out.zip.sha256"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           path: dist/*.zip*
