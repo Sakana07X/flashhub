@@ -5,6 +5,7 @@
 | 文件 | 触发 | 做什么 |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | push main、PR、手动 | rustfmt、clippy（ubuntu + windows，`-D warnings`）、test（双平台）、web build（vue-tsc + vite，产物 `web-dist`）、cargo audit（仅提示，不阻塞） |
+| `.github/workflows/review.yml` | PR 打开/更新 | clippy、rustfmt、vue-tsc 结果转成行内注解，合并成一条可覆盖的 PR 评论 |
 | `.github/workflows/release.yml` | push tag `v*`、手动 | Linux musl 包（server + cli + relay + web/dist + 配置样例 + nginx 示例，附 sha256）；Windows zip（三个二进制 + web/dist + Tauri NSIS 安装包，附 sha256）；tag 时自动建 Release |
 
 ## 本地复现
