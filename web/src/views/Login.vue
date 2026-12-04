@@ -45,11 +45,22 @@ async function submit() {
 <template>
   <div class="relative z-10 grid min-h-dvh place-items-center p-6">
     <button
-      class="btn fixed bottom-3 right-3 z-20 px-3 py-1.5 text-[12px]"
+      class="glass glass-hover fixed bottom-3 right-3 z-20 grid h-10 w-10 place-items-center rounded-full"
       type="button"
       @click="cycleTheme"
     >
-      外观：{{ themeLabel }}
+      <svg v-if="theme === 'light'" class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4L17 7M7 17l-1.6 1.6" />
+            </svg>
+      <svg v-else-if="theme === 'dark'" class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20.4 14.6A8.6 8.6 0 1 1 9.4 3.6a6.9 6.9 0 0 0 11 11Z" />
+            </svg>
+      <svg v-else class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4.4" width="18" height="12" rx="2.2" />
+              <path d="M9 20.2h6M12 16.6v3.6" />
+            </svg>
+      <span class="sr-only">外观：{{ themeLabel }}</span>
     </button>
     <div class="glass w-full max-w-sm p-6">
       <div class="mb-6 flex items-center gap-3">

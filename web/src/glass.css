@@ -37,10 +37,10 @@
 
   /* rim：边缘受光 */
   --lg-rim: 1px;
-  --lg-rim-gain: 1.65;
+  --lg-rim-gain: 1.9;
   --lg-rim-saturate: 210%;
   --lg-rim-blur: 0.4px;
-  --lg-rim-shine: 0.52;
+  --lg-rim-shine: 0.55;
 
   /* dispersion：边缘色散 */
   --lg-glass-dispersion: 0.5;
@@ -109,7 +109,8 @@
     brightness(var(--lg-brightness));
   box-shadow:
     var(--lg-shadow),
-    inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.5));
+    inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.18)),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.3);
 }
 
 .glass-soft {
@@ -130,6 +131,7 @@
   border-radius: inherit;
   padding: var(--lg-rim);
   background: none;
+  filter: blur(0.3px);
   backdrop-filter: blur(calc(var(--lg-bend-blur) + var(--lg-rim-blur)))
     saturate(calc(120% + var(--lg-glass-bend) * 400%))
     contrast(calc(1 + var(--lg-glass-bend) * 0.4));
@@ -157,16 +159,16 @@
   padding: var(--lg-rim);
   background: conic-gradient(
     from var(--lg-shine-angle),
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.9)) 0deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.45)) 0deg,
     rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.24)) 26deg,
     rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.05)) 48deg,
     rgba(150, 225, 255, calc(var(--lg-glass-dispersion) * 0.55)) 54deg,
     rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.05)) 62deg,
     rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.16)) 150deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.5)) 224deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.28)) 224deg,
     rgba(255, 186, 232, calc(var(--lg-glass-dispersion) * 0.45)) 246deg,
     rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.16)) 268deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.9)) 360deg
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.45)) 360deg
   );
   mask:
     linear-gradient(#000 0 0) content-box,
@@ -177,6 +179,7 @@
   mask-composite: exclude;
   -webkit-mask-composite: xor;
   mix-blend-mode: screen;
+  filter: blur(0.4px);
   pointer-events: none;
 }
 
@@ -199,7 +202,7 @@
     var(--lg-shadow),
     0 0 0 1px rgba(15, 19, 27, 0.1),
     inset 0 0 0 1px rgba(255, 255, 255, 0.6),
-    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
     inset 0 -1px 0 rgba(15, 19, 27, 0.06);
 }
 
@@ -214,7 +217,7 @@
   .glass-hover:hover {
     box-shadow:
       var(--lg-shadow-hover),
-      inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.5));
+      inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.2));
   }
 
   .glass-hover:hover::after {
