@@ -51,11 +51,13 @@
 flowchart LR
   subgraph SRC["采集侧"]
     direction TB
-    QQ_BIG["QQ 大号<br/>只读"] -->|"WS /onebot/big"| SERVER
-    QQ_SMALL["QQ 小号<br/>互动"] -->|"WS /onebot/small"| SERVER
-    WX["微信 PC 客户端"] -->|"hook"| DESK["flash-hub-desktop<br/>Tauri 托盘常驻"]
-    DESK -->|"本地队列 outbox<br/>断网不丢"| RELAY["flash-hub-relay"]
-    RELAY -->|"POST /api/ingest"| SERVER
+    WX["微信 PC 客户端"] -->|"hook"| DESK["flash-hub-desktop<br/>wx-bridge :9000"]
+    ONEBOT["QQ 协议端<br/>OneBot v11（SnowLuma 等）"]
+    RELAY["flash-hub-relay<br/>SQLite outbox :6198"]
+    ONEBOT -->|"ws://127.0.0.1:6198"| RELAY
+    ONEBOT -->|"WS /onebot/big（只读）"| SERVER
+    RELAY -->|"HTTPS /api/ingest"| SERVER
+    DESK -->|"HTTPS /api/ingest"| SERVER
   end
 
   subgraph SRV["flash-hub-server（Linux）"]
@@ -72,17 +74,21 @@ flowchart LR
   end
 
   subgraph CLI["客户端"]
+    direction TB
     WEB["Web PWA"]
     TAU["桌面窗口"]
   end
   WEB -->|"REST + SSE"| SERVER
   TAU -->|"REST + SSE"| SERVER
+  SERVER -.->|"WS /onebot/small 下行"| RELAY
 ```
 
 两条解耦线决定了它能换零件：
 
 1. 服务端只认 **OneBot v11** 与 **ingest JSON**，换协议实现不动内核
 2. 桌面与手机共用同一份构建产物，视觉天然一致
+
+采集端接上 relay 后，协议端只连本机 `127.0.0.1:6198`；relay 把事件落 SQLite 再补投，服务端重启或断网的那几秒不丢消息（直连 `wss://<server>/onebot/small` 也行，但没有这层缓冲）。
 
 ### crate 依赖
 

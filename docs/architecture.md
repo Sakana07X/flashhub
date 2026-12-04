@@ -20,25 +20,23 @@ flowchart TB
     direction TB
     WXPC["微信 PC 客户端"] -->|"hook"| BRIDGE["wx-bridge<br/>127.0.0.1:9000"]
     BRIDGE --> COLLECT["采集器<br/>去重 · 本地队列"]
-    COLLECT --> DESK["flash-hub-desktop<br/>Tauri 托盘"]
-    ONEBOT["OneBot 实现<br/>SnowLuma 5700 / 5701"] --> RELAY["flash-hub-relay<br/>127.0.0.1:6198<br/>SQLite outbox"]
+    ONEBOT["QQ 协议端<br/>SnowLuma 5700 / 5701"] -->|"ws://127.0.0.1:6198"| RELAY["flash-hub-relay<br/>SQLite outbox"]
   end
 
   subgraph LINUX["Linux 服务器（2C2G）"]
     direction TB
-    NGINX["nginx :18447<br/>TLS · /onebot/ 反代"] --> SERVER["flash-hub-server :8080<br/>axum REST / SSE"]
-    NGINX --> WS["OneBot WS :6199"]
-    SERVER --> DB[("SQLite<br/>hub.sqlite")]
-    SERVER --> MEDIA[("media<br/>图片缓存")]
+    NGINX["nginx :18447<br/>TLS · /onebot/ 反代"] --> APP["flash-hub-server<br/>REST :8080 · OneBot WS :6199"]
+    APP --> DB[("SQLite<br/>hub.sqlite")]
+    APP --> MEDIA[("media<br/>图片缓存")]
   end
 
-  COLLECT -->|"HTTPS /api/ingest"| SERVER
-  RELAY -->|"HTTPS /api/ingest"| SERVER
-  ONEBOT -->|"反向 WS /onebot/small"| NGINX
+  COLLECT -->|"HTTPS /api/ingest"| NGINX
+  RELAY -->|"HTTPS /api/ingest"| NGINX
+  NGINX -.->|"WS /onebot/small（推送 / 问答下行）"| RELAY
   WEB["手机 PWA / 浏览器"] -->|"HTTPS"| NGINX
-  DESK -->|"HTTPS"| NGINX
-  SERVER -->|"OneBot API<br/>WS / HTTP"| NGINX
 ```
+
+relay 的两条腿：事件 `协议端 → relay → HTTPS /api/ingest → 服务端`（本地 SQLite 兜住断网窗口）；动作 `服务端 ⇄ 反向 WS /onebot/small ⇄ relay ⇄ 协议端`（推送与问答下行，原样透传 action 与 echo 回执）。不接 relay 时，协议端直连 `wss://<server>:18447/onebot/small` 也能用。
 
 两条解耦线：
 
