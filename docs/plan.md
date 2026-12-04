@@ -14,7 +14,7 @@
 | 手机 | PWA，同域 HTTPS，可添加到主屏 |
 | 采集后端 | **只认 OneBot v11**：任何实现（NapCat / LLOneBot / Lagrange / SnowLuma…）走同一条反向 WS，服务端不认具体实现 |
 | 身份 | 小号做推送与问答入口，大号只读 |
-| 分发 | MIT；**发行包不含任何第三方专有二进制** |
+| 分发 | AGPL-3.0；**发行包不含任何第三方专有二进制** |
 
 ## 1. 系统架构
 
@@ -228,7 +228,7 @@ flashhub-setup.exe            发行包不含任何第三方协议端
 
 | 组件 | 许可 | 我们的处理 |
 |---|---|---|
-| FlashHub 自身 | MIT | — |
+| FlashHub 自身 | AGPL-3.0 | — |
 | SnowLuma（举例，非依赖） | Source-Available 非商业 + native 专有 | 与 FlashHub 零耦合：只认 OneBot v11，用户自备、自行部署、自担风险 |
 | AstrBot | AGPL-3.0 | 只对齐字段与语义，不抄代码 |
 | NapCat | 未确认 | 只做协议对接，不打包 |

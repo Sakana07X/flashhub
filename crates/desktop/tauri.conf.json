@@ -20,7 +20,7 @@
       "nsis"
     ],
     "publisher": "FlashHub",
-    "copyright": "MIT License",
+    "copyright": "Copyright © 2026 FlashHub contributors (AGPL-3.0)",
     "shortDescription": "FlashHub 消息中枢客户端",
     "longDescription": "把多个来源的聊天收进一处，筛选出重要消息并推送到手机。",
     "category": "Productivity",
