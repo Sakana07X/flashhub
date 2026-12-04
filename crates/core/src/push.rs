@@ -111,14 +111,14 @@ impl PushService {
             match self.sender.send_private_msg_id(&self.owner_qq, &text).await {
                 Ok(mid) => {
                     self.recent_sends.push_back(now);
-                let _ = crate::outbound::record(
-                    &self.pool,
-                    "push",
-                    &format!("private:{}", self.owner_qq),
-                    &text,
-                    Ok(mid),
-                )
-                .await;
+                    let _ = crate::outbound::record(
+                        &self.pool,
+                        "push",
+                        &format!("private:{}", self.owner_qq),
+                        &text,
+                        Ok(mid),
+                    )
+                    .await;
                     report.sent += 1;
                     for id in ids {
                         let _ =
@@ -132,15 +132,15 @@ impl PushService {
                 Err(e) => {
                     report.failed += 1;
                     tracing::warn!(error = %e, group = %group_id, "推送失败");
-                let msg = e.to_string();
-                let _ = crate::outbound::record(
-                    &self.pool,
-                    "push",
-                    &format!("private:{}", self.owner_qq),
-                    &text,
-                    Err(msg),
-                )
-                .await;
+                    let msg = e.to_string();
+                    let _ = crate::outbound::record(
+                        &self.pool,
+                        "push",
+                        &format!("private:{}", self.owner_qq),
+                        &text,
+                        Err(msg),
+                    )
+                    .await;
                     for id in ids {
                         let _ = sqlx::query(
                             "UPDATE pushes SET retry = retry + 1,
@@ -200,13 +200,13 @@ fn render(group_id: &str, items: &[(i64, PushPayload)]) -> String {
 
 /// 纯函数：判断给定时刻是否落在静默区间（支持跨午夜）。
 pub fn is_quiet(quiet_hours: &[String], tz_offset_minutes: i32, now_ms: i64) -> bool {
-    if quiet_hours.len() < 2 || quiet_hours.len() % 2 != 0 {
+    if quiet_hours.len() < 2 || !quiet_hours.len().is_multiple_of(2) {
         return false;
     }
     let local = now_ms + (tz_offset_minutes as i64) * 60_000;
     let minute_of_day = (local / 60_000).rem_euclid(1440);
     // 支持多个区间：配置与面板都把一对起止时间视作一个区间。
-    quiet_hours.chunks_exact(2).any(|w| {
+    quiet_hours.as_chunks::<2>().0.iter().any(|w| {
         let (Some(start), Some(end)) = (parse_hhmm(&w[0]), parse_hhmm(&w[1])) else {
             return false;
         };

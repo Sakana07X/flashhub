@@ -9,8 +9,8 @@
 把散在 QQ、微信里的群消息收进一处，规则先砍噪音，LLM 再判「值不值得打扰你」，
 最后经一个 QQ 小号私聊推到手边；也能直接在私聊里问它「昨天实验室群说了什么」。
 
-[![Build Linux](https://github.com/Sakana07X/flashhub/actions/workflows/build-linux.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/build-linux.yml)
-[![Build Windows](https://github.com/Sakana07X/flashhub/actions/workflows/build-windows.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/build-windows.yml)
+[![CI](https://github.com/Sakana07X/flashhub/actions/workflows/ci.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/ci.yml)
+[![Release](https://github.com/Sakana07X/flashhub/actions/workflows/release.yml/badge.svg)](https://github.com/Sakana07X/flashhub/actions/workflows/release.yml)
 [![License](https://img.shields.io/badge/license-MIT-2ea043.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.1.0-7C6CFF.svg)](#)
 

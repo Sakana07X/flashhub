@@ -8,15 +8,15 @@
 //! 这里不保存任何密钥；`token` 仅用于请求头。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flash_hub_core::ingest::normalize;
 use flash_hub_core::onebot::event::Event;
 use flash_hub_core::outbox;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 /// 运行配置，来自 TOML。

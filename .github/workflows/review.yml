@@ -1,0 +1,59 @@
+name: Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: 静态审查（clippy / rustfmt / vue-tsc）
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: clippy → 行内注解
+        run: |
+          cargo clippy --workspace --all-targets --exclude flash-hub-desktop --locked \
+            --message-format=json > clippy.json 2>/dev/null || true
+          node scripts/ci/annotate-clippy.mjs clippy.json clippy-report.md
+
+      - name: rustfmt → 行内注解
+        run: |
+          cargo fmt --all -- --check > fmt.txt 2>&1 || true
+          node scripts/ci/annotate-fmt.mjs fmt.txt fmt-report.md
+
+      - name: vue-tsc → 行内注解
+        run: |
+          (cd web && npm ci --no-audit --no-fund >/dev/null 2>&1) || true
+          (cd web && npx vue-tsc -b --pretty false > ../tsc.txt 2>&1) || true
+          node scripts/ci/annotate-tsc.mjs tsc.txt tsc-report.md
+
+      - name: 汇总评论
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          cat clippy-report.md fmt-report.md tsc-report.md > review-body.md
+          node scripts/ci/post-review.mjs review-body.md "<!-- flashhub-ci-review -->"
+          cat review-body.md >> "$GITHUB_STEP_SUMMARY"
+

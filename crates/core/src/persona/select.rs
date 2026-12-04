@@ -1,5 +1,5 @@
 //! 按作用域优先级选角色卡：conversation > account > platform > global > default。
-use super::{store, PersonaView};
+use super::{PersonaView, store};
 use crate::persona::DEFAULT_PERSONA_ID;
 use sqlx::SqlitePool;
 
@@ -27,10 +27,10 @@ pub async fn resolve(
         if target.is_empty() {
             continue;
         }
-        if let Some(pid) = store::binding_persona(pool, scope, &target).await? {
-            if let Some(p) = store::get(pool, &pid).await? {
-                return Ok(p.into());
-            }
+        if let Some(pid) = store::binding_persona(pool, scope, &target).await?
+            && let Some(p) = store::get(pool, &pid).await?
+        {
+            return Ok(p.into());
         }
     }
     store::get(pool, DEFAULT_PERSONA_ID)

@@ -12,7 +12,7 @@ use axum::response::Response;
 use axum::routing::{get, patch};
 use axum::{Json, Router};
 use flash_hub_core::aggregate::Aggregator;
-use flash_hub_core::filter::{evaluate, Decision};
+use flash_hub_core::filter::{Decision, evaluate};
 use flash_hub_core::ingest::{Ingest, IngestOutcome};
 use flash_hub_core::llm::client::LlmClient;
 use flash_hub_core::onebot::api::OneBotHttp;
@@ -21,10 +21,10 @@ use flash_hub_core::onebot::ws_sink::{ActionReq, Sender, WsSink};
 use flash_hub_core::push::{PushPayload, PushService};
 use flash_hub_core::rules;
 use flash_hub_core::sources::{self, SourceStatus};
-use flash_hub_core::{store, Config};
+use flash_hub_core::{Config, store};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -483,12 +483,12 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
             WsMessage::Text(t) => {
                 let text = t.as_str();
                 // 带 echo 的是 action 响应，先交给等待方，别当事件解析。
-                if let Ok(v) = serde_json::from_str::<Value>(text) {
-                    if let Some(echo) = v.get("echo").and_then(Value::as_str) {
-                        let echo = echo.to_string();
-                        st.ws_small.resolve(&echo, v).await;
-                        continue;
-                    }
+                if let Ok(v) = serde_json::from_str::<Value>(text)
+                    && let Some(echo) = v.get("echo").and_then(Value::as_str)
+                {
+                    let echo = echo.to_string();
+                    st.ws_small.resolve(&echo, v).await;
+                    continue;
                 }
                 match serde_json::from_str::<Event>(text) {
                     Ok(ev) => {
