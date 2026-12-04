@@ -1,14 +1,14 @@
 //! 转发链路的端到端验证：入队 → 服务端可达时清零；服务端不可达时留队，恢复后补齐。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use flash_hub_core::outbox;
-use flash_hub_relay::{forward_once, now_ms, post_one, RelayConfig, RelayStats};
-use serde_json::{json, Value};
+use flash_hub_relay::{RelayConfig, RelayStats, forward_once, now_ms, post_one};
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 async fn stub_server(hits: Arc<AtomicUsize>) -> String {
@@ -36,9 +36,14 @@ async fn fresh_pool(tag: &str) -> SqlitePool {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("flashhub-relay-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "flashhub-relay-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
-    let pool = flash_hub_core::store::open(&dir.join("r.sqlite")).await.unwrap();
+    let pool = flash_hub_core::store::open(&dir.join("r.sqlite"))
+        .await
+        .unwrap();
     outbox::init(&pool).await.unwrap();
     pool
 }
@@ -79,9 +84,14 @@ async fn drains_queue_when_server_is_reachable() {
     enqueue_n(&pool, 10).await;
 
     let client = reqwest::Client::new();
-    let sent = forward_once(&pool, &client, &cfg(server, "unused".into()), &RelayStats::default())
-        .await
-        .unwrap();
+    let sent = forward_once(
+        &pool,
+        &client,
+        &cfg(server, "unused".into()),
+        &RelayStats::default(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(sent, 10);
     assert_eq!(hits.load(Ordering::SeqCst), 10);
@@ -115,9 +125,14 @@ async fn keeps_queue_when_server_is_down_then_recovers() {
         .unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let server = stub_server(hits.clone()).await;
-    let sent = forward_once(&pool, &client, &cfg(server, "unused".into()), &RelayStats::default())
-        .await
-        .unwrap();
+    let sent = forward_once(
+        &pool,
+        &client,
+        &cfg(server, "unused".into()),
+        &RelayStats::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(sent, 10, "恢复后应补齐 10 条");
     assert_eq!(hits.load(Ordering::SeqCst), 10);
     assert_eq!(outbox::stats(&pool).await.unwrap().pending, 0);
@@ -132,9 +147,14 @@ async fn duplicate_external_id_is_sent_once() {
     enqueue_n(&pool, 1).await;
 
     let client = reqwest::Client::new();
-    let sent = forward_once(&pool, &client, &cfg(server, "unused".into()), &RelayStats::default())
-        .await
-        .unwrap();
+    let sent = forward_once(
+        &pool,
+        &client,
+        &cfg(server, "unused".into()),
+        &RelayStats::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(sent, 1);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
@@ -144,7 +164,12 @@ async fn rejects_bad_token_from_server() {
     // 401 也必须算失败，不能误删本地队列
     let app = Router::new().route(
         "/api/ingest",
-        post(|| async { (axum::http::StatusCode::UNAUTHORIZED, Json(json!({"ok": false}))) }),
+        post(|| async {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({"ok": false})),
+            )
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

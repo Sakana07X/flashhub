@@ -1,9 +1,9 @@
 //! 服务共享状态。
 use crate::hotcfg::HotCfg;
+use flash_hub_core::Config;
 use flash_hub_core::aggregate::Aggregator;
 use flash_hub_core::push::PushService;
 use flash_hub_core::rules::Rule;
-use flash_hub_core::Config;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};

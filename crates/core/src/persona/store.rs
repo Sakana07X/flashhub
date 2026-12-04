@@ -1,6 +1,6 @@
 use super::{
-    is_valid_scope, validate, Dialog, Persona, PersonaInput, DEFAULT_PERSONA_ID,
-    DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_PERSONA_ID, DEFAULT_SYSTEM_PROMPT, Dialog, Persona, PersonaInput, is_valid_scope,
+    validate,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -321,6 +321,11 @@ pub fn view(p: Persona) -> super::PersonaView {
     p.into()
 }
 
+/// 便捷：解析开场对话。
+pub fn dialogs_of(p: &Persona) -> Vec<Dialog> {
+    serde_json::from_str(&p.begin_dialogs).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,15 +401,19 @@ mod tests {
 
         let mut empty = input("y");
         empty.system_prompt = "   ".into();
-        assert!(create(&pool, &empty)
-            .await
-            .unwrap_err()
-            .contains("system_prompt"));
+        assert!(
+            create(&pool, &empty)
+                .await
+                .unwrap_err()
+                .contains("system_prompt")
+        );
 
-        assert!(create(&pool, &input(DEFAULT_PERSONA_ID))
-            .await
-            .unwrap_err()
-            .contains("内置"));
+        assert!(
+            create(&pool, &input(DEFAULT_PERSONA_ID))
+                .await
+                .unwrap_err()
+                .contains("内置")
+        );
     }
 
     #[tokio::test]
@@ -429,13 +438,10 @@ mod tests {
         assert_eq!(r.persona_id, "b");
         assert_eq!(r.priority, 9);
         assert_eq!(list_bindings(&pool).await.unwrap().len(), 1);
-        assert!(upsert_binding(&pool, "a", "bad-scope", "", 0)
-            .await
-            .is_err());
+        assert!(
+            upsert_binding(&pool, "a", "bad-scope", "", 0)
+                .await
+                .is_err()
+        );
     }
-}
-
-/// 便捷：解析开场对话。
-pub fn dialogs_of(p: &Persona) -> Vec<Dialog> {
-    serde_json::from_str(&p.begin_dialogs).unwrap_or_default()
 }

@@ -4,8 +4,8 @@
 //! - 事件：协议端 → 本进程 → outbox → 服务端 /api/ingest（断网也不丢）；
 //! - 动作：服务端 → 上游反向 WS → 本进程 → 协议端（推送 / 问答仍然可用）。
 
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -13,13 +13,15 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use futures_util::{SinkExt, StreamExt};
 use flash_hub_core::onebot::event::Event;
 use flash_hub_core::outbox;
-use flash_hub_relay::{build_ingest, health, now_ms, run_forwarder, Health, RelayConfig, RelayStats};
-use serde_json::{json, Value};
+use flash_hub_relay::{
+    Health, RelayConfig, RelayStats, build_ingest, health, now_ms, run_forwarder,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 #[derive(Clone)]

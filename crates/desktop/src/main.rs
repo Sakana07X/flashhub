@@ -97,8 +97,14 @@ fn main() {
         let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
         let reload_item = MenuItem::with_id(app, "reload", "重新加载面板", true, None::<&str>)?;
         let browser_item = MenuItem::with_id(app, "browser", "在浏览器中打开", true, None::<&str>)?;
-        let autostart_item =
-            CheckMenuItem::with_id(app, "autostart", "开机启动", true, autostart_on, None::<&str>)?;
+        let autostart_item = CheckMenuItem::with_id(
+            app,
+            "autostart",
+            "开机启动",
+            true,
+            autostart_on,
+            None::<&str>,
+        )?;
         let quit_item = MenuItem::with_id(app, "quit", "退出 FlashHub", true, None::<&str>)?;
         let menu = Menu::with_items(
             app,

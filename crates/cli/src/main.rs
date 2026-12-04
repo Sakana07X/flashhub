@@ -1,6 +1,6 @@
 use flash_hub_core::rules;
 use flash_hub_core::sources::{self, SourceStatus};
-use flash_hub_core::{store, Config};
+use flash_hub_core::{Config, store};
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -179,7 +179,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(other) => anyhow::bail!("未知子命令: {other}"),
             }
         }
-        "help" | _ => {
+        _ => {
             println!(
                 "flash-hub-cli <status|search|sources|enable|ignore|rules|help> [--config <path>]"
             );

@@ -102,7 +102,7 @@ pub fn validate(input: &PersonaInput) -> Result<(), String> {
     if input.system_prompt.trim().is_empty() {
         return Err("system_prompt 不能为空".into());
     }
-    if input.begin_dialogs.len() % 2 != 0 {
+    if !input.begin_dialogs.len().is_multiple_of(2) {
         return Err("begin_dialogs 必须是偶数条（user/assistant 成对）".into());
     }
     for (i, d) in input.begin_dialogs.iter().enumerate() {
@@ -115,10 +115,10 @@ pub fn validate(input: &PersonaInput) -> Result<(), String> {
         }
     }
     for (label, list) in [("tools", &input.tools), ("skills", &input.skills)] {
-        if let Some(items) = list {
-            if items.iter().any(|s| s.trim().is_empty()) {
-                return Err(format!("{label} 里不能有空名称"));
-            }
+        if let Some(items) = list
+            && items.iter().any(|s| s.trim().is_empty())
+        {
+            return Err(format!("{label} 里不能有空名称"));
         }
     }
     Ok(())

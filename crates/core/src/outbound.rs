@@ -67,7 +67,7 @@ mod tests {
     fn clamp_range_is_sane() {
         for n in [-5_i64, 0, 1, 50, 199, 200, 9999] {
             let c = n.clamp(1, 200);
-            assert!(c >= 1 && c <= 200);
+            assert!((1..=200).contains(&c));
         }
     }
 }

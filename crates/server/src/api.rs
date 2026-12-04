@@ -1,12 +1,12 @@
 //! 面板 API：鉴权中间件与只读查询。
 use crate::state::AppState;
+use axum::Json;
 use axum::extract::{Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::Row;
 
 /// Bearer token 鉴权；健康检查走独立路由，不经过这里。
@@ -261,7 +261,9 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
 /// 成对的起止时间渲染成「HH:MM-HH:MM」，前端每行一个区间。
 fn quiet_ranges(pairs: &[String]) -> Vec<String> {
     pairs
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|w| format!("{}-{}", w[0], w[1]))
         .collect()
 }

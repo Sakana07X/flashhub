@@ -1,8 +1,8 @@
 //! 问答：主人私聊或群内发消息即触发，装配角色卡 + 上下文后交给 LLM。
 use crate::config::QaConfig;
 use crate::llm::client::LlmClient;
+use crate::onebot::event::{Event, flatten_message};
 use crate::onebot::ws_sink::Sender;
-use crate::onebot::event::{flatten_message, Event};
 use crate::persona::{render, select};
 use serde_json::Value;
 use sqlx::SqlitePool;

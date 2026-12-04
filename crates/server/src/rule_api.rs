@@ -1,12 +1,12 @@
 //! 规则面板接口：/api/rules。
 
 use crate::state::AppState;
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::Json;
 use flash_hub_core::rules;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 type Fail = (StatusCode, Json<Value>);
 type Res = Result<Json<Value>, Fail>;
@@ -66,7 +66,7 @@ pub async fn list(State(st): State<AppState>) -> Res {
 pub async fn create(State(st): State<AppState>, Json(input): Json<RuleInput>) -> Res {
     let kind = input.kind.trim().to_string();
     let action = input.action.trim().to_string();
-    rules::validate(&kind, &input.pattern).map_err(|e| bad(e))?;
+    rules::validate(&kind, &input.pattern).map_err(bad)?;
     if !matches!(action.as_str(), "include" | "exclude") {
         return Err(bad("action 只能是 include 或 exclude"));
     }

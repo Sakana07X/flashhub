@@ -1,12 +1,12 @@
 //! 角色卡面板接口：/api/personas、/api/persona-folders、/api/persona-bindings。
 
 use crate::state::AppState;
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::Json;
-use flash_hub_core::persona::{store, PersonaInput, PersonaView};
+use flash_hub_core::persona::{PersonaInput, PersonaView, store};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 type Fail = (StatusCode, Json<Value>);
 type Res = Result<Json<Value>, Fail>;

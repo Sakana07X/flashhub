@@ -1,11 +1,12 @@
 //! 归一化 + 来源判定 + 幂等去重 + 入库。
 
 use crate::model::{Message, Segment};
-use crate::onebot::event::{flatten_message, Event, MessageEvent};
+use crate::onebot::event::{Event, MessageEvent, flatten_message};
 use crate::sources::{self, Scope, SourceStatus, SourceTouch};
 use sqlx::SqlitePool;
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Stored 携带完整 Message（入库后回给调用方），装箱收益不抵改动面
 pub enum IngestOutcome {
     Stored {
         id: i64,

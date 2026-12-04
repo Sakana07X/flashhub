@@ -47,12 +47,11 @@ impl Aggregator {
         let key = msg.group_id.clone();
         let mut flushed = None;
 
-        if let Some(w) = self.windows.get(&key) {
-            if now - w.batch.ended_at > self.span_ms {
-                if let Some(old) = self.windows.remove(&key) {
-                    flushed = Some(old.batch);
-                }
-            }
+        if let Some(w) = self.windows.get(&key)
+            && now - w.batch.ended_at > self.span_ms
+            && let Some(old) = self.windows.remove(&key)
+        {
+            flushed = Some(old.batch);
         }
 
         match self.windows.get_mut(&key) {

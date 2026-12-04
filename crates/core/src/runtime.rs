@@ -70,7 +70,7 @@ pub async fn put(pool: &SqlitePool, kv: &BTreeMap<String, String>) -> anyhow::Re
 
 /// 把逗号/换行分隔的字符串拆成列表（兼容中文逗号）。
 pub fn split_list(s: &str) -> Vec<String> {
-    s.split(|c| c == ',' || c == '\n' || c == '，')
+    s.split([',', '\n', '，'])
         .map(|x| x.trim().to_string())
         .filter(|x| !x.is_empty())
         .collect()
@@ -82,7 +82,10 @@ mod tests {
 
     #[test]
     fn split_list_handles_mixed_separators() {
-        assert_eq!(split_list("实验室, 作业 ，报名\n 通知"), vec!["实验室", "作业", "报名", "通知"]);
+        assert_eq!(
+            split_list("实验室, 作业 ，报名\n 通知"),
+            vec!["实验室", "作业", "报名", "通知"]
+        );
     }
 
     #[test]
