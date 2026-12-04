@@ -179,6 +179,48 @@ pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>
     Json(json!({"ok": true, "items": items}))
 }
 
+/// 面板「发送测试推送」：直接入队一条待推送，走完整出站链路（含频控/静默/回执）。
+pub async fn push_test(
+    State(st): State<AppState>,
+    Json(p): Json<PushTestReq>,
+) -> Json<Value> {
+    let summary = p
+        .text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "测试推送：看到这条说明整条出站链路是通的".to_string());
+    let payload = serde_json::json!({
+        "group_id": "test",
+        "group_name": "测试",
+        "summary": summary,
+        "score": 1.0,
+        "deadline": serde_json::Value::Null,
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    match sqlx::query(
+        "INSERT INTO pushes (kind, payload, status, created_at) VALUES ('push', ?1, 'pending', ?2)",
+    )
+    .bind(payload.to_string())
+    .bind(now)
+    .execute(&st.pool)
+    .await
+    {
+        Ok(r) => Json(json!({ "ok": true, "id": r.last_insert_rowid() })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": { "code": "INTERNAL", "message": e.to_string() }
+        })),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PushTestReq {
+    pub text: Option<String>,
+}
+
 pub async fn list_outbound(State(st): State<AppState>) -> Json<Value> {
     let items = im_hub_core::outbound::recent(&st.pool, 50)
         .await
