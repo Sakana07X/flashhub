@@ -29,6 +29,34 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="im-hub" />
     <title>im-hub 消息中枢</title>
+    <style>
+      /* 关键 CSS 内联：样式表还在路上时先给正确底色与满屏高度。
+         否则刷新瞬间会看到未套样式的裸 DOM 堆叠（手机上尤其明显） */
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        overflow-x: hidden;
+      }
+      html {
+        height: 100%;
+      }
+      body {
+        min-height: 100%;
+      }
+      html {
+        background: #0a0b0f;
+      }
+      html[data-theme='light'] {
+        background: #eef1f7;
+      }
+      body {
+        background: inherit;
+      }
+      #app {
+        min-height: 100dvh;
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>

@@ -23,10 +23,12 @@
   --lg-blur: 22px;
   --lg-saturate: 170%;
   --lg-brightness: 1.05;
-  --lg-tint: rgba(255, 255, 255, 0.055);
+  /* 深色玻璃是「深色半透明」而不是「白色提亮」——和 iOS 深色模式一致，
+     同时给正文留出 4.5:1 以上的对比度余量 */
+  --lg-tint: rgba(12, 14, 20, 0.42);
 
   /* 折射环 */
-  --lg-rim: 1.5px;
+  --lg-rim: 1px;
   --lg-rim-blur: 0.4px;
   --lg-rim-gain: 1.65;
   --lg-rim-saturate: 210%;
@@ -42,17 +44,44 @@
 }
 
 :root[data-theme='light'] {
-  --lg-blur: 20px;
-  --lg-saturate: 150%;
-  --lg-brightness: 1.02;
-  --lg-tint: rgba(255, 255, 255, 0.52);
+  /* 浅色下玻璃最容易塌成"白纸"：底色太实、背景太淡、边缘全是白的。
+     三条对策：tint 降到 0.3 让背景色透过来、磨砂与饱和拉高、
+     边缘改由"淡暗边"勾轮廓（浅底上暗边比亮边可见得多）。 */
+  --lg-blur: 18px;
+  --lg-saturate: 220%;
+  --lg-brightness: 1.05;
+  --lg-tint: rgba(255, 255, 255, 0.22);
   --lg-rim-blur: 0.3px;
-  --lg-rim-gain: 1.22;
-  --lg-rim-saturate: 132%;
-  --lg-shine: 0.92;
-  --lg-disperse: 0.35;
-  --lg-shadow: 0 10px 34px rgba(16, 24, 40, 0.12);
-  --lg-shadow-hover: 0 18px 48px rgba(16, 24, 40, 0.18);
+  --lg-rim-gain: 1.35;
+  --lg-rim-saturate: 150%;
+  --lg-shine: 0.68;
+  --lg-disperse: 0.55;
+  --lg-shadow:
+    0 1px 2px rgba(16, 24, 40, 0.06),
+    0 8px 24px rgba(16, 24, 40, 0.1);
+  --lg-shadow-hover:
+    0 2px 6px rgba(16, 24, 40, 0.08),
+    0 16px 40px rgba(16, 24, 40, 0.16);
+}
+
+/* 浅色专用：白色高光线之外再勾一圈极淡暗边，玻璃才有轮廓 */
+:root[data-theme='light'] .glass,
+:root[data-theme='light'] .glass-soft {
+  /* 外描边 + 顶部亮线 + 底部暗线：浅底上靠这三条线读出"这是一块玻璃" */
+  box-shadow:
+    var(--lg-shadow),
+    0 0 0 1px rgba(15, 19, 27, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 -1px 0 rgba(15, 19, 27, 0.05);
+}
+
+/* 浅色专用：边缘那一圈重新采样背景并拉高饱和与对比，
+   模拟光在玻璃边缘被聚集（父级 backdrop root 会让它拿到已模糊的底，
+   所以这里不指望清晰度，只取"更浓的颜色"） */
+:root[data-theme='light'] .glass::before,
+:root[data-theme='light'] .glass-soft::before {
+  backdrop-filter: blur(3px) saturate(320%) contrast(1.14);
+  -webkit-backdrop-filter: blur(3px) saturate(320%) contrast(1.14);
 }
 
 /* ── 玻璃本体 ─────────────────────────────────────────────── */
@@ -60,25 +89,37 @@
 .glass-soft {
   position: relative;
   isolation: isolate; /* mix-blend-mode 不越界污染页面 */
-  border: 1px solid transparent; /* 占位保持盒模型，真实边缘由 inset 阴影与高光环画 */
+  border: 0; /* 不要边框：绝对定位伪元素的 inset:0 相对 padding box，
+                有 border 时环与 inset 阴影会差 1px，圆角处必然错位 */
   /* 顶部受光带 + 底色：iOS 玻璃上亮下暗，不靠额外元素实现 */
   background:
+    /* 顶部光带：光从上方斜射进来 */
     linear-gradient(
       180deg,
       rgba(255, 255, 255, calc(var(--lg-shine) * 0.14)) 0%,
-      rgba(255, 255, 255, 0) 42%
+      transparent 42%
+    ),
+    /* 内部反射：左上角那块亮面，是玻璃「有厚度」的关键 */
+    radial-gradient(
+      120% 88% at 14% -8%,
+      rgba(255, 255, 255, calc(var(--lg-shine) * 0.3)) 0%,
+      transparent 58%
+    ),
+    /* 内部反射：右下角一点回光，避免玻璃看起来是平的 */
+    radial-gradient(
+      90% 60% at 88% 112%,
+      rgba(255, 255, 255, calc(var(--lg-shine) * 0.16)) 0%,
+      transparent 62%
     ),
     var(--lg-tint);
   backdrop-filter: blur(var(--lg-blur)) saturate(var(--lg-saturate))
     brightness(var(--lg-brightness));
   -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(var(--lg-saturate))
     brightness(var(--lg-brightness));
+  /* 只留一条顶部高光：四条 inset 边会与下面的伪元素环、高光边在圆角处三层叠加 */
   box-shadow:
     var(--lg-shadow),
-    inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.62)),
-    inset 0 -1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.14)),
-    inset 1px 0 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.2)),
-    inset -1px 0 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.2));
+    inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.5));
   transition:
     background 200ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
     box-shadow 260ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
@@ -158,23 +199,12 @@
   mask-composite: exclude;
 }
 
-/* 连续曲率圆角（iOS 的 squircle）：支持的浏览器自动更像原生 */
-@supports (corner-shape: squircle) {
-  .glass,
-  .glass-soft {
-    corner-shape: squircle;
-  }
-}
-
 /* 悬停：光沿边缘转过一档，抬升阴影 */
 @media (hover: hover) {
   .glass-hover:hover {
     box-shadow:
       var(--lg-shadow-hover),
-      inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.72)),
-      inset 0 -1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.16)),
-      inset 1px 0 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.24)),
-      inset -1px 0 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.24));
+      inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.62));
   }
   .glass-hover:hover::after {
     --lg-shine-angle: 235deg;
