@@ -112,6 +112,22 @@ async function clearKey() {
   }
 }
 
+const testing = ref(false)
+
+async function testPush() {
+  testing.value = true
+  err.value = ''
+  msg.value = ''
+  try {
+    await api.testPush()
+    msg.value = '已入队：走一遍推送流水线，几秒后在「推送」页的发送记录里看结果'
+  } catch (e: any) {
+    err.value = e?.message || '测试推送失败'
+  } finally {
+    testing.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -122,9 +138,14 @@ onMounted(load)
         <h1 class="text-xl font-semibold tracking-tight">设置</h1>
         <p class="text-[12px] muted">面板里改的值存数据库，保存即生效，不必重启服务</p>
       </div>
-      <button class="btn btn-primary shrink-0" :disabled="saving || loading" @click="save">
-        {{ saving ? '保存中…' : '保存' }}
-      </button>
+      <div class="flex shrink-0 items-center gap-2">
+        <button class="btn" :disabled="testing" @click="testPush">
+          {{ testing ? '发送中…' : '测试推送' }}
+        </button>
+        <button class="btn btn-primary" :disabled="saving || loading" @click="save">
+          {{ saving ? '保存中…' : '保存' }}
+        </button>
+      </div>
     </header>
 
     <section class="glass px-4 py-4">

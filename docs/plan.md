@@ -154,11 +154,12 @@ pub trait Collector: Send + Sync {
 | ~~Q2~~ | 发送链路 + 回执（✅ Q2b / Q2c） | — |
 | **Q3** | 客户端 supervisor + 安装引导 | Q2 |
 | ~~M7~~ | 接口文档对齐（✅ 210c031） | — |
+| ~~M8h~~ | 面板视觉收尾：lucide 图标库、自有品牌标识、移动端排版与滚动修复（✅ 64afff6） | — |
 | **M8a** | 面板：看板 + 角色卡 + 反代缓存调优（✅ 已上线 18447） | M6 |
 | **M8b** | 面板：规则页 + rules CRUD API（✅ 已上线 18447） | M8a |
 | **M8c** | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏 | M8b |
 | **Q4** | 微信群采集实现（方案文档 ✅ 3f7cd41，见 `docs/wechat-collector.md`；WCF 路线，用户自备微信 3.9.x + SDK） | Q3 |
-| **M9** | 桌面端（基础壳 ✅ a2c4d4b；待托盘、NSIS 安装包、采集 supervisor，见 `docs/desktop.md`） | Q3 + M8 |
+| **M9** | 桌面端（壳+托盘+单实例+窗口记忆+开机自启 ✅；Windows CI 产物 ✅；待 NSIS 安装包、采集 supervisor，见 `docs/desktop.md`） | Q3 + M8 |
 | **Q5** | 采集端本地队列（ingest 失败落本地、退避重放、死信提示） | Q1 |
 | **M9b** | 桌面端离线兜底（健康探测 + 内置 dist 离线页 + IndexedDB 缓存） | M9 |
 | **M8f** | 配对码流程（一次性码换长期 token、设备列表与吊销） | M8c |
