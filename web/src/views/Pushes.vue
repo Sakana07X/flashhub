@@ -60,7 +60,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-3">
+  <div class="mx-auto max-w-3xl space-y-3 stagger">
     <header class="flex items-end justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">推送</h1>
@@ -82,7 +82,7 @@ onMounted(load)
       <p class="mt-2 text-[12px] muted">被判定为重要的消息会进入推送队列；也可以点右上角发一条测试推送自检链路。</p>
     </div>
 
-    <article v-for="p in items" :key="p.id" class="glass px-4 py-3">
+    <article v-for="p in items" :key="p.id" class="glass lift px-4 py-3">
       <div class="flex items-center gap-2">
         <span :class="statusClass(p.status)">{{ p.status }}</span>
         <span class="badge">{{ p.kind }}</span>
@@ -98,7 +98,7 @@ onMounted(load)
     <p v-if="!outs.length" class="glass px-4 py-6 text-center text-[12px] muted">
       还没有主动发出过消息
     </p>
-    <article v-for="o in outs" :key="o.id" class="glass px-4 py-3">
+    <article v-for="o in outs" :key="o.id" class="glass lift px-4 py-3">
       <div class="flex items-center gap-2">
         <span :class="statusClass(o.status)">{{ o.status === 'sent' ? '已送达' : '失败' }}</span>
         <span class="badge">{{ kindLabel(o.kind) }}</span>

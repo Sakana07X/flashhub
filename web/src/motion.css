@@ -1,0 +1,142 @@
+/* im-hub 动效层：全部动效都在 prefers-reduced-motion: no-preference 下生效 */
+
+:root {
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+  --dur-slow: 320ms;
+  --stagger: 30ms;
+}
+
+:focus-visible {
+  outline: 2px solid rgba(124, 108, 255, 0.85);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  /* 极光缓慢漂移，只动一层，不触发布局 */
+  .aurora {
+    animation: aurora-drift 26s ease-in-out infinite alternate;
+    will-change: transform;
+  }
+
+  @keyframes aurora-drift {
+    from {
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    to {
+      transform: translate3d(-2.2%, -1.6%, 0) scale(1.07);
+    }
+  }
+
+  /* 列表依次升起 */
+  .stagger > * {
+    animation: rise var(--dur-slow) var(--ease-out) both;
+  }
+  .stagger > :nth-child(1) { animation-delay: 0ms; }
+  .stagger > :nth-child(2) { animation-delay: calc(var(--stagger) * 1); }
+  .stagger > :nth-child(3) { animation-delay: calc(var(--stagger) * 2); }
+  .stagger > :nth-child(4) { animation-delay: calc(var(--stagger) * 3); }
+  .stagger > :nth-child(5) { animation-delay: calc(var(--stagger) * 4); }
+  .stagger > :nth-child(6) { animation-delay: calc(var(--stagger) * 5); }
+  .stagger > :nth-child(7) { animation-delay: calc(var(--stagger) * 6); }
+  .stagger > :nth-child(8) { animation-delay: calc(var(--stagger) * 7); }
+  .stagger > :nth-child(9) { animation-delay: calc(var(--stagger) * 8); }
+  .stagger > :nth-child(10) { animation-delay: calc(var(--stagger) * 9); }
+  .stagger > :nth-child(11) { animation-delay: calc(var(--stagger) * 10); }
+  .stagger > :nth-child(12) { animation-delay: calc(var(--stagger) * 11); }
+  .stagger > :nth-child(n + 13) { animation-delay: calc(var(--stagger) * 12); }
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  /* 卡片悬停轻抬，仅在有指针的设备 */
+  @media (hover: hover) {
+    .lift {
+      transition:
+        transform var(--dur-base) var(--ease-out),
+        box-shadow var(--dur-base) var(--ease-out);
+    }
+    .lift:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+    }
+  }
+
+  /* 路由切换：淡出淡入 + 轻微位移，方向由 data-nav 决定 */
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: var(--dur-slow);
+    animation-timing-function: var(--ease-out);
+    animation-fill-mode: both;
+  }
+
+  html[data-nav='forward']::view-transition-old(root) {
+    animation-name: vt-out-back;
+  }
+  html[data-nav='forward']::view-transition-new(root) {
+    animation-name: vt-in-forward;
+  }
+  html[data-nav='back']::view-transition-old(root) {
+    animation-name: vt-out-forward;
+  }
+  html[data-nav='back']::view-transition-new(root) {
+    animation-name: vt-in-back;
+  }
+
+  @keyframes vt-in-forward {
+    from {
+      opacity: 0;
+      transform: translate3d(16px, 0, 0);
+    }
+  }
+  @keyframes vt-out-back {
+    to {
+      opacity: 0;
+      transform: translate3d(-8px, 0, 0);
+    }
+  }
+  @keyframes vt-in-back {
+    from {
+      opacity: 0;
+      transform: translate3d(-16px, 0, 0);
+    }
+  }
+  @keyframes vt-out-forward {
+    to {
+      opacity: 0;
+      transform: translate3d(8px, 0, 0);
+    }
+  }
+}
+
+/* 骨架屏微光 */
+.skeleton {
+  border-radius: 10px;
+  background: linear-gradient(
+    100deg,
+    rgba(255, 255, 255, 0.06) 30%,
+    rgba(255, 255, 255, 0.14) 50%,
+    rgba(255, 255, 255, 0.06) 70%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+@keyframes shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
