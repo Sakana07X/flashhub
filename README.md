@@ -156,9 +156,17 @@ FlashHub/
 | Q1 | SnowLuma 后端 adapter（注入 + 管道 + 解析） | 待做 |
 | Q3 | 客户端 supervisor + 安装引导 | 待做 |
 | Q4 | 微信采集落地（手动导入 → UIA 轮询 → 可选 hook） | 待做 |
-| Q5 | 采集端本地队列（失败落盘、退避重放、死信提示） | 待做 |
+| Q5 | 采集端本地队列（outbox：退避 1s→5s→30s→5m、10 次进死信、50MB / 7 天淘汰） | 已实现，待联调 |
 | M6b | 问答工具调用 | 待做 |
 | M9b | 桌面端离线兜底（健康探测 + 内置离线页） | 待做 |
+
+## 参与贡献
+
+- [CONTRIBUTING.md](CONTRIBUTING.md)：环境、本地命令、分支与 PR 规则、代码风格。
+- [SECURITY.md](SECURITY.md)：漏洞报告走私密通道，附支持版本与处理节奏。
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)：贡献者行为准则。
+
+`main` 受保护：所有改动走 PR，CI（rustfmt / clippy 双平台 / test 双平台 / web build）全绿才能合并。
 
 ## 许可
 
