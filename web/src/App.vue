@@ -94,16 +94,17 @@ function logout() {
 
       <!-- 移动底部导航 -->
       <nav
-        class="glass fixed inset-x-3 bottom-3 z-20 flex items-center justify-around px-2 py-2 md:hidden"
+        class="glass fixed inset-x-2 z-20 flex items-stretch gap-0.5 rounded-2xl px-1 py-1.5 md:hidden"
+        style="bottom: max(8px, env(safe-area-inset-bottom))"
       >
         <RouterLink
           v-for="item in nav"
           :key="item.to"
           :to="item.to"
-          class="flex flex-1 flex-col items-center gap-0.5 rounded-lg py-1 text-[11px] muted"
+          class="flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-xl px-0.5 py-1 text-[10px] leading-tight muted"
           active-class="nav-active"
         >
-          <span class="text-base leading-none">{{ item.icon }}</span>
+          <span class="text-[15px] leading-none">{{ item.icon }}</span>
           <span>{{ item.label }}</span>
         </RouterLink>
       </nav>
