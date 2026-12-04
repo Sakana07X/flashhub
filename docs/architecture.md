@@ -14,35 +14,31 @@
 
 ## 二、总体架构
 
-    Windows 电脑（常开）
-    ┌──────────────────────────────────┐
-    │ flash-hub-desktop（Tauri，托盘常驻）│
-    │  ├ 主窗口 Vue                    │
-    │  └ Rust 采集任务                 │
-    └───────────────┬──────────────────┘
-                    │ ① HTTP 127.0.0.1:9000
-              ┌─────▼─────┐
-              │ wx-bridge │── hook ──► 微信 PC 客户端
-              └───────────┘
-                    │ ② HTTPS POST /api/ingest
-                    ▼
-    ┌──────────────────────────────────┐
-    │ flash-hub-server（Linux, Rust）     │
-    │                                  │
-    │  OneBot WS ─┐                    │
-    │  /api/ingest┼─► ingest           │
-    │             ▼                    │
-    │  filter → aggregate → llm        │
-    │    │                    │        │
-    │  store(SQLite)        push ──────┼──► QQ 小号 ──► 你
-    │    │                             │
-    │  qa ◄──────── 小号私聊           │
-    │    │                             │
-    │  api（REST + SSE）               │
-    └────────────────┬─────────────────┘
-                     │ HTTPS
-          ┌──────────┴──────────┐
-       手机 PWA              桌面 Tauri
+```mermaid
+flowchart TB
+  subgraph WIN["Windows（常开）"]
+    direction TB
+    WXPC["微信 PC 客户端"] -->|"hook"| BRIDGE["wx-bridge<br/>127.0.0.1:9000"]
+    BRIDGE --> COLLECT["采集器<br/>去重 · 本地队列"]
+    COLLECT --> DESK["flash-hub-desktop<br/>Tauri 托盘"]
+    ONEBOT["OneBot 实现<br/>SnowLuma 5700 / 5701"] --> RELAY["flash-hub-relay<br/>127.0.0.1:6198<br/>SQLite outbox"]
+  end
+
+  subgraph LINUX["Linux 服务器（2C2G）"]
+    direction TB
+    NGINX["nginx :8443<br/>TLS · /onebot/ 反代"] --> SERVER["flash-hub-server :8080<br/>axum REST / SSE"]
+    NGINX --> WS["OneBot WS :6199"]
+    SERVER --> DB[("SQLite<br/>hub.sqlite")]
+    SERVER --> MEDIA[("media<br/>图片缓存")]
+  end
+
+  COLLECT -->|"HTTPS /api/ingest"| SERVER
+  RELAY -->|"HTTPS /api/ingest"| SERVER
+  ONEBOT -->|"反向 WS /onebot/small"| NGINX
+  WEB["手机 PWA / 浏览器"] -->|"HTTPS"| NGINX
+  DESK -->|"HTTPS"| NGINX
+  SERVER -->|"OneBot API<br/>WS / HTTP"| NGINX
+```
 
 两条解耦线：
 

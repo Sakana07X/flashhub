@@ -47,29 +47,48 @@
 
 ## 架构
 
-```text
-   Windows 电脑                              Linux 服务器（2C2G 够用）
-  ┌───────────────┐                          ┌──────────────────────────┐
-  │ flash-hub-desktop│  ① HTTPS /api/ingest     │  flash-hub-server (Rust)    │
-  │  Tauri 托盘    │ ───────────────────────► │  ├ axum: REST + WS       │
-  │  ├ 微信采集    │                          │  ├ ingest → 来源登记      │
-  │  └ 本地队列    │                          │  ├ filter: 七步规则链     │
-  └───────────────┘                          │  ├ llm: 文本 / 视觉判定   │
-                                             │  ├ store: SQLite + FTS5  │
-  QQ 大号 ─OneBot v11─► WS /onebot/big ────► │  ├ push: 队列+频控+重试   │
-  QQ 小号 ─OneBot v11─► WS /onebot/small ──► │  └ qa: 角色卡对话        │
-                                             └───────────┬──────────────┘
-                                                         │ HTTPS
-                                    ┌────────────────────┴───────────────┐
-                                    │  手机 PWA  ·  桌面 Tauri  ·  浏览器  │
-                                    │  共用同一份 web/dist               │
-                                    └────────────────────────────────────┘
+```mermaid
+flowchart LR
+  subgraph SRC["采集侧"]
+    direction TB
+    QQ_BIG["QQ 大号<br/>只读"] -->|"WS /onebot/big"| SERVER
+    QQ_SMALL["QQ 小号<br/>互动"] -->|"WS /onebot/small"| SERVER
+    WX["微信 PC 客户端"] -->|"hook"| DESK["flash-hub-desktop<br/>Tauri 托盘常驻"]
+    DESK -->|"本地队列 outbox<br/>断网不丢"| RELAY["flash-hub-relay"]
+    RELAY -->|"POST /api/ingest"| SERVER
+  end
+
+  subgraph SRV["flash-hub-server（Linux）"]
+    direction TB
+    SERVER["axum<br/>REST / WS / SSE"] --> INGEST["ingest<br/>归一化 · 幂等"]
+    INGEST --> FILTER["filter<br/>七步规则链"]
+    FILTER --> AGG["aggregate<br/>时间窗合并"]
+    AGG --> LLM["LLM 判定<br/>文本 / 视觉"]
+    LLM --> STORE[("SQLite<br/>FTS5")]
+    LLM --> PUSH["push<br/>合并 · 限频 · 静默 · 重试"]
+    STORE --> QA["qa<br/>角色卡对话"]
+    PUSH --> OUT["QQ 小号私聊"]
+    QA --> OUT
+  end
+
+  subgraph CLI["客户端"]
+    WEB["Web PWA"]
+    TAU["桌面窗口"]
+  end
+  WEB -->|"REST + SSE"| SERVER
+  TAU -->|"REST + SSE"| SERVER
 ```
 
 两条解耦线决定了它能换零件：
 
 1. 服务端只认 **OneBot v11** 与 **ingest JSON**，换协议实现不动内核
 2. 桌面与手机共用同一份构建产物，视觉天然一致
+
+### crate 依赖
+
+![crate 依赖图](https://raw.githubusercontent.com/Sakana07X/flashhub/arch-diagram/docs/arch/crates.svg)
+
+由 `.github/workflows/architecture.yml` 在 `crates/**` 或 `Cargo.lock` 变化时重新生成，推到 `arch-diagram` 分支（默认分支受保护，机器人不能直推）。工作流也可手动触发：Actions → architecture → Run workflow。
 
 ## 技术栈
 

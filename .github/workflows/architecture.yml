@@ -1,0 +1,60 @@
+name: architecture
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/architecture.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: architecture-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crate-graph:
+    name: crate graph
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-depgraph
+      - name: Render crate graph
+        run: |
+          dot -V
+          mkdir -p docs/arch
+          cargo depgraph --workspace-only --all-features > docs/arch/crates.dot
+          dot -Tsvg docs/arch/crates.dot > docs/arch/crates.svg
+          test -s docs/arch/crates.svg
+      - name: Publish to arch-diagram branch
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/arch-branch"
+          remote="https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          if ! git clone --depth 1 --branch arch-diagram "$remote" "$work" 2>/dev/null; then
+            git clone --depth 1 --branch "${GITHUB_REF_NAME}" "$remote" "$work"
+            cd "$work"
+            git checkout --orphan arch-diagram
+            git rm -rf --cached . >/dev/null 2>&1 || true
+            find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          fi
+          cd "$work"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p docs/arch
+          cp "$GITHUB_WORKSPACE/docs/arch/crates.svg" docs/arch/crates.svg
+          cp "$GITHUB_WORKSPACE/docs/arch/crates.dot" docs/arch/crates.dot
+          git add -A
+          if git diff --cached --quiet; then echo "crate graph unchanged"; exit 0; fi
+          git commit -m "docs: 更新 crate 依赖图 (${GITHUB_SHA::7})"
+          git push origin HEAD:arch-diagram --force

@@ -1,11 +1,12 @@
 # CI / 审查 / 发版
 
-三份工作流，全部跑 GitHub 托管 runner，公开额度足够本项目使用。
+四份工作流，全部跑 GitHub 托管 runner，公开额度足够本项目使用。
 
 | 文件 | 触发 | 做什么 |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | push main、PR、手动 | rustfmt、clippy（ubuntu + windows，`-D warnings`）、test（双平台）、web build（vue-tsc + vite，产物 `web-dist`）、cargo audit（仅提示，不阻塞） |
 | `.github/workflows/review.yml` | PR 打开/更新 | clippy、rustfmt、vue-tsc 结果转成行内注解，合并成一条可覆盖的 PR 评论 |
+| `.github/workflows/architecture.yml` | `crates/**`、`Cargo.toml`、`Cargo.lock` 变更、手动 | 用 `cargo-depgraph` + `dot` 重画 crate 依赖图，强制推送到 `arch-diagram` 分支（README 用 raw 链接引用），默认分支不受影响 |
 | `.github/workflows/release.yml` | push tag `v*`、手动 | Linux musl 包（server + cli + relay + web/dist + 配置样例 + nginx 示例，附 sha256）；Windows zip（三个二进制 + web/dist + Tauri NSIS 安装包，附 sha256）；tag 时自动建 Release |
 
 ## 本地复现
@@ -39,6 +40,7 @@ Release 附件：`flash-hub-<version>-linux-musl-x86_64.tar.gz`、`flash-hub-<ve
 - 所有改动必须经 PR，且评审线程需全部 resolved。
 - 六个必需状态检查 strict 模式：`rustfmt`、`clippy (ubuntu-24.04)`、`clippy (windows-latest)`、`test (ubuntu-24.04)`、`test (windows-latest)`、`web build`。
 - 仓库所有者（`bypass_actors`）以 `always` 模式豁免，紧急时可直推。
+
 - 本地 `.githooks/pre-push` 兜底已随本规则启用而移除，`core.hooksPath` 已清空；新克隆无需任何额外配置。
 
 复现方式（`gh api --method POST repos/<owner>/<repo>/rulesets --input ruleset.json`），实际生效的 JSON：
