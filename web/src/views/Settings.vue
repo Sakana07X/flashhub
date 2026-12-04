@@ -1,45 +1,106 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { api } from '../api'
+import { onMounted, ref } from 'vue'
+import { api, type SettingsPatch } from '../api'
 
-const data = ref<any>(null)
 const loading = ref(true)
+const saving = ref(false)
 const err = ref('')
+const msg = ref('')
+const warn = ref('')
+const info = ref<any>(null)
+const editable = ref<Record<string, string>>({})
 
-const LABELS: Record<string, string> = {
-  server: '服务',
-  llm: '模型',
-  onebot: 'QQ 通道',
-  push: '推送',
-  filter: '过滤',
-  owner_qq: '主人 QQ',
-  vision: '识图',
-  version: '版本',
-}
-
-const ORDER = ['server', 'onebot', 'llm', 'vision', 'filter', 'push', 'owner_qq', 'version']
-
-const blocks = computed(() => {
-  const d = data.value
-  if (!d) return []
-  const keys = Object.keys(d).filter((k) => k !== 'ok')
-  keys.sort((a, b) => {
-    const ia = ORDER.indexOf(a)
-    const ib = ORDER.indexOf(b)
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)
-  })
-  return keys.map((k) => ({ key: k, label: LABELS[k] || k, value: d[k] }))
+const form = ref({
+  owner_qq: '',
+  llm_base_url: '',
+  llm_text_model: '',
+  llm_vision_model: '',
+  llm_api_key: '',
+  push_max_per_minute: 6,
+  quietText: '',
+  push_important_threshold: 0.6,
+  filter_min_length: 4,
+  keywordsText: '',
 })
+
+function covered(k: string) {
+  return k in editable.value
+}
 
 async function load() {
   loading.value = true
   err.value = ''
   try {
-    data.value = await api.settings()
+    const d: any = await api.settings()
+    info.value = d
+    editable.value = d.editable || {}
+    // 输入框留空表示不修改，当前值见下方提示
+    form.value.llm_base_url = d.llm?.base_url || ''
+    form.value.llm_text_model = d.llm?.text_model || ''
+    form.value.llm_vision_model = d.llm?.vision_model || ''
+    form.value.llm_api_key = ''
+    form.value.push_max_per_minute = d.push?.max_per_minute ?? 6
+    form.value.quietText = (d.push?.quiet_hours || []).join('\n')
+    form.value.push_important_threshold = d.push?.important_threshold ?? 0.6
+    form.value.filter_min_length = d.filter?.min_length ?? 4
+    form.value.keywordsText = (d.filter?.keywords || []).join(', ')
   } catch (e: any) {
     err.value = e?.message || '加载失败'
   } finally {
     loading.value = false
+  }
+}
+
+async function save() {
+  saving.value = true
+  err.value = ''
+  msg.value = ''
+  warn.value = ''
+  try {
+    const body: SettingsPatch = {
+      llm_base_url: form.value.llm_base_url.trim(),
+      llm_text_model: form.value.llm_text_model.trim(),
+      llm_vision_model: form.value.llm_vision_model.trim(),
+      push_max_per_minute: Number(form.value.push_max_per_minute) || 1,
+      push_quiet_hours: form.value.quietText
+        .split(/[\n,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      push_important_threshold: Number(form.value.push_important_threshold),
+      filter_min_length: Number(form.value.filter_min_length) || 0,
+      filter_keywords: form.value.keywordsText
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    }
+    if (form.value.owner_qq.trim()) body.owner_qq = form.value.owner_qq.trim()
+    if (form.value.llm_api_key.trim()) body.llm_api_key = form.value.llm_api_key.trim()
+    const r: any = await api.saveSettings(body)
+    editable.value = r.editable || {}
+    msg.value = `已保存并即时生效：${(r.saved || []).length} 项`
+    if (r.warning) warn.value = r.warning
+    form.value.llm_api_key = ''
+    const d: any = await api.settings()
+    info.value = d
+  } catch (e: any) {
+    err.value = e?.message || '保存失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function clearKey() {
+  if (!window.confirm('删除面板里保存的 API Key？删除后会回退到服务端配置文件里的密钥。')) return
+  saving.value = true
+  err.value = ''
+  try {
+    const r: any = await api.saveSettings({ llm_api_key: '' })
+    editable.value = r.editable || {}
+    msg.value = 'API Key 已清除'
+  } catch (e: any) {
+    err.value = e?.message || '清除失败'
+  } finally {
+    saving.value = false
   }
 }
 
@@ -51,28 +112,106 @@ onMounted(load)
     <header class="flex items-end justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">设置</h1>
-        <p class="text-[12px] muted">服务端配置概览，敏感字段已脱敏</p>
+        <p class="text-[12px] muted">面板里改的值存数据库，保存即生效，不必重启服务</p>
       </div>
-      <button class="btn" :disabled="loading" @click="load">刷新</button>
+      <button class="btn btn-primary" :disabled="saving || loading" @click="save">
+        {{ saving ? '保存中…' : '保存' }}
+      </button>
     </header>
 
     <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
+    <p v-if="msg" class="glass px-4 py-3 text-[13px]" style="color: #34d399">{{ msg }}</p>
+    <p v-if="warn" class="glass px-4 py-3 text-[13px]" style="color: #fbbf24">{{ warn }}</p>
 
-    <div v-if="loading && !data" class="glass px-4 py-8 text-center text-[12px] muted">
-      加载中…
-    </div>
+    <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
 
-    <section v-for="b in blocks" :key="b.key" class="glass px-4 py-3">
-      <h2 class="mb-1.5 flex items-baseline gap-2">
-        <span class="text-[13px] font-medium">{{ b.label }}</span>
-        <code class="text-[10px] muted">{{ b.key }}</code>
-      </h2>
-      <pre
-        v-if="typeof b.value === 'object' && b.value !== null"
-        class="overflow-x-auto font-mono text-[12px] leading-6 whitespace-pre-wrap muted"
-        >{{ JSON.stringify(b.value, null, 2) }}</pre
-      >
-      <p v-else class="font-mono text-[12.5px]">{{ b.value }}</p>
-    </section>
+    <template v-else>
+      <section class="glass space-y-3 px-4 py-4">
+        <h2 class="flex items-center gap-2 text-[13px] font-medium">
+          模型
+          <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
+          <span v-else class="badge badge-warn">未启用</span>
+        </h2>
+        <label class="block">
+          <span class="text-[11px] muted">接口地址 base_url</span>
+          <input v-model="form.llm_base_url" class="field mt-1" placeholder="https://api.example.com/v1" />
+        </label>
+        <div class="grid gap-3 md:grid-cols-2">
+          <label class="block">
+            <span class="text-[11px] muted">文本模型</span>
+            <input v-model="form.llm_text_model" class="field mt-1" placeholder="deepseek-chat" />
+          </label>
+          <label class="block">
+            <span class="text-[11px] muted">识图模型（可空）</span>
+            <input v-model="form.llm_vision_model" class="field mt-1" placeholder="留空表示不用识图" />
+          </label>
+        </div>
+        <label class="block">
+          <span class="text-[11px] muted">
+            API Key
+            <span v-if="info?.api_key_set" class="badge badge-ok ml-1">已配置</span>
+          </span>
+          <div class="mt-1 flex gap-2">
+            <input v-model="form.llm_api_key" type="password" class="field flex-1" placeholder="留空表示不修改" />
+            <button class="btn" :disabled="saving" @click="clearKey">清除</button>
+          </div>
+        </label>
+      </section>
+
+      <section class="glass space-y-3 px-4 py-4">
+        <h2 class="text-[13px] font-medium">主人</h2>
+        <label class="block">
+          <span class="text-[11px] muted">
+            QQ 号 <span v-if="covered('owner.qq')" class="badge ml-1">面板覆盖</span>
+          </span>
+          <input v-model="form.owner_qq" class="field mt-1" :placeholder="info?.owner_qq || '填了才会接管问答'" />
+        </label>
+        <p class="text-[11px] muted">留空表示不修改。问答只接管这个 QQ 的私聊与群消息。</p>
+      </section>
+
+      <section class="glass space-y-3 px-4 py-4">
+        <h2 class="text-[13px] font-medium">推送</h2>
+        <div class="grid gap-3 md:grid-cols-2">
+          <label class="block">
+            <span class="text-[11px] muted">每分钟上限</span>
+            <input v-model.number="form.push_max_per_minute" type="number" min="1" max="60" class="field mt-1" />
+          </label>
+          <label class="block">
+            <span class="text-[11px] muted">重要阈值 0-1</span>
+            <input
+              v-model.number="form.push_important_threshold"
+              type="number"
+              step="0.05"
+              min="0"
+              max="1"
+              class="field mt-1"
+            />
+          </label>
+        </div>
+        <label class="block">
+          <span class="text-[11px] muted">静默时段（每行一个，如 23:00-07:00）</span>
+          <textarea v-model="form.quietText" rows="2" class="field mt-1" placeholder="23:00-07:00"></textarea>
+        </label>
+      </section>
+
+      <section class="glass space-y-3 px-4 py-4">
+        <h2 class="text-[13px] font-medium">过滤</h2>
+        <label class="block">
+          <span class="text-[11px] muted">最短长度（少于此字数直接丢弃）</span>
+          <input v-model.number="form.filter_min_length" type="number" min="0" class="field mt-1" />
+        </label>
+        <label class="block">
+          <span class="text-[11px] muted">关键词（逗号或换行分隔，命中即送判定）</span>
+          <textarea v-model="form.keywordsText" rows="3" class="field mt-1" placeholder="实验室, 作业, 报名"></textarea>
+        </label>
+      </section>
+
+      <section class="glass space-y-1 px-4 py-3 text-[12px] muted">
+        <p>版本：{{ info?.version || '—' }}</p>
+        <p>QQ 通道：{{ info?.onebot?.small_http }} → {{ info?.onebot?.ws_bind }}</p>
+        <p>识图：{{ info?.vision?.mode }}（最大边 {{ info?.vision?.max_edge_px }}px）</p>
+        <p v-if="Object.keys(editable).length">面板覆盖项：{{ Object.keys(editable).join('、') }}</p>
+      </section>
+    </template>
   </div>
 </template>

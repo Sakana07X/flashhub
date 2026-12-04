@@ -47,6 +47,12 @@ impl PushService {
         }
     }
 
+    /// 面板改了推送配置或主人 QQ 后热替换，不必重启。
+    pub fn set_runtime(&mut self, cfg: PushConfig, owner_qq: String) {
+        self.cfg = cfg;
+        self.owner_qq = owner_qq;
+    }
+
     pub fn in_quiet_hours(&self, now_ms: i64) -> bool {
         is_quiet(&self.cfg.quiet_hours, self.cfg.tz_offset_minutes, now_ms)
     }

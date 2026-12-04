@@ -106,6 +106,19 @@ export interface BindingRow {
   priority: number
 }
 
+export interface SettingsPatch {
+  owner_qq?: string
+  llm_base_url?: string
+  llm_text_model?: string
+  llm_vision_model?: string
+  llm_api_key?: string
+  push_max_per_minute?: number
+  push_quiet_hours?: string[]
+  push_important_threshold?: number
+  filter_min_length?: number
+  filter_keywords?: string[]
+}
+
 export interface RuleRow {
   id: number
   kind: string
@@ -186,6 +199,11 @@ export const api = {
   important: (limit = 50) => req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`),
   pushes: (limit = 50) => req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`),
   settings: () => req('/api/settings'),
+  saveSettings: (body: SettingsPatch) =>
+    req<{ saved: string[]; warning?: string | null; editable: Record<string, string> }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
   rules: () => req<{ items: RuleRow[] }>('/api/rules'),
   addRule: (body: RuleInput) =>
     req<{ id: number }>('/api/rules', { method: 'POST', body: JSON.stringify(body) }),
