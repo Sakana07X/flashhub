@@ -16,9 +16,28 @@ const theme = ref<Theme>(readTheme())
 const themeLabel = computed(
   () => ({ system: '跟随系统', light: '浅色', dark: '深色' })[theme.value],
 )
+const toastShow = ref(false)
+let toastTimer: number | undefined
+
+// 三态循环里 system 与当前系统一致时点了「没变化」，用户会以为按钮失灵，
+// 所以每次切换都在钮左边浮出一次状态名。
+function flashLabel() {
+  toastShow.value = true
+  window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => {
+    toastShow.value = false
+  }, 1200)
+}
+
 function cycleTheme() {
+  try {
+    navigator.vibrate?.(8)
+  } catch {
+    /* 桌面或不支持振动的浏览器忽略 */
+  }
   theme.value = THEMES[(THEMES.indexOf(theme.value) + 1) % THEMES.length]
   applyTheme(theme.value)
+  flashLabel()
 }
 
 async function submit() {
@@ -62,6 +81,7 @@ async function submit() {
             </svg>
       <span class="sr-only">外观：{{ themeLabel }}</span>
     </button>
+    <span v-if="toastShow" class="fab-toast">{{ themeLabel }}</span>
     <div class="glass w-full max-w-sm p-6">
       <div class="mb-6 flex items-center gap-3">
         <div
