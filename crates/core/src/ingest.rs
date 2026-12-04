@@ -5,9 +5,12 @@ use crate::onebot::event::{flatten_message, Event, MessageEvent};
 use crate::sources::{self, Scope, SourceStatus, SourceTouch};
 use sqlx::SqlitePool;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum IngestOutcome {
-    Stored(i64),
+    Stored {
+        id: i64,
+        message: Message,
+    },
     Duplicated,
     /// 来源处于 pending，仅登记不存正文
     PendingSource,
@@ -51,7 +54,6 @@ impl Ingest {
             return Ok(IngestOutcome::Ignored("unknown_role"));
         }
 
-        // 自己发给机器人的私聊：交给问答，不入消息库
         if !ev.is_group() && ev.user_id.to_string() == self.owner_qq {
             return Ok(IngestOutcome::Ignored("owner_chat"));
         }
@@ -102,13 +104,13 @@ impl Ingest {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind("qq")
-        .bind(msg.self_id)
-        .bind(msg.group_id)
-        .bind(msg.group_name)
-        .bind(msg.sender_id)
-        .bind(msg.sender_name)
-        .bind(msg.message_id)
-        .bind(msg.text)
+        .bind(&msg.self_id)
+        .bind(&msg.group_id)
+        .bind(&msg.group_name)
+        .bind(&msg.sender_id)
+        .bind(&msg.sender_name)
+        .bind(&msg.message_id)
+        .bind(&msg.text)
         .bind(msg.ts)
         .bind(raw)
         .execute(&self.pool)
@@ -118,12 +120,14 @@ impl Ingest {
             return Ok(IngestOutcome::Duplicated);
         }
 
-        Ok(IngestOutcome::Stored(res.last_insert_rowid()))
+        Ok(IngestOutcome::Stored {
+            id: res.last_insert_rowid(),
+            message: msg,
+        })
     }
 }
 
 pub fn normalize(ev: &MessageEvent) -> Option<Message> {
-    // 群聊必须有 group_id；私聊用 user_id 作为来源
     if ev.is_group() && ev.group_id.is_none() {
         return None;
     }

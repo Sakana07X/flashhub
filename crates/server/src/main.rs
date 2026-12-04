@@ -3,8 +3,11 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::routing::{get, patch};
 use axum::{Json, Router};
+use im_hub_core::aggregate::Aggregator;
+use im_hub_core::filter::{evaluate, Decision};
 use im_hub_core::ingest::{Ingest, IngestOutcome};
 use im_hub_core::onebot::event::Event;
+use im_hub_core::rules::{self, Rule};
 use im_hub_core::sources::{self, SourceStatus};
 use im_hub_core::{store, Config};
 use serde::Deserialize;
@@ -13,12 +16,24 @@ use sqlx::SqlitePool;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone)]
 struct AppState {
     pool: SqlitePool,
     started_at: std::time::Instant,
     cfg: Arc<Config>,
+    rules: Arc<RwLock<Vec<Rule>>>,
+    agg: Arc<Mutex<Aggregator>>,
+    stats: Arc<Mutex<Stats>>,
+}
+
+#[derive(Default)]
+struct Stats {
+    passed: u64,
+    rejected: u64,
+    batches: u64,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
     let ws_addr: SocketAddr = cfg.onebot.ws_bind.parse()?;
     let db_path = cfg.server.data_dir.join("hub.sqlite");
     let preload = cfg.filter.group_allow.clone();
+    let span_ms = (cfg.push.merge_window_sec as i64) * 1000;
 
     let pool = store::open(&db_path).await?;
     store::migrate(&pool).await?;
@@ -55,13 +71,20 @@ async fn main() -> anyhow::Result<()> {
         let n = sources::preload_enabled(&pool, "qq", &preload).await?;
         tracing::info!(count = n, "已预启用配置中的群");
     }
-    tracing::info!(db = %db_path.display(), "数据库就绪");
+    let initial_rules = rules::load_enabled(&pool).await?;
+    tracing::info!(count = initial_rules.len(), "已加载过滤规则");
 
     let state = AppState {
-        pool,
+        pool: pool.clone(),
         started_at: std::time::Instant::now(),
         cfg: Arc::new(cfg),
+        rules: Arc::new(RwLock::new(initial_rules)),
+        agg: Arc::new(Mutex::new(Aggregator::new(span_ms))),
+        stats: Arc::new(Mutex::new(Stats::default())),
     };
+
+    spawn_rule_refresh(state.clone());
+    spawn_batch_flush(state.clone());
 
     let api_app = Router::new()
         .route("/api/health", get(health))
@@ -87,6 +110,51 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(api_listener, api_app).await?;
     ws_task.abort();
     Ok(())
+}
+
+fn spawn_rule_refresh(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            match rules::load_enabled(&state.pool).await {
+                Ok(rs) => {
+                    *state.rules.write().await = rs;
+                }
+                Err(e) => tracing::warn!(error = %e, "规则重载失败"),
+            }
+        }
+    });
+}
+
+fn spawn_batch_flush(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            let batches = {
+                let mut agg = state.agg.lock().await;
+                agg.flush_expired(now_ms())
+            };
+            for b in batches {
+                state.stats.lock().await.batches += 1;
+                tracing::info!(
+                    group = %b.group_id,
+                    count = b.messages.len(),
+                    span_ms = b.ended_at - b.started_at,
+                    preview = %b.joined_text().chars().take(80).collect::<String>(),
+                    "聚合批次待判定（M4 接 LLM）"
+                );
+            }
+        }
+    });
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn parse_args() -> anyhow::Result<PathBuf> {
@@ -129,6 +197,10 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
     .await
     .unwrap_or((0, 0, 0, 0));
 
+    let st = s.stats.lock().await;
+    let pending = s.agg.lock().await.pending();
+    let rules = s.rules.read().await.len();
+
     Json(json!({
         "ok": true,
         "version": im_hub_core::VERSION,
@@ -136,6 +208,9 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "important": counts.1,
         "pending_push": counts.2,
         "pending_sources": counts.3,
+        "filter": { "passed": st.passed, "rejected": st.rejected },
+        "aggregate": { "pending_windows": pending, "batches": st.batches },
+        "rules": rules,
         "onebot": {"small": "unknown", "big": "unknown"},
         "collectors": [],
     }))
@@ -200,8 +275,28 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                 let text = t.as_str();
                 match serde_json::from_str::<Event>(text) {
                     Ok(ev) => match ingest.handle(role, ev, text).await {
-                        Ok(IngestOutcome::Stored(id)) => {
-                            tracing::debug!(id, %account, "消息已入库")
+                        Ok(IngestOutcome::Stored { id, message }) => {
+                            let decision = {
+                                let rs = st.rules.read().await;
+                                evaluate(&message, &st.cfg.filter, &rs)
+                            };
+                            match decision {
+                                Decision::Pass { reason } => {
+                                    st.stats.lock().await.passed += 1;
+                                    tracing::info!(id, %reason, text = %message.text.chars().take(40).collect::<String>(), "通过过滤");
+                                    let flushed = {
+                                        let mut agg = st.agg.lock().await;
+                                        agg.push(message, now_ms())
+                                    };
+                                    if let Some(b) = flushed {
+                                        tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                                    }
+                                }
+                                Decision::Reject { reason } => {
+                                    st.stats.lock().await.rejected += 1;
+                                    tracing::debug!(id, %reason, "被过滤");
+                                }
+                            }
                         }
                         Ok(IngestOutcome::PendingSource) => {
                             tracing::info!(%account, "发现新的消息源，等待确认");

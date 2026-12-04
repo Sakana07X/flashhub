@@ -1,3 +1,4 @@
+use im_hub_core::rules;
 use im_hub_core::sources::{self, SourceStatus};
 use im_hub_core::{store, Config};
 use std::path::PathBuf;
@@ -34,7 +35,13 @@ async fn main() -> anyhow::Result<()> {
             let s: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sources WHERE status='pending'")
                 .fetch_one(&pool)
                 .await?;
-            println!("messages = {}  pending_sources = {}", n.0, s.0);
+            let r: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM rules WHERE enabled=1")
+                .fetch_one(&pool)
+                .await?;
+            println!(
+                "messages = {}  pending_sources = {}  rules = {}",
+                n.0, s.0, r.0
+            );
         }
         "search" => {
             let q = rest.first().cloned().unwrap_or_default();
@@ -42,7 +49,6 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("用法: im-hub-cli search <关键词>");
             }
             let pool = store::open(&db_path).await?;
-            // trigram 分词要求查询词至少 3 个字符，短词退回 LIKE
             let rows: Vec<(i64, String, i64)> = if q.chars().count() >= 3 {
                 sqlx::query_as(
                     "SELECT m.id, m.text, m.ts FROM messages m
@@ -100,8 +106,62 @@ async fn main() -> anyhow::Result<()> {
             let ok = sources::set_status(&pool, id, st).await?;
             println!("{} {}", if ok { "ok" } else { "not found" }, id);
         }
+        "rules" => {
+            let pool = store::open(&db_path).await?;
+            match rest.first().map(|s| s.as_str()) {
+                None | Some("list") => {
+                    for r in rules::list_all(&pool).await? {
+                        println!(
+                            "{:>3}  {:<10} {:<8} prio={:<4} enabled={}  {}",
+                            r.id, r.kind, r.action, r.priority, r.enabled, r.pattern
+                        );
+                    }
+                }
+                Some("add") => {
+                    let kind = rest.get(1).cloned().unwrap_or_default();
+                    let pattern = rest.get(2).cloned().unwrap_or_default();
+                    let action = rest.get(3).cloned().unwrap_or_else(|| "include".into());
+                    let id = rules::add(&pool, &kind, &pattern, &action, 100).await?;
+                    println!("added {}", id);
+                }
+                Some("rm") => {
+                    let id: i64 = rest
+                        .get(1)
+                        .ok_or_else(|| anyhow::anyhow!("用法: rules rm <id>"))?
+                        .parse()?;
+                    println!(
+                        "{}",
+                        if rules::remove(&pool, id).await? {
+                            "removed"
+                        } else {
+                            "not found"
+                        }
+                    );
+                }
+                Some("off") | Some("on") => {
+                    let id: i64 = rest
+                        .get(1)
+                        .ok_or_else(|| anyhow::anyhow!("用法: rules on|off <id>"))?
+                        .parse()?;
+                    let en = rest.first().map(|s| s == "on").unwrap_or(true);
+                    println!(
+                        "{}",
+                        if rules::set_enabled(&pool, id, en).await? {
+                            "ok"
+                        } else {
+                            "not found"
+                        }
+                    );
+                }
+                Some(other) => anyhow::bail!("未知子命令: {other}"),
+            }
+        }
         "help" | _ => {
-            println!("im-hub-cli <status|search|sources|enable|ignore|help> [--config <path>]");
+            println!(
+                "im-hub-cli <status|search|sources|enable|ignore|rules|help> [--config <path>]"
+            );
+            println!("  rules [list|add <kind> <pattern> [action]|rm <id>|on <id>|off <id>]");
+            println!("  kind: keyword | regex | mention | min_length");
         }
     }
     Ok(())
