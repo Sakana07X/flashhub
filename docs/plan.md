@@ -123,7 +123,12 @@ pub trait Collector: Send + Sync {
 
 - **M7** ✅ `docs/api.md` 已按实现全量重写（两套鉴权、两种响应形状、全部字段与校验）
 - **M8c** ✅ 面板设置页可写 + 热生效（提交 7a080b9 / 2283bc9），静默时段改为区间语义
-- **Q2** ✅ 出站审计：`outbound` 表 + `GET /api/outbound` + 推送页「最近发送」区块；剩余 message_id 回执见 Q2b
+- **Q2** ✅ 出站审计：`outbound` 表 + `GET /api/outbound` + 推送页「最近发送」区块
+- **Q2b** ✅ 发送回执：`outbound.msg_id`（迁移 0008）+ OneBot 返回的 message_id 落库并在面板展示
+- **Q2c** ✅ `POST /api/push/test` 测试推送；真机演练验证「入队 → tick → 发送 → 失败 → 回执 → 重试上限 → failed」全链路
+- **Q4（文档）** ✅ `docs/wechat-collector.md`：三条路线对比、`WxSource` trait、C1–C3 分期、许可边界
+- **M8b** ✅ 规则页 + rules CRUD，`/api/rules` 已上线 18447
+- **M8d** ✅ PWA：三档图标 + `manifest.webmanifest`（Web Install API 语义，稳定 `id`）+ `sw.js`（外壳离线，`/api/` 永不缓存）；nginx 为 `sw.js`/`manifest` 单设 no-store 与正确 MIME，配置文件见 `deploy/nginx-imhub.conf`
 
 已完成：
 
@@ -143,13 +148,13 @@ pub trait Collector: Send + Sync {
 | ~~P1~~ | 角色卡迁移 + CRUD + default 初始化（✅ 7ada858，19 测试通过） | — |
 | **M6b** | 问答工具调用（`max_tool_rounds` 配置项已留） | M6 |
 | **Q1** | SnowLuma 后端 adapter（注入 + 管道 + 解析） | 无 |
-| **Q2** | 发送链路 + 回执 | Q1 |
+| ~~Q2~~ | 发送链路 + 回执（✅ Q2b / Q2c） | — |
 | **Q3** | 客户端 supervisor + 安装引导 | Q2 |
-| **M7** | 采集接口对齐（`docs/api.md` 修正） | Q1 |
+| ~~M7~~ | 接口文档对齐（✅ 210c031） | — |
 | **M8a** | 面板：看板 + 角色卡 + 反代缓存调优（✅ 已上线 18447） | M6 |
 | **M8b** | 面板：规则页 + rules CRUD API（✅ 已上线 18447） | M8a |
 | **M8c** | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏 | M8b |
-| **Q4** | 微信群采集：Windows 客户端内置 hook 采集器（方案见 `docs/wechat-collector.md`）（WCF 路线，用户自备微信 3.9.x + SDK，见下方边界） | Q3 |
+| **Q4** | 微信群采集实现（方案文档 ✅ 3f7cd41，见 `docs/wechat-collector.md`；WCF 路线，用户自备微信 3.9.x + SDK） | Q3 |
 | **M9** | Tauri 打包（Windows 优先） | Q3 + M8 |
 | **M10** | 端到端联调 + 压测 | 全部 |
 
