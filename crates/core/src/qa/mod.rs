@@ -104,6 +104,37 @@ pub async fn send_text(api: &OneBotHttp, target: &ReplyTarget, text: &str) -> an
     }
 }
 
+impl ReplyTarget {
+    /// 审计用标识：private:123 / group:456。
+    pub fn as_key(&self) -> String {
+        match self {
+            ReplyTarget::Private(uid) => format!("private:{uid}"),
+            ReplyTarget::Group(gid) => format!("group:{gid}"),
+        }
+    }
+}
+
+/// 发送并把结果写进出站审计表，失败仍向上传播。
+async fn send_and_log(
+    pool: &SqlitePool,
+    api: &OneBotHttp,
+    target: &ReplyTarget,
+    text: &str,
+) -> anyhow::Result<()> {
+    let r = send_text(api, target, text).await;
+    let key = target.as_key();
+    match &r {
+        Ok(()) => {
+            let _ = crate::outbound::record(pool, "qa", &key, text, Ok(())).await;
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let _ = crate::outbound::record(pool, "qa", &key, text, Err(msg.as_str())).await;
+        }
+    }
+    r
+}
+
 /// 完整一轮：/reset 清空；否则选角色卡 → 取历史 → 调模型 → 落库 → 回发。
 pub async fn answer(
     pool: &SqlitePool,
@@ -115,7 +146,7 @@ pub async fn answer(
     if q.is_reset {
         let n = conv::clear(pool, &q.conv_key).await?;
         let reply = format!("上下文已清空（{n} 条）");
-        send_text(api, &q.target, &reply).await?;
+        send_and_log(pool, api, &q.target, &reply).await?;
         return Ok(QaOutcome {
             persona_id: String::new(),
             reply,
@@ -143,7 +174,7 @@ pub async fn answer(
     conv::append(pool, &q.conv_key, "user", &q.user_text).await?;
     conv::append(pool, &q.conv_key, "assistant", &reply).await?;
     conv::trim(pool, &q.conv_key, (rounds * 4) as i64).await?;
-    send_text(api, &q.target, &reply).await?;
+    send_and_log(pool, api, &q.target, &reply).await?;
 
     Ok(QaOutcome {
         persona_id: persona.persona_id.clone(),

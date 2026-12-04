@@ -199,6 +199,18 @@ export const api = {
   important: (limit = 50) => req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`),
   pushes: (limit = 50) => req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`),
   settings: () => req('/api/settings'),
+  outbound: () =>
+    req<{
+      items: Array<{
+        id: number
+        kind: string
+        target: string
+        text: string
+        status: string
+        error: string | null
+        created_at: number
+      }>
+    }>('/api/outbound'),
   saveSettings: (body: SettingsPatch) =>
     req<{ saved: string[]; warning?: string | null; editable: Record<string, string> }>('/api/settings', {
       method: 'PUT',

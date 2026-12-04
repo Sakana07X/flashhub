@@ -9,6 +9,7 @@ pub mod model;
 pub mod onebot;
 pub mod persona;
 pub mod push;
+pub mod outbound;
 pub mod qa;
 pub mod rules;
 pub mod runtime;

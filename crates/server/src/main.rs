@@ -138,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/messages", get(api::list_messages))
         .route("/api/important", get(api::list_important))
         .route("/api/pushes", get(api::list_pushes))
+        .route("/api/outbound", get(api::list_outbound))
         .route("/api/settings", get(api::get_settings).put(settings_api::put_settings))
         .route("/api/rules", get(rule_api::list).post(rule_api::create))
         .route(
