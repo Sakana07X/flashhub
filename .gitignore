@@ -11,6 +11,7 @@ src-tauri/target/
 
 # 本地临时
 .tmp/
+dist-desktop/
 *.log
 .env
 
