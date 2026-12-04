@@ -5,6 +5,8 @@ import { api, fmtTime, type PushRow } from '../api'
 const items = ref<PushRow[]>([])
 const outs = ref<any[]>([])
 const loading = ref(true)
+const testing = ref(false)
+const testMsg = ref('')
 const err = ref('')
 
 function summary(p: any): string {
@@ -40,6 +42,20 @@ async function load() {
   loading.value = false
 }
 
+async function sendTest() {
+  testing.value = true
+  testMsg.value = ''
+  try {
+    const r = await api.pushTest()
+    testMsg.value = '已入队 #' + r.id + '，5 秒后自动刷新结果'
+    setTimeout(() => void load(), 5000)
+  } catch (e: any) {
+    testMsg.value = e?.message || '测试推送失败'
+  } finally {
+    testing.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -50,14 +66,20 @@ onMounted(load)
         <h1 class="text-xl font-semibold tracking-tight">推送</h1>
         <p class="text-[12px] muted">队列、发送记录与出站审计</p>
       </div>
-      <button class="btn" :disabled="loading" @click="load">刷新</button>
+      <div class="flex gap-2">
+        <button class="btn" :disabled="testing" @click="sendTest">
+          {{ testing ? '发送中…' : '发送测试推送' }}
+        </button>
+        <button class="btn" :disabled="loading" @click="load">刷新</button>
+      </div>
     </header>
 
+    <p v-if="testMsg" class="glass px-4 py-3 text-[13px]">{{ testMsg }}</p>
     <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
 
     <div v-if="!items.length && !loading" class="glass px-6 py-12 text-center">
       <p class="text-sm">还没有推送</p>
-      <p class="mt-2 text-[12px] muted">被判定为重要的消息会进入推送队列。</p>
+      <p class="mt-2 text-[12px] muted">被判定为重要的消息会进入推送队列；也可以点右上角发一条测试推送自检链路。</p>
     </div>
 
     <article v-for="p in items" :key="p.id" class="glass px-4 py-3">
