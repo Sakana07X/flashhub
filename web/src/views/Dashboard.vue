@@ -61,7 +61,7 @@ onMounted(load)
       <button class="btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
     </header>
 
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
+    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
 
     <section class="stagger grid grid-cols-2 gap-3 md:grid-cols-4">
       <article v-for="t in tiles" :key="t.label" class="glass lift px-4 py-3">
@@ -97,14 +97,14 @@ onMounted(load)
             <span class="ml-auto text-[11px] muted">{{ fmtTime(m.ts) }}</span>
           </div>
           <p class="mt-1.5 text-[13px] leading-relaxed">{{ m.summary }}</p>
-          <p v-if="m.deadline" class="mt-1 text-[11px]" style="color: #fbbf24">截止 {{ m.deadline }}</p>
+          <p v-if="m.deadline" class="mt-1 text-[11px]" style="color: var(--warn)">截止 {{ m.deadline }}</p>
         </article>
       </div>
     </section>
 
     <section v-if="pending.length" class="space-y-2">
       <div class="flex items-center justify-between px-1">
-        <h2 class="text-[12px] font-medium" style="color: #fbbf24">
+        <h2 class="text-[12px] font-medium" style="color: var(--warn)">
           待确认来源 · {{ pending.length }}
         </h2>
         <RouterLink to="/sources" class="text-[12px] muted">去处理</RouterLink>

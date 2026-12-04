@@ -155,7 +155,7 @@ onMounted(load)
       <button class="btn btn-primary" :disabled="loading || busy" @click="openNew">新建</button>
     </header>
 
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
+    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
 
     <section v-if="editing" class="glass space-y-3 px-4 py-4">
       <h2 class="text-[13px] font-medium">

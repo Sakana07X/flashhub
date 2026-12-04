@@ -4,6 +4,7 @@ import router from './router'
 import { setToken } from './api'
 import './style.css'
 import { installBackdrop } from './gpu/backdrop'
+import { installTheme } from './theme'
 
 // 支持 ?token=xxx 一次性注入（桌面壳 / 扫码分享用），注入后从地址栏抹掉
 const params = new URLSearchParams(location.search)
@@ -14,6 +15,9 @@ if (injected) {
   const qs = params.toString()
   history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash)
 }
+
+// 深浅模式：套用已存选择并在 system 模式下跟随系统
+installTheme()
 
 createApp(App).use(router).mount('#app')
 

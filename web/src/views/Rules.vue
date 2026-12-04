@@ -97,7 +97,7 @@ onMounted(load)
       <button class="btn" :disabled="loading" @click="load">刷新</button>
     </header>
 
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
+    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
 
     <article class="glass space-y-2 px-4 py-3">
       <h2 class="text-[13px] font-medium">执行顺序</h2>
@@ -147,7 +147,7 @@ onMounted(load)
     <section v-for="g in ['include', 'exclude']" :key="g" class="space-y-2">
       <h2
         class="px-1 text-[12px] font-medium"
-        :style="{ color: g === 'include' ? '#34d399' : '#ff7b7b' }"
+        :style="{ color: g === 'include' ? 'var(--ok)' : 'var(--danger)' }"
       >
         {{ g === 'include' ? '放行' : '排除' }} · {{ groups[g as 'include' | 'exclude'].length }}
       </h2>

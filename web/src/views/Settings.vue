@@ -119,9 +119,9 @@ onMounted(load)
       </button>
     </header>
 
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
-    <p v-if="msg" class="glass px-4 py-3 text-[13px]" style="color: #34d399">{{ msg }}</p>
-    <p v-if="warn" class="glass px-4 py-3 text-[13px]" style="color: #fbbf24">{{ warn }}</p>
+    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
+    <p v-if="msg" class="glass px-4 py-3 text-[13px]" style="color: var(--ok)">{{ msg }}</p>
+    <p v-if="warn" class="glass px-4 py-3 text-[13px]" style="color: var(--warn)">{{ warn }}</p>
 
     <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
 

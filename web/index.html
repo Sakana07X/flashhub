@@ -1,9 +1,26 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <!-- 告诉浏览器本页支持两种配色：首屏原生 UI（滚动条/表单控件）就不会先闪白 -->
+    <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#0A0B0F" />
+    <script>
+      /* 首屏前套用已存主题，避免刷新时白闪（内联，必须早于样式与脚本） */
+      (function () {
+        try {
+          var stored = localStorage.getItem('imhub.theme') || 'system';
+          var light = window.matchMedia('(prefers-color-scheme: light)').matches;
+          var theme = stored === 'light' || stored === 'dark' ? stored : light ? 'light' : 'dark';
+          var root = document.documentElement;
+          root.dataset.theme = theme;
+          root.style.colorScheme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#EEF1F7' : '#0A0B0F');
+        } catch (e) {}
+      })();
+    </script>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon-192.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />

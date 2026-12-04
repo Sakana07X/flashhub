@@ -64,7 +64,7 @@ function onSearch() {
       <button class="btn" @click="onSearch">查询</button>
     </header>
 
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
+    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
 
     <div v-if="!items.length && !loading" class="glass px-6 py-12 text-center">
       <p class="text-sm">还没有消息</p>
@@ -83,7 +83,7 @@ function onSearch() {
         <div class="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
           <span class="badge">{{ m.platform === 'qq' ? 'QQ' : '微信' }}</span>
           <span class="truncate muted">{{ m.group_name || m.group_id }}</span>
-          <span v-if="m.sender_name" class="truncate" style="color: rgba(245, 247, 250, 0.45)">
+          <span v-if="m.sender_name" class="truncate" style="color: var(--fg-mute)">
             {{ m.sender_name }}
           </span>
         </div>
