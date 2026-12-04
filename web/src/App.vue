@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { setToken } from './api'
 import { installViewTransitions, nav } from './nav'
-import { applyTheme, readTheme, type Theme } from './theme'
+import { setTheme, themeState as theme, type Theme } from './theme'
 
 const route = useRoute()
 const router = useRouter()
@@ -15,16 +15,14 @@ const bare = computed(() => route.meta.bare === true)
 // 导航表在 nav.ts，路由方向判定与桌面/移动两套导航共用同一份
 
 // 外观：跟随系统 → 浅色 → 深色 循环；选择写 localStorage，首屏由 index.html 内联脚本套用
-const theme = ref<Theme>(readTheme())
+
 const themeLabel = computed(() =>
   theme.value === 'system' ? '外观：跟随系统' : theme.value === 'light' ? '外观：浅色' : '外观：深色',
 )
 
 function cycleTheme() {
   const order: Theme[] = ['system', 'light', 'dark']
-  const next = order[(order.indexOf(theme.value) + 1) % order.length]
-  theme.value = next
-  applyTheme(next)
+  setTheme(order[(order.indexOf(theme.value) + 1) % order.length])
 }
 
 function logout() {

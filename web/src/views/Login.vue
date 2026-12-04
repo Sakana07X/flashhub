@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { applyTheme, readTheme, type Theme } from '../theme'
+import { setTheme, themeState as theme, type Theme } from '../theme'
 import { useRouter } from 'vue-router'
 import { api, setToken } from '../api'
 
@@ -12,13 +12,11 @@ const busy = ref(false)
 // 登录页是 bare 布局（没有侧栏），主题入口必须自带一个，
 // 否则用户停在登录页时根本找不到深浅切换。
 const THEMES: Theme[] = ['system', 'light', 'dark']
-const theme = ref<Theme>(readTheme())
 const themeLabel = computed(
   () => ({ system: '跟随系统', light: '浅色', dark: '深色' })[theme.value],
 )
 function cycleTheme() {
-  theme.value = THEMES[(THEMES.indexOf(theme.value) + 1) % THEMES.length]
-  applyTheme(theme.value)
+  setTheme(THEMES[(THEMES.indexOf(theme.value) + 1) % THEMES.length])
 }
 
 async function submit() {
