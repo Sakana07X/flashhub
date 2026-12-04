@@ -8,4 +8,16 @@ license.workspace = true
 name = "im-hub-desktop"
 path = "src/main.rs"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+im-hub-core = { path = "../core" }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
