@@ -1,4 +1,4 @@
-//! im-hub 领域核心：配置、模型、OneBot 接入、来源管理、规则链、聚合、LLM、存储。
+//! im-hub 领域核心：配置、模型、OneBot、来源、规则、聚合、LLM、推送、存储。
 
 pub mod aggregate;
 pub mod config;
@@ -7,6 +7,7 @@ pub mod ingest;
 pub mod llm;
 pub mod model;
 pub mod onebot;
+pub mod push;
 pub mod rules;
 pub mod sources;
 pub mod store;
@@ -17,6 +18,8 @@ pub use filter::{evaluate, Decision};
 pub use ingest::{Ingest, IngestOutcome};
 pub use llm::client::LlmClient;
 pub use model::{Judgement, Media, Message, Segment};
+pub use onebot::api::OneBotHttp;
+pub use push::{PushPayload, PushService};
 pub use rules::Rule;
 pub use sources::{Scope, Source, SourceStatus};
 

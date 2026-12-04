@@ -7,7 +7,9 @@ use im_hub_core::aggregate::Aggregator;
 use im_hub_core::filter::{evaluate, Decision};
 use im_hub_core::ingest::{Ingest, IngestOutcome};
 use im_hub_core::llm::client::LlmClient;
+use im_hub_core::onebot::api::OneBotHttp;
 use im_hub_core::onebot::event::Event;
+use im_hub_core::push::{PushPayload, PushService};
 use im_hub_core::rules::{self, Rule};
 use im_hub_core::sources::{self, SourceStatus};
 use im_hub_core::{store, Config};
@@ -29,6 +31,7 @@ struct AppState {
     agg: Arc<Mutex<Aggregator>>,
     stats: Arc<Mutex<Stats>>,
     llm: Option<Arc<LlmClient>>,
+    push: Arc<Mutex<PushService>>,
 }
 
 #[derive(Default)]
@@ -96,6 +99,22 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    let onebot_http = OneBotHttp::new(
+        &cfg.onebot.small.http,
+        cfg.onebot.small.access_token.clone(),
+    )?;
+    let pusher = PushService::new(
+        pool.clone(),
+        cfg.push.clone(),
+        cfg.owner.qq.clone(),
+        onebot_http,
+    );
+    tracing::info!(
+        quiet = ?cfg.push.quiet_hours,
+        max_per_minute = cfg.push.max_per_minute,
+        "推送服务已初始化"
+    );
+
     let state = AppState {
         pool: pool.clone(),
         started_at: std::time::Instant::now(),
@@ -104,10 +123,12 @@ async fn main() -> anyhow::Result<()> {
         agg: Arc::new(Mutex::new(Aggregator::new(span_ms))),
         stats: Arc::new(Mutex::new(Stats::default())),
         llm,
+        push: Arc::new(Mutex::new(pusher)),
     };
 
     spawn_rule_refresh(state.clone());
     spawn_batch_flush(state.clone());
+    spawn_push_loop(state.clone());
 
     let api_app = Router::new()
         .route("/api/health", get(health))
@@ -170,6 +191,7 @@ fn spawn_batch_flush(state: AppState) {
                 };
                 let pool = state.pool.clone();
                 let stats = state.stats.clone();
+                let push_for_judge = state.push.clone();
                 let threshold = state.cfg.push.important_threshold;
                 tokio::spawn(async move {
                     match im_hub_core::llm::judge(&llm, &batch).await {
@@ -202,6 +224,14 @@ fn spawn_batch_flush(state: AppState) {
                                     .execute(&pool)
                                     .await;
                                     stats.lock().await.important += 1;
+                                    let payload = PushPayload {
+                                        group_id: batch.group_id.clone(),
+                                        group_name: None,
+                                        summary: j.summary.clone(),
+                                        score: j.score,
+                                        deadline: j.deadline.clone(),
+                                    };
+                                    let _ = push_for_judge.lock().await.enqueue(&payload).await;
                                 }
                             }
                         }
@@ -211,6 +241,29 @@ fn spawn_batch_flush(state: AppState) {
                         }
                     }
                 });
+            }
+        }
+    });
+}
+
+fn spawn_push_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let mut svc = state.push.lock().await;
+            match svc.tick().await {
+                Ok(r) if r.sent > 0 || r.failed > 0 => {
+                    tracing::info!(
+                        sent = r.sent,
+                        failed = r.failed,
+                        groups = r.merged_groups,
+                        "推送完成"
+                    )
+                }
+                Ok(r) if r.rate_limited => tracing::warn!("推送触达频控上限，剩余留待下一轮"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "推送轮询失败"),
             }
         }
     });

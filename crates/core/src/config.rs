@@ -122,6 +122,9 @@ pub struct PushConfig {
     pub daily_digest_at: Option<String>,
     #[serde(default = "default_threshold")]
     pub important_threshold: f32,
+    /// 静默时段使用的时区偏移（分钟），默认东八区 480。
+    #[serde(default = "default_tz_offset")]
+    pub tz_offset_minutes: i32,
 }
 
 impl Default for PushConfig {
@@ -132,6 +135,7 @@ impl Default for PushConfig {
             quiet_hours: Vec::new(),
             daily_digest_at: None,
             important_threshold: default_threshold(),
+            tz_offset_minutes: default_tz_offset(),
         }
     }
 }
@@ -240,6 +244,10 @@ fn default_max_per_minute() -> u32 {
 }
 fn default_threshold() -> f32 {
     0.6
+}
+
+fn default_tz_offset() -> i32 {
+    480
 }
 fn default_context_rounds() -> usize {
     10

@@ -1,0 +1,283 @@
+//! 推送队列：合并、频控、静默时段、失败重试。
+
+use crate::config::PushConfig;
+use crate::onebot::api::OneBotHttp;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+use std::collections::{HashMap, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushPayload {
+    pub group_id: String,
+    #[serde(default)]
+    pub group_name: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub score: f32,
+    #[serde(default)]
+    pub deadline: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TickReport {
+    pub sent: usize,
+    pub merged_groups: usize,
+    pub deferred_quiet: bool,
+    pub rate_limited: bool,
+    pub failed: usize,
+}
+
+pub struct PushService {
+    pool: SqlitePool,
+    cfg: PushConfig,
+    owner_qq: String,
+    onebot: OneBotHttp,
+    recent_sends: VecDeque<i64>,
+}
+
+impl PushService {
+    pub fn new(pool: SqlitePool, cfg: PushConfig, owner_qq: String, onebot: OneBotHttp) -> Self {
+        Self {
+            pool,
+            cfg,
+            owner_qq,
+            onebot,
+            recent_sends: VecDeque::new(),
+        }
+    }
+
+    pub fn in_quiet_hours(&self, now_ms: i64) -> bool {
+        is_quiet(&self.cfg.quiet_hours, self.cfg.tz_offset_minutes, now_ms)
+    }
+
+    pub async fn enqueue(&self, payload: &PushPayload) -> anyhow::Result<i64> {
+        let body = serde_json::to_string(payload)?;
+        let r = sqlx::query(
+            "INSERT INTO pushes (kind, payload, status, retry, created_at)
+             VALUES ('important', ?1, 'pending', 0, ?2)",
+        )
+        .bind(body)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.last_insert_rowid())
+    }
+
+    pub async fn tick(&mut self) -> anyhow::Result<TickReport> {
+        let mut report = TickReport::default();
+        let now = now_ms();
+
+        if self.in_quiet_hours(now) {
+            report.deferred_quiet = true;
+            return Ok(report);
+        }
+
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, payload FROM pushes
+             WHERE status = 'pending' ORDER BY created_at ASC LIMIT 50",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(report);
+        }
+
+        let mut groups: HashMap<String, Vec<(i64, PushPayload)>> = HashMap::new();
+        for (id, body) in rows {
+            if let Ok(p) = serde_json::from_str::<PushPayload>(&body) {
+                groups.entry(p.group_id.clone()).or_default().push((id, p));
+            }
+        }
+        report.merged_groups = groups.len();
+
+        for (group_id, items) in groups {
+            self.prune_window(now);
+            if self.recent_sends.len() >= self.cfg.max_per_minute as usize {
+                report.rate_limited = true;
+                break;
+            }
+
+            let text = render(&group_id, &items);
+            let ids: Vec<i64> = items.iter().map(|(id, _)| *id).collect();
+
+            match self.onebot.send_private_msg(&self.owner_qq, &text).await {
+                Ok(()) => {
+                    self.recent_sends.push_back(now);
+                    report.sent += 1;
+                    for id in ids {
+                        let _ =
+                            sqlx::query("UPDATE pushes SET status='sent', sent_at=?1 WHERE id=?2")
+                                .bind(now)
+                                .bind(id)
+                                .execute(&self.pool)
+                                .await;
+                    }
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    tracing::warn!(error = %e, group = %group_id, "推送失败");
+                    for id in ids {
+                        let _ = sqlx::query(
+                            "UPDATE pushes SET retry = retry + 1,
+                                 status = CASE WHEN retry + 1 >= 3 THEN 'failed' ELSE 'pending' END
+                             WHERE id = ?1",
+                        )
+                        .bind(id)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn prune_window(&mut self, now: i64) {
+        while let Some(&t) = self.recent_sends.front() {
+            if now - t > 60_000 {
+                self.recent_sends.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn render(group_id: &str, items: &[(i64, PushPayload)]) -> String {
+    let name = items
+        .iter()
+        .find_map(|(_, p)| p.group_name.clone())
+        .unwrap_or_else(|| group_id.to_string());
+
+    let mut s = if items.len() == 1 {
+        format!("🔴 重要 · {name}\n")
+    } else {
+        format!("🔴 重要 · {name}（{} 条）\n", items.len())
+    };
+
+    for (idx, (_, p)) in items.iter().enumerate() {
+        if items.len() == 1 {
+            s.push_str(&p.summary);
+            if let Some(d) = &p.deadline {
+                s.push_str(&format!("\n截止：{d}"));
+            }
+        } else {
+            s.push_str(&format!("{}. {}", idx + 1, p.summary));
+            if let Some(d) = &p.deadline {
+                s.push_str(&format!("（截止 {d}）"));
+            }
+            s.push('\n');
+        }
+    }
+    s.trim_end().to_string()
+}
+
+/// 纯函数：判断给定时刻是否落在静默区间（支持跨午夜）。
+pub fn is_quiet(quiet_hours: &[String], tz_offset_minutes: i32, now_ms: i64) -> bool {
+    if quiet_hours.len() != 2 {
+        return false;
+    }
+    let (Some(start), Some(end)) = (parse_hhmm(&quiet_hours[0]), parse_hhmm(&quiet_hours[1]))
+    else {
+        return false;
+    };
+    let local = now_ms + (tz_offset_minutes as i64) * 60_000;
+    let minute_of_day = (local / 60_000).rem_euclid(1440);
+    if start <= end {
+        minute_of_day >= start && minute_of_day < end
+    } else {
+        minute_of_day >= start || minute_of_day < end
+    }
+}
+
+fn parse_hhmm(s: &str) -> Option<i64> {
+    let mut it = s.split(':');
+    let h: i64 = it.next()?.trim().parse().ok()?;
+    let m: i64 = it.next()?.trim().parse().ok()?;
+    if !(0..24).contains(&h) || !(0..60).contains(&m) {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_hours_cross_midnight() {
+        let q = vec!["23:00".to_string(), "07:00".to_string()];
+        // 2026-12-04 00:30 +08
+        let ts = 1764779400000i64;
+        assert!(is_quiet(&q, 480, ts));
+        assert!(!is_quiet(&q, 480, ts + 8 * 3600 * 1000));
+    }
+
+    #[test]
+    fn quiet_hours_same_day() {
+        let q = vec!["12:00".to_string(), "13:00".to_string()];
+        let ts = 1764779400000i64; // 00:30
+        assert!(!is_quiet(&q, 480, ts));
+        assert!(is_quiet(&q, 480, ts + 12 * 3600 * 1000));
+    }
+
+    #[test]
+    fn renders_single() {
+        let single = render(
+            "555",
+            &[(
+                1,
+                PushPayload {
+                    group_id: "555".into(),
+                    group_name: Some("实验室群".into()),
+                    summary: "明天10点集合".into(),
+                    score: 0.9,
+                    deadline: Some("2026-12-05T10:00".into()),
+                },
+            )],
+        );
+        assert!(single.contains("实验室群"));
+        assert!(single.contains("截止：2026-12-05T10:00"));
+    }
+
+    #[test]
+    fn renders_multi() {
+        let multi = render(
+            "555",
+            &[
+                (
+                    1,
+                    PushPayload {
+                        group_id: "555".into(),
+                        group_name: Some("三班群".into()),
+                        summary: "交作业".into(),
+                        score: 0.8,
+                        deadline: None,
+                    },
+                ),
+                (
+                    2,
+                    PushPayload {
+                        group_id: "555".into(),
+                        group_name: Some("三班群".into()),
+                        summary: "停课".into(),
+                        score: 0.7,
+                        deadline: None,
+                    },
+                ),
+            ],
+        );
+        assert!(multi.contains("（2 条）"));
+        assert!(multi.contains("1. 交作业"));
+    }
+}
