@@ -14,8 +14,11 @@
     "vue-router": "^4.5.0"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
     "@tailwindcss/vite": "^4.0.0",
     "@vitejs/plugin-vue": "^5.2.1",
+    "lucide-static": "^1.87.0",
+    "png-to-ico": "^3.0.2",
     "tailwindcss": "^4.0.0",
     "typescript": "~5.7.2",
     "vite": "^6.0.7",
