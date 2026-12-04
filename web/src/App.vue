@@ -21,12 +21,6 @@ const themeLabel = computed(() =>
 )
 
 function cycleTheme() {
-  // 切主题是「无位移」的操作，光看图标变化容易觉得没反应，补一下触感
-  try {
-    navigator.vibrate?.(8)
-  } catch {
-    /* 桌面或不支持振动的浏览器忽略 */
-  }
   const order: Theme[] = ['system', 'light', 'dark']
   const next = order[(order.indexOf(theme.value) + 1) % order.length]
   theme.value = next
