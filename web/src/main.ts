@@ -3,6 +3,7 @@ import App from './App.vue'
 import router from './router'
 import { setToken } from './api'
 import './style.css'
+import { installBackdrop } from './gpu/backdrop'
 
 // 支持 ?token=xxx 一次性注入（桌面壳 / 扫码分享用），注入后从地址栏抹掉
 const params = new URLSearchParams(location.search)
@@ -15,6 +16,9 @@ if (injected) {
 }
 
 createApp(App).use(router).mount('#app')
+
+// 背景由 WebGL2 接管；不可用时自动回退 CSS 极光
+installBackdrop()
 
 // PWA：仅 HTTPS 下注册，外壳可离线，每小时检查一次更新
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
