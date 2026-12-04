@@ -119,6 +119,12 @@ pub trait Collector: Send + Sync {
 
 ## 7. 里程碑
 
+最近完成（2026-12-04）：
+
+- **M7** ✅ `docs/api.md` 已按实现全量重写（两套鉴权、两种响应形状、全部字段与校验）
+- **M8c** ✅ 面板设置页可写 + 热生效（提交 7a080b9 / 2283bc9），静默时段改为区间语义
+- **Q2** ✅ 出站审计：`outbound` 表 + `GET /api/outbound` + 推送页「最近发送」区块；剩余 message_id 回执见 Q2b
+
 已完成：
 
 | 阶段 | 内容 | commit |
