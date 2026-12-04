@@ -120,10 +120,10 @@ impl Ingest {
             return Ok(IngestOutcome::Duplicated);
         }
 
-        Ok(IngestOutcome::Stored {
-            id: res.last_insert_rowid(),
-            message: msg,
-        })
+        let id = res.last_insert_rowid();
+        let mut message = msg;
+        message.db_id = Some(id);
+        Ok(IngestOutcome::Stored { id, message })
     }
 }
 
@@ -162,5 +162,6 @@ pub fn normalize(ev: &MessageEvent) -> Option<Message> {
         text,
         ts: ev.time.saturating_mul(1000),
         segments,
+        db_id: None,
     })
 }

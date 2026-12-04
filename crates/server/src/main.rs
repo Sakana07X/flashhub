@@ -6,6 +6,7 @@ use axum::{Json, Router};
 use im_hub_core::aggregate::Aggregator;
 use im_hub_core::filter::{evaluate, Decision};
 use im_hub_core::ingest::{Ingest, IngestOutcome};
+use im_hub_core::llm::client::LlmClient;
 use im_hub_core::onebot::event::Event;
 use im_hub_core::rules::{self, Rule};
 use im_hub_core::sources::{self, SourceStatus};
@@ -16,7 +17,7 @@ use sqlx::SqlitePool;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone)]
@@ -27,6 +28,7 @@ struct AppState {
     rules: Arc<RwLock<Vec<Rule>>>,
     agg: Arc<Mutex<Aggregator>>,
     stats: Arc<Mutex<Stats>>,
+    llm: Option<Arc<LlmClient>>,
 }
 
 #[derive(Default)]
@@ -34,6 +36,9 @@ struct Stats {
     passed: u64,
     rejected: u64,
     batches: u64,
+    judged: u64,
+    important: u64,
+    judge_failed: u64,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +79,23 @@ async fn main() -> anyhow::Result<()> {
     let initial_rules = rules::load_enabled(&pool).await?;
     tracing::info!(count = initial_rules.len(), "已加载过滤规则");
 
+    let llm = match std::fs::read_to_string(&cfg.llm.api_key_file) {
+        Ok(key) if !key.trim().is_empty() => {
+            let client = LlmClient::new(
+                &cfg.llm.base_url,
+                key.trim(),
+                &cfg.llm.text_model,
+                Duration::from_millis(cfg.llm.timeout_ms),
+            )?;
+            tracing::info!(model = client.model(), "LLM 判定已启用");
+            Some(Arc::new(client))
+        }
+        _ => {
+            tracing::warn!("未读取到 LLM 密钥，判定功能关闭");
+            None
+        }
+    };
+
     let state = AppState {
         pool: pool.clone(),
         started_at: std::time::Instant::now(),
@@ -81,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         rules: Arc::new(RwLock::new(initial_rules)),
         agg: Arc::new(Mutex::new(Aggregator::new(span_ms))),
         stats: Arc::new(Mutex::new(Stats::default())),
+        llm,
     };
 
     spawn_rule_refresh(state.clone());
@@ -114,13 +137,11 @@ async fn main() -> anyhow::Result<()> {
 
 fn spawn_rule_refresh(state: AppState) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
         loop {
             tick.tick().await;
             match rules::load_enabled(&state.pool).await {
-                Ok(rs) => {
-                    *state.rules.write().await = rs;
-                }
+                Ok(rs) => *state.rules.write().await = rs,
                 Err(e) => tracing::warn!(error = %e, "规则重载失败"),
             }
         }
@@ -129,22 +150,67 @@ fn spawn_rule_refresh(state: AppState) {
 
 fn spawn_batch_flush(state: AppState) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tick.tick().await;
             let batches = {
                 let mut agg = state.agg.lock().await;
                 agg.flush_expired(now_ms())
             };
-            for b in batches {
+            for batch in batches {
                 state.stats.lock().await.batches += 1;
-                tracing::info!(
-                    group = %b.group_id,
-                    count = b.messages.len(),
-                    span_ms = b.ended_at - b.started_at,
-                    preview = %b.joined_text().chars().take(80).collect::<String>(),
-                    "聚合批次待判定（M4 接 LLM）"
-                );
+                let Some(llm) = state.llm.clone() else {
+                    tracing::info!(
+                        group = %batch.group_id,
+                        count = batch.messages.len(),
+                        preview = %batch.joined_text().chars().take(80).collect::<String>(),
+                        "批次已聚合（LLM 未配置，跳过判定）"
+                    );
+                    continue;
+                };
+                let pool = state.pool.clone();
+                let stats = state.stats.clone();
+                let threshold = state.cfg.push.important_threshold;
+                tokio::spawn(async move {
+                    match im_hub_core::llm::judge(&llm, &batch).await {
+                        Ok(j) => {
+                            let mut s = stats.lock().await;
+                            s.judged += 1;
+                            drop(s);
+                            tracing::info!(
+                                group = %batch.group_id,
+                                important = j.important,
+                                score = j.score,
+                                category = %j.category,
+                                summary = %j.summary,
+                                "判定完成"
+                            );
+                            if j.important && j.score >= threshold {
+                                let mid = batch.messages.last().and_then(|m| m.db_id).unwrap_or(0);
+                                if mid > 0 {
+                                    let _ = sqlx::query(
+                                        "INSERT INTO important (message_id, score, category, summary, action, deadline, notified, created_at)
+                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                                    )
+                                    .bind(mid)
+                                    .bind(j.score)
+                                    .bind(&j.category)
+                                    .bind(&j.summary)
+                                    .bind(j.action.as_deref())
+                                    .bind(j.deadline.as_deref())
+                                    .bind(now_ms())
+                                    .execute(&pool)
+                                    .await;
+                                    stats.lock().await.important += 1;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            stats.lock().await.judge_failed += 1;
+                            tracing::warn!(error = %e, "LLM 判定失败");
+                        }
+                    }
+                });
             }
         }
     });
@@ -183,6 +249,7 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
         "version": im_hub_core::VERSION,
         "uptime_s": s.started_at.elapsed().as_secs(),
         "owner_configured": !s.cfg.owner.qq.is_empty(),
+        "llm_enabled": s.llm.is_some(),
     }))
 }
 
@@ -210,6 +277,7 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "pending_sources": counts.3,
         "filter": { "passed": st.passed, "rejected": st.rejected },
         "aggregate": { "pending_windows": pending, "batches": st.batches },
+        "llm": { "enabled": s.llm.is_some(), "judged": st.judged, "important": st.important, "failed": st.judge_failed },
         "rules": rules,
         "onebot": {"small": "unknown", "big": "unknown"},
         "collectors": [],
@@ -283,7 +351,7 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                             match decision {
                                 Decision::Pass { reason } => {
                                     st.stats.lock().await.passed += 1;
-                                    tracing::info!(id, %reason, text = %message.text.chars().take(40).collect::<String>(), "通过过滤");
+                                    tracing::info!(id, %reason, "通过过滤");
                                     let flushed = {
                                         let mut agg = st.agg.lock().await;
                                         agg.push(message, now_ms())

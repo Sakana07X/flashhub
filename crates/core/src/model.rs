@@ -23,6 +23,9 @@ pub struct Message {
     pub ts: i64,
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// 入库后的行 id，未入库为 None。
+    #[serde(default)]
+    pub db_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,12 +40,16 @@ pub struct Media {
     pub vision_summary: Option<String>,
 }
 
-/// LLM 对一条或一组消息的判定结果。
+/// LLM 对一批消息的判定结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Judgement {
+    #[serde(default)]
     pub important: bool,
+    #[serde(default)]
     pub score: f32,
+    #[serde(default)]
     pub category: String,
+    #[serde(default)]
     pub summary: String,
     #[serde(default)]
     pub action: Option<String>,
@@ -51,8 +58,8 @@ pub struct Judgement {
 }
 
 impl Message {
-    /// 是否为群消息（group_id 非空）。
+    /// 是否为群消息（group_id 非 private: 前缀）。
     pub fn is_group(&self) -> bool {
-        !self.group_id.is_empty()
+        !self.group_id.starts_with("private:")
     }
 }

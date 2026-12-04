@@ -124,6 +124,7 @@ mod tests {
             text: text.into(),
             ts: 0,
             segments: vec![],
+            db_id: None,
         }
     }
 

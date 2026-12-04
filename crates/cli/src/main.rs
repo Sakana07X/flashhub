@@ -106,6 +106,29 @@ async fn main() -> anyhow::Result<()> {
             let ok = sources::set_status(&pool, id, st).await?;
             println!("{} {}", if ok { "ok" } else { "not found" }, id);
         }
+        "important" => {
+            let pool = store::open(&db_path).await?;
+            let rows: Vec<(i64, f64, String, String, Option<String>, i64)> = sqlx::query_as(
+                "SELECT id, score, category, summary, deadline, notified
+                 FROM important ORDER BY created_at DESC LIMIT 20",
+            )
+            .fetch_all(&pool)
+            .await?;
+            if rows.is_empty() {
+                println!("暂无重要消息");
+            }
+            for (id, score, cat, summary, deadline, notified) in rows {
+                println!(
+                    "{:>3}  {:.2}  {:<6} notified={}  {}{}",
+                    id,
+                    score,
+                    cat,
+                    notified,
+                    summary,
+                    deadline.map(|d| format!("  截止 {d}")).unwrap_or_default()
+                );
+            }
+        }
         "rules" => {
             let pool = store::open(&db_path).await?;
             match rest.first().map(|s| s.as_str()) {
