@@ -1,0 +1,43 @@
+name: build-linux
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: 安装 musl 工具链
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-musl-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: 交叉编译（静态 musl，零 glibc 依赖）
+        run: cargo build --release --target x86_64-unknown-linux-musl -p im-hub-server -p im-hub-cli
+
+      - name: 打包
+        run: |
+          mkdir -p out
+          tar -czf out/im-hub-linux-musl-x86_64.tar.gz \
+            -C target/x86_64-unknown-linux-musl/release im-hub-server im-hub-cli
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: im-hub-linux-musl-x86_64
+          path: out/im-hub-linux-musl-x86_64.tar.gz
+          retention-days: 30

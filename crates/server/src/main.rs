@@ -90,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
         pool.clone(),
         cfg.push.clone(),
         cfg.owner.qq.clone(),
-        onebot_http,
+        onebot_http.clone(),
     );
     tracing::info!(
         quiet = ?cfg.push.quiet_hours,
@@ -108,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
         stats: Arc::new(Mutex::new(Stats::default())),
         llm,
         push: Arc::new(Mutex::new(pusher)),
+        onebot: onebot_http.clone(),
         collector_token: std::fs::read_to_string(&collector_token_path)
             .ok()
             .map(|s| s.trim().to_string())
@@ -424,36 +425,72 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
             WsMessage::Text(t) => {
                 let text = t.as_str();
                 match serde_json::from_str::<Event>(text) {
-                    Ok(ev) => match ingest.handle(role, ev, text).await {
-                        Ok(IngestOutcome::Stored { id, message }) => {
-                            let decision = {
-                                let rs = st.rules.read().await;
-                                evaluate(&message, &st.cfg.filter, &rs)
-                            };
-                            match decision {
-                                Decision::Pass { reason } => {
-                                    st.stats.lock().await.passed += 1;
-                                    tracing::info!(id, %reason, "通过过滤");
-                                    let flushed = {
-                                        let mut agg = st.agg.lock().await;
-                                        agg.push(message, now_ms())
-                                    };
-                                    if let Some(b) = flushed {
-                                        tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                    Ok(ev) => {
+                        if let Some(q) = im_hub_core::qa::pick(&ev, role, &st.cfg.owner.qq) {
+                            let pool = st.pool.clone();
+                            let llm = st.llm.clone();
+                            let onebot = st.onebot.clone();
+                            let qa_cfg = st.cfg.qa.clone();
+                            tokio::spawn(async move {
+                                let Some(llm) = llm else {
+                                    let _ = im_hub_core::qa::send_text(
+                                        &onebot,
+                                        &q.target,
+                                        "问答未启用：缺少 LLM 配置",
+                                    )
+                                    .await;
+                                    return;
+                                };
+                                match im_hub_core::qa::answer(&pool, &llm, &onebot, &qa_cfg, &q)
+                                    .await
+                                {
+                                    Ok(o) => {
+                                        tracing::info!(persona = %o.persona_id, chars = o.reply.chars().count(), "问答完成")
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "问答失败");
+                                        let _ = im_hub_core::qa::send_text(
+                                            &onebot,
+                                            &q.target,
+                                            "问答失败，稍后再试",
+                                        )
+                                        .await;
                                     }
                                 }
-                                Decision::Reject { reason } => {
-                                    st.stats.lock().await.rejected += 1;
-                                    tracing::debug!(id, %reason, "被过滤");
+                            });
+                            continue;
+                        }
+                        match ingest.handle(role, ev, text).await {
+                            Ok(IngestOutcome::Stored { id, message }) => {
+                                let decision = {
+                                    let rs = st.rules.read().await;
+                                    evaluate(&message, &st.cfg.filter, &rs)
+                                };
+                                match decision {
+                                    Decision::Pass { reason } => {
+                                        st.stats.lock().await.passed += 1;
+                                        tracing::info!(id, %reason, "通过过滤");
+                                        let flushed = {
+                                            let mut agg = st.agg.lock().await;
+                                            agg.push(message, now_ms())
+                                        };
+                                        if let Some(b) = flushed {
+                                            tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                                        }
+                                    }
+                                    Decision::Reject { reason } => {
+                                        st.stats.lock().await.rejected += 1;
+                                        tracing::debug!(id, %reason, "被过滤");
+                                    }
                                 }
                             }
+                            Ok(IngestOutcome::PendingSource) => {
+                                tracing::info!(%account, "发现新的消息源，等待确认");
+                            }
+                            Ok(other) => tracing::trace!(?other, "跳过的消息"),
+                            Err(e) => tracing::warn!(error = %e, "入库失败"),
                         }
-                        Ok(IngestOutcome::PendingSource) => {
-                            tracing::info!(%account, "发现新的消息源，等待确认");
-                        }
-                        Ok(other) => tracing::trace!(?other, "跳过的消息"),
-                        Err(e) => tracing::warn!(error = %e, "入库失败"),
-                    },
+                    }
                     Err(e) => tracing::debug!(error = %e, "事件解析失败"),
                 }
             }

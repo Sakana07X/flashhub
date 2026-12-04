@@ -55,6 +55,15 @@ impl OneBotHttp {
         .map(|_| ())
     }
 
+    pub async fn send_group_msg(&self, group_id: &str, text: &str) -> anyhow::Result<()> {
+        self.call(
+            "send_group_msg",
+            json!({ "group_id": parse_id(group_id), "message": text }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn get_login_info(&self) -> anyhow::Result<(String, String)> {
         let v = self.call("get_login_info", json!({})).await?;
         let uid = v["data"]["user_id"]

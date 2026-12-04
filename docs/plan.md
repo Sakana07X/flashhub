@@ -132,7 +132,7 @@ pub trait Collector: Send + Sync {
 
 | 阶段 | 内容 | 依赖 |
 |---|---|---|
-| **P1** | 角色卡迁移 + CRUD + default 初始化 | 无 |
+| ~~P1~~ | 角色卡迁移 + CRUD + default 初始化（✅ 7ada858，19 测试通过） | — |
 | **M6** | 问答 agent + 工具调用 + 历史 | P1 |
 | **Q1** | SnowLuma 后端 adapter（注入 + 管道 + 解析） | 无 |
 | **Q2** | 发送链路 + 回执 | Q1 |
@@ -186,7 +186,7 @@ README 必须写清：本项目的 `snowluma` 后端需要用户自行获取 Sno
 ## 11. 本周要动的四件事
 
 1. **等你给两个值**：小号 QQ 号、LLM 的 base_url/model/api_key —— 填进 `/etc/im-hub/config.toml` 后重启
-2. **P1 角色卡**：写迁移 0006 + store + CRUD API（纯服务端，零外部依赖）
+2. ~~**P1 角色卡**~~ ✅ 迁移 0006 + store + CRUD API 已完成，default 角色启动自建
 3. **Q1 SnowLuma adapter**：先在 Windows 本机跑通"注入 → 收到一条群消息 → ChatEvent"，再接 ingest
 4. **修 `docs/api.md`**：ingest 契约按现实现改写
 

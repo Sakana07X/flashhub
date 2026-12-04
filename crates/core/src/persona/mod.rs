@@ -2,6 +2,8 @@
 //!
 //! 字段与语义对齐 AstrBot Persona（AGPL-3.0），此处为独立实现，未拷贝其代码。
 
+pub mod render;
+pub mod select;
 pub mod store;
 
 use serde::{Deserialize, Serialize};
