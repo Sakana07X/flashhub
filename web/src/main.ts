@@ -15,3 +15,17 @@ if (injected) {
 }
 
 createApp(App).use(router).mount('#app')
+
+// PWA：仅 HTTPS 下注册，外壳可离线，每小时检查一次更新
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then((reg) => {
+        setInterval(() => void reg.update(), 60 * 60 * 1000)
+      })
+      .catch(() => {
+        /* 离线能力不可用不影响主流程 */
+      })
+  })
+}
