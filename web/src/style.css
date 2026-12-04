@@ -116,7 +116,7 @@ html {
 body {
   overflow-x: hidden;
   min-height: 100%;
-  overscroll-behavior-y: none;
+  overscroll-behavior-y: contain;
 }
 
 #app {

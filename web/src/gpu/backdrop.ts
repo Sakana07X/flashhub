@@ -32,7 +32,7 @@ function readMode(): Mode {
   if (forced === 'gpu' || forced === 'on') {
     try {
       localStorage.setItem(PREF_KEY, 'gpu')
-      localStorage.removeItem(ECO_KEY)
+      localStorage.setItem(ECO_KEY, '0')
     } catch {
       /* 忽略 */
     }
@@ -40,10 +40,16 @@ function readMode(): Mode {
   }
   try {
     if (localStorage.getItem(PREF_KEY) === 'off') return 'off'
-    return localStorage.getItem(ECO_KEY) === '1' ? 'eco' : 'gpu'
+    const stored = localStorage.getItem(ECO_KEY)
+    if (stored === '1') return 'eco'
+    if (stored === '0') return 'gpu'
   } catch {
-    return 'gpu'
+    /* 隐私模式落到自动判断 */
   }
+  // 手机上满帧 WebGL 叠着每张卡片的 backdrop-filter，长页面会掉帧到滚动不跟手；
+  // 触屏设备默认降到 DPR 1 + 30fps。极光是慢速漂移，30fps 看不出差别。
+  const coarse = window.matchMedia('(pointer: coarse)').matches
+  return coarse || window.innerWidth <= 560 ? 'eco' : 'gpu'
 }
 
 function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader | null {

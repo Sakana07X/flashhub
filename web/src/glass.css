@@ -306,12 +306,28 @@
 /* ── 窄屏少磨砂，省电 */
 @media (max-width: 560px) {
   :root {
-    --lg-blur: 16px;
+    --lg-blur: 12px;
     --lg-blur-soft: 12px;
   }
 }
 
 /* ── 无障碍：减弱透明度 / 提高对比 / 不支持 backdrop-filter */
+/* 手机上每张玻璃都要额外做一次背景采样，折射环 + 混合模式叠起来会让长页面
+   滚动掉帧到不响应，窄屏统一降级：只保留一层模糊，关掉折射环与 screen 混合。 */
+@media (max-width: 560px) {
+  .glass::before,
+  .glass-soft::before {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .glass::after,
+  .glass-soft::after {
+    mix-blend-mode: normal;
+    opacity: 0.55;
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .glass,
   .glass-soft {
@@ -388,6 +404,12 @@ html[data-theme='light'] .grid-layer {
 /* ── 按钮：按 glisse 的 filled 主按钮规范重做 ──────────────────────────────
    原来是紫→青横向渐变，两个色相中间发灰，压在玻璃卡片上显廉价；
    glisse 的主按钮是实心 accent + 顶部内高光 + 按下轻微收缩。 */
+/* 中文按钮在窄容器里会被拆成两行（「保
+   存」），统一禁止折断 */
+.btn {
+  white-space: nowrap;
+}
+
 button.btn.btn-primary {
   height: 40px;
   padding: 0 18px;
