@@ -36,6 +36,7 @@ function logout() {
 <template>
   <div class="relative min-h-full">
     <div class="aurora" aria-hidden="true" />
+    <div class="grid-layer" aria-hidden="true" />
 
     <RouterView v-if="bare" />
 

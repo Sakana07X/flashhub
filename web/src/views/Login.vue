@@ -45,7 +45,7 @@ async function submit() {
 <template>
   <div class="relative z-10 grid min-h-dvh place-items-center p-6">
     <button
-      class="btn fixed right-3 top-3 z-20 px-3 py-1.5 text-[12px]"
+      class="btn fixed bottom-3 right-3 z-20 px-3 py-1.5 text-[12px]"
       type="button"
       @click="cycleTheme"
     >

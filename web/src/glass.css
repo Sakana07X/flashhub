@@ -1,16 +1,18 @@
-/* ─────────────────────────────────────────────────────────────
-   Liquid Glass 材质层
-   材质模型移植自 glisse（https://github.com/0kzh/glisse ，MIT）：
-   玻璃 = 磨砂 frost + 边缘折射 lens ring + 镜面高光 specular + 色散 dispersion，
-   形状取 border-radius，变量名沿用 glisse 的 --lg-* 前缀。
-   glisse 原实现是 React 组件 + canvas 读背景像素做位移；这里是 Vue 项目，
-   用纯 CSS 复现同一光学模型：不读像素、不打 JS 补丁、全浏览器可用。
-
-   为什么"环"是关键：Liquid Glass 的边缘会把背景弯折、压缩并提亮，
-   视觉上边缘比中心更"透"。这里用一圈只有 --lg-rim 宽的伪元素，
-   在环上重新采样背景（几乎不模糊 + 提亮 + 加饱和），
-   与中心的重磨砂形成反差——这就是透镜感的来源。
-   ───────────────────────────────────────────────────────────── */
+/* ============================================================================
+ * im-hub 玻璃材质层 · 按 glisse（0kzh/glisse）的 Liquid Glass 模型实现
+ *
+ * glisse 是 React 组件库，本面板是 Vue 3，无法直接引用；这里复刻它的
+ * 材质模型与主题 API：
+ *   · 材质四要素 bend（边缘弯折）+ frost（磨砂）+ rim shine（边缘受光）
+ *     + dispersion（色散）
+ *   · 全部通过 --lg-* 自定义属性调节（theming.md 的约定）
+ *   · 形状取 border-radius，绝不用 clip-path 或 wrapper overflow:hidden 伪造
+ *   · 无障碍偏好自己处理，不交给业务页
+ *
+ * 与 glisse 的唯一差异：真弯折要读背景像素做位移（glisse 用 JS 采样），
+ * 纯 CSS 做不到位移。这里把 --lg-glass-bend 映射到「边缘二次采样 + 提饱和/对比」
+ * 的折射环上——弯折的观感结果（边缘颜色更浓、边界更亮）等价，像素位移不等价。
+ * ========================================================================== */
 
 @property --lg-shine-angle {
   syntax: '<angle>';
@@ -18,246 +20,376 @@
   initial-value: 125deg;
 }
 
+/* ── 主题令牌 ───────────────────────────────────────────────────────────── */
 :root {
-  /* 磨砂 */
+  /* 形状 */
+  --lg-radius: 16px;
+  --lg-radius-soft: 12px;
+  --lg-corner-shape: round;
+
+  /* frost / tint */
   --lg-blur: 22px;
+  --lg-blur-soft: 14px;
   --lg-saturate: 170%;
   --lg-brightness: 1.05;
-  /* 深色玻璃是「深色半透明」而不是「白色提亮」——和 iOS 深色模式一致，
-     同时给正文留出 4.5:1 以上的对比度余量 */
-  --lg-tint: rgba(12, 14, 20, 0.42);
+  /* glisse: --lg-glass。必须给足不透明度：没有深底时文字会掉到 4.5:1 以下 */
+  --lg-glass: rgba(12, 14, 20, 0.42);
 
-  /* 折射环 */
+  /* rim：边缘受光 */
   --lg-rim: 1px;
-  --lg-rim-blur: 0.4px;
   --lg-rim-gain: 1.65;
   --lg-rim-saturate: 210%;
+  --lg-rim-blur: 0.4px;
+  --lg-rim-shine: 0.52;
 
-  /* 高光与色散 */
-  --lg-shine: 0.52;
-  --lg-shine-angle: 125deg;
-  --lg-disperse: 0.5;
+  /* dispersion：边缘色散 */
+  --lg-glass-dispersion: 0.5;
 
-  /* 深度 */
+  /* bend：边缘弯折强度，映射成折射环的采样强度 */
+  --lg-glass-bend: 0.3;
+
+  /* 阴影 */
   --lg-shadow: 0 10px 40px rgba(0, 0, 0, 0.4);
   --lg-shadow-hover: 0 18px 56px rgba(0, 0, 0, 0.52);
+
+  /* 旧名别名：glass.css v1 的写法，保持调用方可用 */
+  --lg-tint: var(--lg-glass);
+  --lg-shine: var(--lg-rim-shine);
+  --lg-disperse: var(--lg-glass-dispersion);
 }
 
 :root[data-theme='light'] {
-  /* 浅色下玻璃最容易塌成"白纸"：底色太实、背景太淡、边缘全是白的。
-     三条对策：tint 降到 0.3 让背景色透过来、磨砂与饱和拉高、
-     边缘改由"淡暗边"勾轮廓（浅底上暗边比亮边可见得多）。 */
   --lg-blur: 18px;
+  --lg-blur-soft: 12px;
   --lg-saturate: 220%;
-  --lg-brightness: 1.05;
-  --lg-tint: rgba(255, 255, 255, 0.22);
-  --lg-rim-blur: 0.3px;
+  --lg-glass: rgba(255, 255, 255, 0.22);
   --lg-rim-gain: 1.35;
   --lg-rim-saturate: 150%;
-  --lg-shine: 0.68;
-  --lg-disperse: 0.55;
+  --lg-rim-shine: 0.68;
+  --lg-glass-dispersion: 0.55;
+  --lg-glass-bend: 0.45;
   --lg-shadow:
     0 1px 2px rgba(16, 24, 40, 0.06),
     0 8px 24px rgba(16, 24, 40, 0.1);
   --lg-shadow-hover:
-    0 2px 6px rgba(16, 24, 40, 0.08),
-    0 16px 40px rgba(16, 24, 40, 0.16);
+    0 2px 4px rgba(16, 24, 40, 0.08),
+    0 14px 40px rgba(16, 24, 40, 0.16);
 }
 
-/* 浅色专用：白色高光线之外再勾一圈极淡暗边，玻璃才有轮廓 */
-:root[data-theme='light'] .glass,
-:root[data-theme='light'] .glass-soft {
-  /* 外描边 + 顶部亮线 + 底部暗线：浅底上靠这三条线读出"这是一块玻璃" */
-  box-shadow:
-    var(--lg-shadow),
-    0 0 0 1px rgba(15, 19, 27, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 1),
-    inset 0 -1px 0 rgba(15, 19, 27, 0.05);
-}
-
-/* 浅色专用：边缘那一圈重新采样背景并拉高饱和与对比，
-   模拟光在玻璃边缘被聚集（父级 backdrop root 会让它拿到已模糊的底，
-   所以这里不指望清晰度，只取"更浓的颜色"） */
-:root[data-theme='light'] .glass::before,
-:root[data-theme='light'] .glass-soft::before {
-  backdrop-filter: blur(3px) saturate(320%) contrast(1.14);
-  -webkit-backdrop-filter: blur(3px) saturate(320%) contrast(1.14);
-}
-
-/* ── 玻璃本体 ─────────────────────────────────────────────── */
+/* ── 玻璃本体 ───────────────────────────────────────────────────────────── */
 .glass,
 .glass-soft {
   position: relative;
-  isolation: isolate; /* mix-blend-mode 不越界污染页面 */
-  border: 0; /* 不要边框：绝对定位伪元素的 inset:0 相对 padding box，
-                有 border 时环与 inset 阴影会差 1px，圆角处必然错位 */
-  /* 顶部受光带 + 底色：iOS 玻璃上亮下暗，不靠额外元素实现 */
+  isolation: isolate;
+  border: 0;
+  border-radius: var(--lg-radius);
   background:
     /* 顶部光带：光从上方斜射进来 */
     linear-gradient(
       180deg,
-      rgba(255, 255, 255, calc(var(--lg-shine) * 0.14)) 0%,
+      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.14)) 0%,
       transparent 42%
     ),
-    /* 内部反射：左上角那块亮面，是玻璃「有厚度」的关键 */
+    /* 内部反射：左上亮面，玻璃「有厚度」的关键 */
     radial-gradient(
       120% 88% at 14% -8%,
-      rgba(255, 255, 255, calc(var(--lg-shine) * 0.3)) 0%,
+      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.3)) 0%,
       transparent 58%
     ),
-    /* 内部反射：右下角一点回光，避免玻璃看起来是平的 */
+    /* 内部反射：右下回光，避免玻璃看起来是平的 */
     radial-gradient(
       90% 60% at 88% 112%,
-      rgba(255, 255, 255, calc(var(--lg-shine) * 0.16)) 0%,
+      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.16)) 0%,
       transparent 62%
     ),
-    var(--lg-tint);
+    var(--lg-glass);
   backdrop-filter: blur(var(--lg-blur)) saturate(var(--lg-saturate))
     brightness(var(--lg-brightness));
   -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(var(--lg-saturate))
     brightness(var(--lg-brightness));
-  /* 只留一条顶部高光：四条 inset 边会与下面的伪元素环、高光边在圆角处三层叠加 */
   box-shadow:
     var(--lg-shadow),
-    inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.5));
-  transition:
-    background 200ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-    box-shadow 260ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-}
-
-.glass {
-  border-radius: 16px;
+    inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.5));
 }
 
 .glass-soft {
-  border-radius: 12px;
-  --lg-blur: 14px;
-  --lg-rim: 1px;
+  border-radius: var(--lg-radius-soft);
+  --lg-blur: var(--lg-blur-soft);
   --lg-rim-gain: 1.4;
 }
 
-/* 折射环：只在边缘一圈重新采样背景 */
+/* 折射环：边缘那一圈重新采样背景再提饱和/对比。
+   弯折本来会把边缘的背景压缩变形，结果是“边缘更亮、颜色更浓”——这层拿的就是这个结果。
+   强度由 --lg-glass-bend 驱动：0 关闭，1 最强。 */
 .glass::before,
 .glass-soft::before {
+  --lg-bend-blur: calc(var(--lg-glass-bend) * 10px);
   content: '';
   position: absolute;
   inset: 0;
-  z-index: 0;
-  padding: var(--lg-rim);
   border-radius: inherit;
-  pointer-events: none;
-  /* 边缘受光：光在玻璃边缘被收拢，形成一圈方向性的亮环。
-     不用 backdrop-filter —— 父元素已经建立 backdrop root，子层再采样只会拿到
-     已模糊的结果，白付一次采样成本；这里用渐变直接画更稳。 */
-  background: linear-gradient(
-    var(--lg-edge-angle, 158deg),
-    rgba(255, 255, 255, calc(var(--lg-shine) * 0.95)) 0%,
-    rgba(255, 255, 255, calc(var(--lg-shine) * 0.24)) 20%,
-    rgba(255, 255, 255, calc(var(--lg-shine) * 0.05)) 46%,
-    rgba(255, 255, 255, calc(var(--lg-shine) * 0.16)) 70%,
-    rgba(255, 255, 255, calc(var(--lg-shine) * 0.6)) 100%
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
+  padding: var(--lg-rim);
+  background: none;
+  backdrop-filter: blur(calc(var(--lg-bend-blur) + var(--lg-rim-blur)))
+    saturate(calc(120% + var(--lg-glass-bend) * 400%))
+    contrast(calc(1 + var(--lg-glass-bend) * 0.4));
+  -webkit-backdrop-filter: blur(calc(var(--lg-bend-blur) + var(--lg-rim-blur)))
+    saturate(calc(120% + var(--lg-glass-bend) * 400%))
+    contrast(calc(1 + var(--lg-glass-bend) * 0.4));
   mask:
     linear-gradient(#000 0 0) content-box,
     linear-gradient(#000 0 0);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
   mask-composite: exclude;
+  -webkit-mask-composite: xor;
+  pointer-events: none;
 }
 
-/* 镜面高光 + 色散：conic 渐变画出"光沿着边缘流" */
+/* 镜面高光 + 色散：沿环走一圈的锥形渐变 */
 .glass::after,
 .glass-soft::after {
   content: '';
   position: absolute;
   inset: 0;
-  z-index: 1;
-  padding: 1px;
   border-radius: inherit;
-  pointer-events: none;
-  mix-blend-mode: screen;
+  padding: var(--lg-rim);
   background: conic-gradient(
     from var(--lg-shine-angle),
-    rgba(255, 255, 255, 0) 0deg,
-    rgba(255, 255, 255, calc(var(--lg-shine) * 0.9)) 34deg,
-    rgba(150, 225, 255, calc(var(--lg-disperse) * 0.55)) 54deg,
-    rgba(255, 255, 255, 0) 100deg,
-    rgba(255, 255, 255, 0) 188deg,
-    rgba(255, 255, 255, calc(var(--lg-shine) * 0.5)) 224deg,
-    rgba(255, 186, 232, calc(var(--lg-disperse) * 0.45)) 246deg,
-    rgba(255, 255, 255, 0) 296deg
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.9)) 0deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.24)) 26deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.05)) 48deg,
+    rgba(150, 225, 255, calc(var(--lg-glass-dispersion) * 0.55)) 54deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.05)) 62deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.16)) 150deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.5)) 224deg,
+    rgba(255, 186, 232, calc(var(--lg-glass-dispersion) * 0.45)) 246deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.16)) 268deg,
+    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.9)) 360deg
   );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
   mask:
     linear-gradient(#000 0 0) content-box,
     linear-gradient(#000 0 0);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
   mask-composite: exclude;
+  -webkit-mask-composite: xor;
+  mix-blend-mode: screen;
+  pointer-events: none;
 }
 
-/* 悬停：光沿边缘转过一档，抬升阴影 */
+/* ── clear 变体：几乎不磨砂，用于浮在图片/背景上的小徽章（glisse: variant="clear"） */
+.glass-clear {
+  --lg-blur: 4px;
+  --lg-glass: rgba(255, 255, 255, 0.06);
+  --lg-rim-gain: 2;
+  --lg-rim-shine: 0.8;
+}
+
+:root[data-theme='light'] .glass-clear {
+  --lg-glass: rgba(255, 255, 255, 0.1);
+}
+
+/* ── 浅色补充：外描边 + 顶部亮线 + 底部暗线，靠三条线读出「这是一块玻璃」 */
+:root[data-theme='light'] .glass,
+:root[data-theme='light'] .glass-soft {
+  box-shadow:
+    var(--lg-shadow),
+    0 0 0 1px rgba(15, 19, 27, 0.1),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 -1px 0 rgba(15, 19, 27, 0.06);
+}
+
+/* ── 交互：悬停抬升并把镜面光转过去 */
 @media (hover: hover) {
+  .glass-hover {
+    transition:
+      box-shadow 200ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform 200ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
   .glass-hover:hover {
     box-shadow:
       var(--lg-shadow-hover),
-      inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-shine) * 0.62));
+      inset 0 1px 0 rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.5));
   }
+
   .glass-hover:hover::after {
-    --lg-shine-angle: 235deg;
     transition: --lg-shine-angle 900ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+    --lg-shine-angle: 235deg;
   }
 }
 
-/* 窄屏：减少采样成本，环收窄 */
+/* ── 圆角形状：squircle 需要 CSS corner-shape（Chrome/Edge 139+、Safari 27.3+）。
+      环是伪元素，必须一起改，否则两层圆角不同步、四角出现双弧。 */
+@supports (corner-shape: squircle) {
+  .glass,
+  .glass-soft {
+    corner-shape: var(--lg-corner-shape);
+  }
+
+  .glass::before,
+  .glass::after,
+  .glass-soft::before,
+  .glass-soft::after {
+    corner-shape: var(--lg-corner-shape);
+  }
+}
+
+/* ── 性能开关（glisse: data-glisse-refraction="off"） */
+[data-glisse-refraction='off'] .glass::before,
+[data-glisse-refraction='off'] .glass-soft::before {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* ── 窄屏少磨砂，省电 */
 @media (max-width: 560px) {
   :root {
     --lg-blur: 16px;
-    --lg-rim: 1px;
-    --lg-shadow: 0 8px 28px rgba(0, 0, 0, 0.44);
+    --lg-blur-soft: 12px;
   }
 }
 
-/* 无障碍：要求降低透明时直接给实底 */
+/* ── 无障碍：减弱透明度 / 提高对比 / 不支持 backdrop-filter */
 @media (prefers-reduced-transparency: reduce) {
-  :root {
-    --lg-blur: 0px;
-    --lg-tint: rgba(18, 20, 28, 0.94);
-    --lg-rim: 0px;
+  .glass,
+  .glass-soft {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: rgba(18, 20, 28, 0.94);
   }
-  :root[data-theme='light'] {
-    --lg-tint: rgba(255, 255, 255, 0.96);
+
+  :root[data-theme='light'] .glass,
+  :root[data-theme='light'] .glass-soft {
+    background: rgba(255, 255, 255, 0.96);
   }
-  .glass::after,
-  .glass-soft::after {
-    display: none;
+
+  .glass::before,
+  .glass-soft::before {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 }
 
 @media (prefers-contrast: more) {
   :root {
-    --lg-tint: rgba(10, 12, 18, 0.88);
-    --lg-shine: 1;
-    --lg-rim-gain: 1.9;
+    --lg-glass: rgba(16, 18, 26, 0.88);
+    --lg-rim-shine: 1;
   }
+
   :root[data-theme='light'] {
-    --lg-tint: rgba(255, 255, 255, 0.9);
+    --lg-glass: rgba(255, 255, 255, 0.9);
   }
 }
 
-/* 完全不支持 backdrop-filter 时退回实底，绝不留半透明空壳 */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root {
-    --lg-tint: rgba(17, 19, 27, 0.92);
+  .glass,
+  .glass-soft {
+    background: rgba(17, 19, 27, 0.92);
   }
-  :root[data-theme='light'] {
-    --lg-tint: rgba(255, 255, 255, 0.94);
+
+  :root[data-theme='light'] .glass,
+  :root[data-theme='light'] .glass-soft {
+    background: rgba(255, 255, 255, 0.94);
   }
-  .glass::before,
-  .glass-soft::before {
-    display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass-hover,
+  .glass-hover:hover::after {
+    transition: none;
+  }
+}
+/* ── 玻璃背后的结构 ──────────────────────────────────────────────────────
+   glisse 第一条原则：玻璃必须有东西可折射，平白背景上只剩一圈淡轮廓。
+   面板背景是低频极光色块，磨砂后几乎无差别，于是看不出是玻璃。
+   这层 26px 经纬格提供高频细节：玻璃内被糊掉、玻璃外保留，
+   前后一对比，玻璃就「浮」起来了。 */
+.grid-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 26px 26px;
+  mask-image: radial-gradient(120% 95% at 50% 38%, #000 42%, transparent 92%);
+  -webkit-mask-image: radial-gradient(120% 95% at 50% 38%, #000 42%, transparent 92%);
+}
+
+html[data-theme='light'] .grid-layer {
+  background-image:
+    linear-gradient(to right, rgba(15, 19, 27, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 19, 27, 0.06) 1px, transparent 1px);
+}
+
+/* ── 按钮：按 glisse 的 filled 主按钮规范重做 ──────────────────────────────
+   原来是紫→青横向渐变，两个色相中间发灰，压在玻璃卡片上显廉价；
+   glisse 的主按钮是实心 accent + 顶部内高光 + 按下轻微收缩。 */
+button.btn.btn-primary {
+  height: 40px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent-ink);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0) 55%),
+    var(--accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 6px 18px color-mix(in oklab, var(--accent) 38%, transparent);
+  transition:
+    transform 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    box-shadow 180ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color 180ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+button.btn.btn-primary:hover {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0) 55%),
+    color-mix(in oklab, var(--accent) 86%, white);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    0 8px 24px color-mix(in oklab, var(--accent) 46%, transparent);
+}
+
+button.btn.btn-primary:active {
+  transform: scale(0.98);
+}
+
+button.btn.btn-primary:disabled {
+  background: var(--accent);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+  transform: none;
+  opacity: 0.6;
+}
+
+/* 次要按钮：同样是玻璃底，按下收缩 */
+button.btn:not(.btn-primary) {
+  transition:
+    transform 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color 180ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+button.btn:not(.btn-primary):active {
+  transform: scale(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button.btn.btn-primary,
+  button.btn:not(.btn-primary) {
+    transition: none;
+  }
+
+  button.btn.btn-primary:active,
+  button.btn:not(.btn-primary):active {
+    transform: none;
   }
 }
