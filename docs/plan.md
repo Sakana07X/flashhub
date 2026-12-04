@@ -150,10 +150,17 @@ pub trait Collector: Send + Sync {
 
 ```
 /opt/im-hub/current          → releases/0.1.0
-/var/lib/im-hub/{data,media}
+  im-hub-server / im-hub-cli  静态 musl（static-pie，零 glibc 依赖）
+  web/                        Vue dist，由 nginx 托管
+/var/lib/im-hub/{data,media}  数据与媒体
 /etc/im-hub/config.toml       (640 root:im-hub)
 systemd: im-hub.service       (8080 api / 6199 ws，均 127.0.0.1)
-nginx:   calendar.conf 里加一段 location /imhub/
+nginx:   conf.d/imhub-panel.conf  listen 8443 ssl，静态 + /api/ 反代
+
+构建与发布：本机与服务器都不编译，一律走 GitHub Actions
+  .github/workflows/build-linux.yml（ubuntu-22.04 + musl-tools，3m30s）
+  cargo build --release --target x86_64-unknown-linux-musl -p im-hub-server -p im-hub-cli
+  bash .tmp/deploy-linux.sh   # gh run download → scp → 解包 → 重启 → health
 ```
 
 客户端：
