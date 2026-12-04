@@ -140,6 +140,8 @@ pub trait Collector: Send + Sync {
 | M5 | 推送服务（合并/频控/静默/重试）+ 端到端验证 | 0ab233d |
 | M6 | 问答链路（角色卡选择/渲染、上下文、/reset、主人接管） | 117e0be |
 | CI | GitHub Actions 交叉编译 Linux musl 静态二进制 | 117e0be |
+| M8e | 面板动效层（极光漂移 / stagger / lift / View Transitions / CountUp） | 8cd356e |
+| M9 | Tauri 2 桌面壳（窗口加载面板地址，%APPDATA% 可覆盖） | a2c4d4b |
 
 待做：
 
@@ -155,7 +157,7 @@ pub trait Collector: Send + Sync {
 | **M8b** | 面板：规则页 + rules CRUD API（✅ 已完成） | M8a |
 | **M8c** | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏 | M8b |
 | **Q4** | 微信群采集实现（方案文档 ✅ 3f7cd41，见 `docs/wechat-collector.md`；WCF 路线，用户自备微信 3.9.x + SDK） | Q3 |
-| **M9** | Tauri 打包（Windows 优先） | Q3 + M8 |
+| **M9** | 桌面端（基础壳 ✅ a2c4d4b；待托盘、NSIS 安装包、采集 supervisor，见 `docs/desktop.md`） | Q3 + M8 |
 | **M10** | 端到端联调 + 压测 | 全部 |
 
 ## 8. 部署形态
