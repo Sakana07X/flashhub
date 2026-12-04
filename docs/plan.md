@@ -158,8 +158,43 @@ pub trait Collector: Send + Sync {
 | **M8c** | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏 | M8b |
 | **Q4** | 微信群采集实现（方案文档 ✅ 3f7cd41，见 `docs/wechat-collector.md`；WCF 路线，用户自备微信 3.9.x + SDK） | Q3 |
 | **M9** | 桌面端（基础壳 ✅ a2c4d4b；待托盘、NSIS 安装包、采集 supervisor，见 `docs/desktop.md`） | Q3 + M8 |
+| **Q5** | 采集端本地队列（ingest 失败落本地、退避重放、死信提示） | Q1 |
+| **M9b** | 桌面端离线兜底（健康探测 + 内置 dist 离线页 + IndexedDB 缓存） | M9 |
+| **M8f** | 配对码流程（一次性码换长期 token、设备列表与吊销） | M8c |
 | **M10** | 端到端联调 + 压测 | 全部 |
 
+## 7.1 离线与配对改造（2026-12-04 定案）
+
+背景：当前架构是「服务器为唯一真相」——面板 / PWA / 桌面壳都只读 `/api/*`，`sw.js` 明确不缓存 API；QQ 采集端 ingest 失败即丢消息。以下三项按此方案一并实施。
+
+### Q5 采集端本地队列（优先级最高）
+
+- 目标：`/api/ingest` 打不通时不丢消息。
+- 实现：客户端侧 SQLite outbox（`pending_ingest` 表：`external_id` / `payload_json` / `attempts` / `next_at`）；失败按指数退避（1s → 5s → 30s → 5min，10 次后进死信并在客户端提示）；恢复后按 `external_id` 批量重放。
+- 幂等：服务端已有 `INSERT OR IGNORE` + `message_id` 唯一约束，重放不会重复入库。
+- 边界：outbox 只存原始事件，不存任何 token；超过 50MB 或 7 天自动淘汰最旧。
+- 验收：断网投 10 条 → 恢复后 `messages` 增 10、无重复；人为重复投递仍是 10。
+
+### M9b 桌面端离线兜底
+
+- 目标：服务器不可达时桌面壳不白屏。
+- 实现：启动时 `HEAD /api/health`（3s 超时）探测；可达 → 加载 `DEFAULT_SERVER`；不可达 → 加载内置 `web/dist` 的离线页（`?offline=1`），页面从 IndexedDB 读缓存的重要消息与推送队列，顶部标注「离线 · 最后同步 xx:xx」。
+- 缓存策略：面板每次成功拉取 `/api/important`、`/api/pushes` 后写 IndexedDB（保留最近 200 条）。
+- 验收：停掉 im-hub 进程后启动桌面端 → 5 秒内出现离线页与缓存条数；恢复后重启回到在线。
+- 依赖：M9（a2c4d4b）。
+
+### M8f 配对码流程
+
+- 目标：一次性码换长期 token，可吊销单设备。
+- 服务端：新表 `devices(id, name, token_hash, created_at, last_seen_at, revoked_at)`；`POST /api/pair/code`（需面板令牌）生成 6 位码，5 分钟有效、单次使用、只存哈希；`POST /api/pair/claim`（免认证）凭码换新 token；`GET /api/devices` / `DELETE /api/devices/{id}` 列出与吊销。
+- 客户端：Login.vue 增加「用配对码登录」标签页；吊销后该设备下一次请求即 401，并清空本地 token。
+- 兼容：现有 `server.token` 继续作为主令牌可用，避免把已登录的手机/桌面踢下线。
+- 验收：新设备用码登录成功；`DELETE` 该设备后请求返回 401；同一码重复使用返回 400。
+- 依赖：M8c / M8a。
+
+### 实施顺序
+
+Q5 → M9b → M8f：先堵丢消息，再做离线可读，最后换配对体验。
 ## 8. 部署形态
 
 服务端（已跑起来）：
