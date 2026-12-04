@@ -149,7 +149,7 @@ pub trait Collector: Send + Sync {
 | **M8a** | 面板：看板 + 角色卡 + 反代缓存调优（✅ 已上线 18447） | M6 |
 | **M8b** | 面板：规则页 + rules CRUD API（✅ 已上线 18447） | M8a |
 | **M8c** | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏 | M8b |
-| **Q4** | 微信群采集：Windows 客户端内置 hook 采集器（WCF 路线，用户自备微信 3.9.x + SDK，见下方边界） | Q3 |
+| **Q4** | 微信群采集：Windows 客户端内置 hook 采集器（方案见 `docs/wechat-collector.md`）（WCF 路线，用户自备微信 3.9.x + SDK，见下方边界） | Q3 |
 | **M9** | Tauri 打包（Windows 优先） | Q3 + M8 |
 | **M10** | 端到端联调 + 压测 | 全部 |
 
