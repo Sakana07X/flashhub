@@ -5,8 +5,8 @@ import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs'
 import { Resvg } from '@resvg/resvg-js'
 import pngToIco from 'png-to-ico'
 
-// 圆角半径：原图四角自带黑色三角底，取小于它的半径把它整块裁掉，得到透明圆角
-const RADIUS = 205
+// 圆角半径：原图四角自带黑色三角底，取略小于它的半径把它整块裁掉，得到透明圆角（iOS 约 0.224×边长）
+const RADIUS = 232
 const SOURCE = '../docs/logo/icon-source.png'
 
 function shell(b64, size, clip) {
@@ -31,12 +31,12 @@ mkdirSync('.tmp', { recursive: true })
 // 首次运行：把原始成图裁成 1024 圆角透明版并入库；之后直接复用它
 if (!existsSync(SOURCE)) {
   const raw = readFileSync('../.tmp/gen/icon-raw.png').toString('base64')
-  writeFileSync(SOURCE, render(shell(raw, 1024, true), 1024))
+  writeFileSync(SOURCE, render(shell(raw, 1024, false), 1024))
   console.log('icon-source.png created from .tmp/gen/icon-raw.png')
 }
 
 const source = readFileSync(SOURCE).toString('base64')
-const at = (size) => render(shell(source, size, false), size)
+const at = (size) => render(shell(source, size, true), size)
 
 writeFileSync('../docs/logo/im-hub.svg', shell(at(256).toString('base64'), 256, false))
 writeFileSync('../docs/logo/im-hub-1024.png', at(1024))
