@@ -92,12 +92,14 @@ void main() {
 
   vec3 col;
   if (u_light > 0.5) {
+    // 浅色背景必须留够颜色，玻璃才有东西可折射——
+    // 上一版背景几乎全白，玻璃再透明也只能显示成一张白纸。
     col = u_base;
-    col = mix(col, u_c1, clamp(a1 * 0.55, 0.0, 0.72));
-    col = mix(col, u_c2, clamp(a2 * 0.45, 0.0, 0.58));
-    col = mix(col, u_c3, clamp(a3 * 0.34, 0.0, 0.50));
-    col = mix(col, vec3(0.984, 0.988, 0.996), center * 0.62);
-    col *= mix(1.0, 0.962, smoothstep(0.72, 1.24, d));
+    col = mix(col, u_c1, clamp(a1 * 0.88, 0.0, 0.90));
+    col = mix(col, u_c2, clamp(a2 * 0.72, 0.0, 0.78));
+    col = mix(col, u_c3, clamp(a3 * 0.55, 0.0, 0.66));
+    col = mix(col, vec3(0.988, 0.991, 0.998), center * 0.30);
+    col *= mix(1.0, 0.93, smoothstep(0.72, 1.24, d));
   } else {
     col = u_base;
     col += u_c1 * a1 * (0.42 + 0.58 * smoothstep(-0.75, 0.65, p.y + 0.25));
@@ -130,7 +132,7 @@ export const PALETTE: Record<'dark' | 'light', Palette> = {
     c3: [0.925, 0.282, 0.6],
   },
   light: {
-    base: [0.933, 0.945, 0.969],
+    base: [0.902, 0.914, 0.941],
     c1: [0.486, 0.424, 1.0],
     c2: [0.055, 0.576, 0.678],
     c3: [0.804, 0.224, 0.522],
