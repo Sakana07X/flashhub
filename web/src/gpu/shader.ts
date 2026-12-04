@@ -12,6 +12,7 @@ void main() {
 
 export const FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec2 u_res;
 uniform float u_time;
@@ -24,10 +25,19 @@ uniform vec3 u_c3;
 
 out vec4 fragColor;
 
+uint uhash(uint x) {
+  x ^= x >> 16u;
+  x *= 0x7feb352du;
+  x ^= x >> 15u;
+  x *= 0x846ca68bu;
+  x ^= x >> 16u;
+  return x;
+}
+
 float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+  ivec2 i = ivec2(floor(p));
+  uint h = uhash(uint(i.x) * 1597334677u ^ uhash(uint(i.y) * 0x9e3779b9u));
+  return float(h & 0x00ffffffu) / 16777215.0;
 }
 
 float vnoise(vec2 p) {

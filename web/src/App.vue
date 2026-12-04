@@ -39,7 +39,7 @@ function logout() {
 
     <RouterView v-if="bare" />
 
-    <div v-else class="relative z-10 flex min-h-screen">
+    <div v-else class="relative z-10 flex min-h-dvh">
       <!-- 桌面侧栏 -->
       <aside class="hidden w-60 shrink-0 flex-col gap-2 p-4 md:flex">
         <div class="glass mb-2 flex items-center gap-3 px-4 py-3">

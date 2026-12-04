@@ -107,10 +107,18 @@
   --scroll-thumb-hover: rgba(15, 19, 27, 0.32);
 }
 
-html,
-body,
-#app {
+html {
   height: 100%;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  min-height: 100%;
+  overscroll-behavior-y: none;
+}
+
+#app {
+  min-height: 100dvh;
 }
 
 body {

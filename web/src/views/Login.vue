@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
+import { applyTheme, readTheme, type Theme } from '../theme'
 import { useRouter } from 'vue-router'
 import { api, setToken } from '../api'
 
@@ -7,6 +8,18 @@ const router = useRouter()
 const token = ref('')
 const err = ref('')
 const busy = ref(false)
+
+// 登录页是 bare 布局（没有侧栏），主题入口必须自带一个，
+// 否则用户停在登录页时根本找不到深浅切换。
+const THEMES: Theme[] = ['system', 'light', 'dark']
+const theme = ref<Theme>(readTheme())
+const themeLabel = computed(
+  () => ({ system: '跟随系统', light: '浅色', dark: '深色' })[theme.value],
+)
+function cycleTheme() {
+  theme.value = THEMES[(THEMES.indexOf(theme.value) + 1) % THEMES.length]
+  applyTheme(theme.value)
+}
 
 async function submit() {
   const t = token.value.trim()
@@ -30,7 +43,14 @@ async function submit() {
 </script>
 
 <template>
-  <div class="relative z-10 grid min-h-screen place-items-center p-6">
+  <div class="relative z-10 grid min-h-dvh place-items-center p-6">
+    <button
+      class="btn fixed right-3 top-3 z-20 px-3 py-1.5 text-[12px]"
+      type="button"
+      @click="cycleTheme"
+    >
+      外观：{{ themeLabel }}
+    </button>
     <div class="glass w-full max-w-sm p-6">
       <div class="mb-6 flex items-center gap-3">
         <div
