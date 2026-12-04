@@ -45,7 +45,7 @@ async function submit() {
 <template>
   <div class="relative z-10 grid min-h-dvh place-items-center p-6">
     <button
-      class="glass glass-hover fixed bottom-3 right-3 z-20 grid h-10 w-10 place-items-center rounded-full"
+      class="glass glass-clear glass-hover theme-fab"
       type="button"
       @click="cycleTheme"
     >

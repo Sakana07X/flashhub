@@ -157,19 +157,27 @@
   inset: 0;
   border-radius: inherit;
   padding: var(--lg-rim);
-  background: conic-gradient(
-    from var(--lg-shine-angle),
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.45)) 0deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.24)) 26deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.05)) 48deg,
-    rgba(150, 225, 255, calc(var(--lg-glass-dispersion) * 0.55)) 54deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.05)) 62deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.16)) 150deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.28)) 224deg,
-    rgba(255, 186, 232, calc(var(--lg-glass-dispersion) * 0.45)) 246deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.16)) 268deg,
-    rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.45)) 360deg
-  );
+  /* 三段线性光叠出来的受光面，不用 conic：
+     conic 的 0/360 接缝在移动端 GPU 上会留下一小段突兀的高亮。 */
+  background:
+    linear-gradient(
+      158deg,
+      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.55)) 0%,
+      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.1)) 20%,
+      rgba(255, 255, 255, 0) 44%,
+      rgba(255, 255, 255, 0) 74%,
+      rgba(255, 255, 255, calc(var(--lg-rim-shine) * 0.14)) 100%
+    ),
+    linear-gradient(
+      22deg,
+      rgba(255, 186, 232, calc(var(--lg-glass-dispersion) * 0.22)) 0%,
+      rgba(255, 255, 255, 0) 32%
+    ),
+    linear-gradient(
+      202deg,
+      rgba(150, 225, 255, calc(var(--lg-glass-dispersion) * 0.26)) 0%,
+      rgba(255, 255, 255, 0) 34%
+    );
   mask:
     linear-gradient(#000 0 0) content-box,
     linear-gradient(#000 0 0);
@@ -180,6 +188,7 @@
   -webkit-mask-composite: xor;
   mix-blend-mode: screen;
   filter: blur(0.4px);
+  transition: filter 200ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   pointer-events: none;
 }
 
@@ -193,6 +202,23 @@
 
 :root[data-theme='light'] .glass-clear {
   --lg-glass: rgba(255, 255, 255, 0.1);
+}
+
+/* ── 悬浮圆形玻璃钮（登录页主题切换）。
+      .glass 自带 position: relative，特异性与 Tailwind 的 .fixed 相同且后定义，
+      会把它压回文档流里被 grid 居中——所以定位必须写在这里。 */
+.theme-fab {
+  position: fixed;
+  inset: auto max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom))
+    auto;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 999px;
+  color: var(--fg-dim);
 }
 
 /* ── 浅色补充：外描边 + 顶部亮线 + 底部暗线，靠三条线读出「这是一块玻璃」 */
@@ -221,8 +247,7 @@
   }
 
   .glass-hover:hover::after {
-    transition: --lg-shine-angle 900ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-    --lg-shine-angle: 235deg;
+    filter: blur(0.4px) brightness(1.3);
   }
 }
 
