@@ -30,17 +30,21 @@ git tag v0.1.1 && git push origin v0.1.1
 
 Release 附件：`flash-hub-<version>-linux-musl-x86_64.tar.gz`、`flash-hub-<version>-windows-x64.zip` 及对应 `.sha256`。
 
-## 主分支保护（现状：本地防线）
+## 主分支保护（已启用 ruleset）
 
-GitHub 免费计划下**私有仓库不提供分支保护 / rulesets**（API 返回 403：Upgrade to GitHub Pro or make this repository public）。因此：
+仓库于 2026-12-05 转为公开，免费计划下可用带 ruleset 的分支保护（私有仓库该功能需要 Pro，API 会返回 403）。现网生效的是 ruleset `main protection`（id `28764854`，target 为 `~DEFAULT_BRANCH`）：
 
-- 已启用版本化钩子 `.githooks/pre-push`：默认拒绝直推 `main`，提示走分支 + PR；临时绕过用 `FLASHHUB_ALLOW_MAIN_PUSH=1 git push origin main`。
-- 启用方式（新克隆执行一次）：`git config core.hooksPath .githooks`。
-- 升级到 GitHub Pro 后，可直接复用下面的规则（`gh api --method POST repos/<owner>/<repo>/rulesets --input ruleset.json`）：
+- 禁止删除分支、禁止非快进推送、要求线性历史（squash / rebase）。
+- 所有改动必须经 PR，且评审线程需全部 resolved。
+- 六个必需状态检查 strict 模式：`rustfmt`、`clippy (ubuntu-24.04)`、`clippy (windows-latest)`、`test (ubuntu-24.04)`、`test (windows-latest)`、`web build`。
+- 仓库所有者（`bypass_actors` actor 310683428）以 `always` 模式豁免，紧急时可直推。
+- 本地 `.githooks/pre-push` 兜底已随本规则启用而移除，`core.hooksPath` 已清空；新克隆无需任何额外配置。
+
+复现方式（`gh api --method POST repos/<owner>/<repo>/rulesets --input ruleset.json`），实际生效的 JSON：
 
 ```json
 {
-  "name": "main-protection",
+  "name": "main protection",
   "target": "branch",
   "enforcement": "active",
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
@@ -49,8 +53,8 @@ GitHub 免费计划下**私有仓库不提供分支保护 / rulesets**（API 返
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     { "type": "required_linear_history" },
-    { "type": "pull_request", "parameters": { "required_approving_review_count": 0, "dismiss_stale_reviews_on_push": true, "require_code_owner_review": false, "require_last_push_approval": false, "required_review_thread_resolution": true, "allowed_merge_methods": ["squash", "merge", "rebase"] } },
-    { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "do_not_enforce_on_create": false, "required_status_checks": [
+    { "type": "pull_request", "parameters": { "required_approving_review_count": 0, "dismiss_stale_reviews_on_push": true, "require_code_owner_review": false, "require_last_push_approval": false, "required_review_thread_resolution": true } },
+    { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "do_not_enforce_on_create": true, "required_status_checks": [
       { "context": "rustfmt" },
       { "context": "clippy (ubuntu-24.04)" },
       { "context": "clippy (windows-latest)" },
