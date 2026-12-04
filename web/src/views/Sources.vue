@@ -42,7 +42,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-4">
+  <div class="mx-auto max-w-3xl space-y-4 stagger">
     <header class="flex items-end justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">来源</h1>
