@@ -1,0 +1,120 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
+import { api, fmtTime, type ImportantRow, type SourceRow, type StatusResp } from '../api'
+
+const st = ref<StatusResp | null>(null)
+const important = ref<ImportantRow[]>([])
+const pending = ref<SourceRow[]>([])
+const loading = ref(true)
+const err = ref('')
+
+const tiles = computed(() => {
+  const s = st.value
+  return [
+    { label: '消息', value: s?.messages ?? 0, hint: '已入库' },
+    { label: '重要', value: s?.important ?? 0, hint: '判定命中' },
+    { label: '待推送', value: s?.pending_push ?? 0, hint: '队列中' },
+    { label: '待确认', value: s?.pending_sources ?? 0, hint: '新来源' },
+  ]
+})
+
+const pipeline = computed(() => {
+  const s = st.value
+  if (!s) return []
+  return [
+    { k: '规则通过', v: s.filter?.passed ?? 0 },
+    { k: '规则拒绝', v: s.filter?.rejected ?? 0 },
+    { k: 'LLM 判定', v: s.llm?.judged ?? 0 },
+    { k: 'LLM 重要', v: s.llm?.important ?? 0 },
+    { k: 'LLM 失败', v: s.llm?.failed ?? 0 },
+    { k: '规则条数', v: s.rules ?? 0 },
+    { k: '聚合窗口', v: s.aggregate?.pending_windows ?? 0 },
+    { k: '聚合批次', v: s.aggregate?.batches ?? 0 },
+  ]
+})
+
+async function load() {
+  loading.value = true
+  err.value = ''
+  const [a, b, c] = await Promise.allSettled([api.status(), api.important(6), api.sources('pending')])
+  if (a.status === 'fulfilled') st.value = a.value
+  else err.value = a.reason?.message || '状态读取失败'
+  if (b.status === 'fulfilled') important.value = b.value.items
+  if (c.status === 'fulfilled') pending.value = c.value.items
+  loading.value = false
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <div class="mx-auto max-w-4xl space-y-4">
+    <header class="flex items-end justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-semibold tracking-tight">看板</h1>
+        <p class="text-[12px] muted">
+          {{ st ? `v${st.version} · ${st.llm?.enabled ? 'LLM 已启用' : 'LLM 未配置'}` : '读取中' }}
+        </p>
+      </div>
+      <button class="btn" :disabled="loading" @click="load">刷新</button>
+    </header>
+
+    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: #ff7b7b">{{ err }}</p>
+
+    <section class="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <article v-for="t in tiles" :key="t.label" class="glass px-4 py-3">
+        <p class="text-[11px] muted">{{ t.label }}</p>
+        <p class="mt-1 text-2xl font-semibold tabular-nums">{{ t.value }}</p>
+        <p class="mt-0.5 text-[11px] muted">{{ t.hint }}</p>
+      </article>
+    </section>
+
+    <section class="glass px-4 py-4">
+      <h2 class="text-[13px] font-medium">处理管道</h2>
+      <dl class="mt-3 grid grid-cols-2 gap-x-6 gap-y-2 md:grid-cols-4">
+        <div v-for="p in pipeline" :key="p.k" class="flex items-baseline justify-between gap-2">
+          <dt class="text-[12px] muted">{{ p.k }}</dt>
+          <dd class="text-sm tabular-nums">{{ p.v }}</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="space-y-2">
+      <div class="flex items-center justify-between px-1">
+        <h2 class="text-[12px] font-medium">最近重要</h2>
+        <RouterLink to="/inbox" class="text-[12px] muted">查看全部</RouterLink>
+      </div>
+      <p v-if="!important.length" class="glass px-4 py-6 text-center text-[13px] muted">
+        还没有判定为重要的消息
+      </p>
+      <article v-for="m in important" :key="m.id" class="glass px-4 py-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="badge badge-ok">重要</span>
+          <span class="text-sm font-medium">{{ m.group_name || m.group_id }}</span>
+          <span class="ml-auto text-[11px] muted">{{ fmtTime(m.ts) }}</span>
+        </div>
+        <p class="mt-1.5 text-[13px] leading-relaxed">{{ m.summary }}</p>
+        <p v-if="m.deadline" class="mt-1 text-[11px]" style="color: #fbbf24">截止 {{ m.deadline }}</p>
+      </article>
+    </section>
+
+    <section v-if="pending.length" class="space-y-2">
+      <div class="flex items-center justify-between px-1">
+        <h2 class="text-[12px] font-medium" style="color: #fbbf24">
+          待确认来源 · {{ pending.length }}
+        </h2>
+        <RouterLink to="/sources" class="text-[12px] muted">去处理</RouterLink>
+      </div>
+      <article v-for="s in pending.slice(0, 4)" :key="s.id" class="glass px-4 py-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="badge">{{ s.platform === 'qq' ? 'QQ' : '微信' }}</span>
+          <span class="text-sm font-medium">{{ s.name || s.external_id }}</span>
+          <span class="badge">{{ s.scope === 'group' ? '群' : '私聊' }}</span>
+          <span class="ml-auto text-[11px] muted">{{ fmtTime(s.last_seen_at) }}</span>
+        </div>
+        <p v-if="s.preview" class="mt-1 truncate text-[12px] muted">{{ s.preview }}</p>
+      </article>
+    </section>
+  </div>
+</template>

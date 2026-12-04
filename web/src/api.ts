@@ -37,8 +37,73 @@ async function req<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   } catch {
     throw new ApiError('BAD_RESPONSE', `服务返回异常（HTTP ${res.status}）`)
   }
-  if (!data.ok) throw new ApiError(data.error?.code || 'ERROR', data.error?.message || '请求失败')
+  if (!res.ok || data?.ok === false) {
+    const e = data?.error
+    const code = typeof e === 'string' ? 'ERROR' : e?.code || `HTTP_${res.status}`
+    const msg = typeof e === 'string' ? e : e?.message || `请求失败（HTTP ${res.status}）`
+    throw new ApiError(code, msg)
+  }
   return data as T
+}
+
+export interface StatusResp {
+  ok: boolean
+  version: string
+  messages: number
+  important: number
+  pending_push: number
+  pending_sources: number
+  filter?: { passed: number; rejected: number }
+  aggregate?: { pending_windows: number; batches: number }
+  llm?: { enabled: boolean; judged: number; important: number; failed: number }
+  rules?: number
+  onebot?: Record<string, string>
+}
+
+export interface Dialog {
+  role: string
+  content: string
+}
+
+export interface PersonaRow {
+  persona_id: string
+  name: string
+  system_prompt: string
+  begin_dialogs: Dialog[]
+  tools: string[] | null
+  skills: string[] | null
+  custom_error_message: string | null
+  folder_id: string | null
+  sort_order: number
+  created_at: number
+  updated_at: number
+}
+
+export interface PersonaInput {
+  persona_id?: string
+  name?: string
+  system_prompt: string
+  begin_dialogs?: Dialog[]
+  tools?: string[] | null
+  skills?: string[] | null
+  custom_error_message?: string | null
+  sort_order?: number
+}
+
+export interface FolderRow {
+  folder_id: string
+  name: string
+  parent_id: string | null
+  description: string | null
+  sort_order: number
+}
+
+export interface BindingRow {
+  id: number
+  persona_id: string
+  scope: string
+  target: string
+  priority: number
 }
 
 export interface MessageRow {
@@ -105,6 +170,19 @@ export const api = {
   important: (limit = 50) => req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`),
   pushes: (limit = 50) => req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`),
   settings: () => req('/api/settings'),
+  personas: () => req<{ items: PersonaRow[] }>('/api/personas'),
+  createPersona: (body: PersonaInput) =>
+    req<PersonaRow>('/api/personas', { method: 'POST', body: JSON.stringify(body) }),
+  updatePersona: (id: string, body: PersonaInput) =>
+    req<PersonaRow>(`/api/personas/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  removePersona: (id: string) =>
+    req<{ deleted: boolean }>(`/api/personas/${id}`, { method: 'DELETE' }),
+  folders: () => req<{ items: FolderRow[] }>('/api/persona-folders'),
+  bindings: () => req<{ items: BindingRow[] }>('/api/persona-bindings'),
+  addBinding: (body: { persona_id: string; scope: string; target: string; priority: number }) =>
+    req('/api/persona-bindings', { method: 'POST', body: JSON.stringify(body) }),
+  removeBinding: (id: number) =>
+    req<{ deleted: boolean }>(`/api/persona-bindings/${id}`, { method: 'DELETE' }),
 }
 
 export function fmtTime(ms: number): string {
