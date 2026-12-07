@@ -17,6 +17,7 @@ pub mod rules;
 pub mod runtime;
 pub mod sources;
 pub mod store;
+pub mod updater;
 
 pub use aggregate::{Aggregator, Batch};
 pub use config::Config;

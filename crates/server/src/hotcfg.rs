@@ -19,6 +19,8 @@ pub struct HotCfg {
     pub llm_vision_model: Option<String>,
     pub api_key_set: bool,
     pub categories: Vec<String>,
+    pub update_mode: String,
+    pub update_interval_hours: u32,
     /// 面板覆盖项，api_key 已脱敏，可直接回给前端。
     pub overrides: BTreeMap<String, String>,
 }
@@ -106,6 +108,16 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
         .get(rt::LLM_CATEGORIES)
         .map(|v| rt::normalize_categories(&rt::split_list(v)))
         .unwrap_or_else(rt::default_categories);
+    let update_mode = ov
+        .get(rt::UPDATE_MODE)
+        .and_then(|v| rt::normalize_update_mode(v))
+        .unwrap_or(rt::DEFAULT_UPDATE_MODE)
+        .to_string();
+    let update_interval_hours = ov
+        .get(rt::UPDATE_INTERVAL_HOURS)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|h| (rt::MIN_UPDATE_INTERVAL_HOURS..=rt::MAX_UPDATE_INTERVAL_HOURS).contains(h))
+        .unwrap_or(rt::DEFAULT_UPDATE_INTERVAL_HOURS);
 
     let mut error = None;
     let mut llm = None;
@@ -138,6 +150,8 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
             llm_vision_model,
             api_key_set,
             categories,
+            update_mode,
+            update_interval_hours,
             overrides: masked,
         },
         error,

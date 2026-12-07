@@ -210,6 +210,7 @@ mod tests {
             hot.owner_qq.clone(),
             sender.clone(),
         );
+        let updater = crate::update_api::ServerUpdateManager::from_config(&cfg, &hot);
 
         let state = AppState {
             pool,
@@ -224,6 +225,7 @@ mod tests {
             pair_limiter: PairRateLimiter::default(),
             ws_small,
             sender,
+            updater,
         };
 
         let router = crate::build_api_router(state.clone());

@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply FlashHub server update
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/flashhub-apply-update

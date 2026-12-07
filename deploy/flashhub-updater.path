@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch FlashHub pending update package
+
+[Path]
+PathExists=/var/lib/flashhub/update/pending.json
+Unit=flashhub-updater.service
+
+[Install]
+WantedBy=multi-user.target

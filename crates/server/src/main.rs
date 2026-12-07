@@ -6,12 +6,13 @@ mod persona_api;
 mod rule_api;
 mod settings_api;
 mod state;
+mod update_api;
 
 use crate::state::{AppState, PairRateLimiter, Stats};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use flash_hub_core::aggregate::Aggregator;
 use flash_hub_core::filter::{Decision, evaluate};
@@ -123,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let collector_token_path = cfg.ingest.collector_token_file.clone();
+    let updater = update_api::ServerUpdateManager::from_config(&cfg, &hot_cfg);
     let state = AppState {
         pool: pool.clone(),
         started_at: std::time::Instant::now(),
@@ -139,11 +141,13 @@ async fn main() -> anyhow::Result<()> {
         pair_limiter: PairRateLimiter::default(),
         ws_small: ws_small.clone(),
         sender: sender.clone(),
+        updater,
     };
 
     spawn_rule_refresh(state.clone());
     spawn_batch_flush(state.clone());
     spawn_push_loop(state.clone());
+    update_api::spawn_update_loop(state.clone());
 
     let api_app = build_api_router(state.clone());
 
@@ -217,6 +221,10 @@ pub(crate) fn build_api_router(state: AppState) -> Router {
         .route("/api/pair/code", post(device_api::create_pair_code))
         .route("/api/devices", get(device_api::list_devices))
         .route("/api/devices/{id}", delete(device_api::revoke_device))
+        .route("/api/update/status", get(update_api::get_status))
+        .route("/api/update/config", put(update_api::put_config))
+        .route("/api/update/check", post(update_api::check_update))
+        .route("/api/update/apply", post(update_api::apply_update))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api::require_token,

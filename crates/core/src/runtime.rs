@@ -14,6 +14,22 @@ pub const PUSH_QUIET_HOURS: &str = "push.quiet_hours";
 pub const PUSH_THRESHOLD: &str = "push.important_threshold";
 pub const FILTER_MIN_LENGTH: &str = "filter.min_length";
 pub const FILTER_KEYWORDS: &str = "filter.keywords";
+pub const UPDATE_MODE: &str = "update.mode";
+pub const UPDATE_INTERVAL_HOURS: &str = "update.interval_hours";
+
+pub const DEFAULT_UPDATE_MODE: &str = "manual";
+pub const DEFAULT_UPDATE_INTERVAL_HOURS: u32 = 24;
+pub const MIN_UPDATE_INTERVAL_HOURS: u32 = 1;
+pub const MAX_UPDATE_INTERVAL_HOURS: u32 = 720;
+
+/// 归一化服务端更新模式：仅接受 `"manual"` 或 `"auto"`（忽略首尾空白与大小写）。
+pub fn normalize_update_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "manual" => Some("manual"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
 
 /// 允许面板写入的键。其余键即使存在于表中也不参与叠加。
 pub const WRITABLE: &[&str] = &[
@@ -28,6 +44,8 @@ pub const WRITABLE: &[&str] = &[
     PUSH_THRESHOLD,
     FILTER_MIN_LENGTH,
     FILTER_KEYWORDS,
+    UPDATE_MODE,
+    UPDATE_INTERVAL_HOURS,
 ];
 
 /// 默认重要消息分类维度。

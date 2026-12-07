@@ -183,6 +183,37 @@
 
 恢复：使用全新数据目录，不要直接覆盖运行库。
 
+### 4.1 服务端在线自动/手动更新（systemd `.path` 特权分离）
+
+为保持 `flash-hub-server` 以非特权 `User=flashhub` 运行而不使用 `sudo`，服务端更新采用 **特权分离** 架构：
+
+- `flash-hub-server` 仅负责向 GitHub Release 查询新版、流式下载 `flash-hub-<ver>-linux-musl-x86_64.tar.gz`（上限 100 MiB）与 `.sha256` 校验，并通过后落盘至 `/var/lib/flashhub/update/pending.json`；
+- 独立的 root `systemd .path` 监听 `pending.json` 出现，触发 `flashhub-updater.service` 执行 `/usr/local/sbin/flashhub-apply-update` 完成解包、冷备、切换 `/opt/flashhub/current` 软链与健康验收。
+
+#### 安装步骤
+
+```bash
+# 1. 创建更新目录并授权给 flashhub 用户
+sudo mkdir -p /var/lib/flashhub/update
+sudo chown flashhub:flashhub /var/lib/flashhub/update
+sudo chmod 700 /var/lib/flashhub/update
+
+# 2. 安装特权助手脚本与 systemd 单元
+sudo install -m 0755 deploy/flashhub-apply-update.sh /usr/local/sbin/flashhub-apply-update
+sudo cp deploy/flashhub-updater.path deploy/flashhub-updater.service /etc/systemd/system/
+
+# 3. 启用监听单元（需确保 nginx root 指向 /opt/flashhub/current/web）
+sudo systemctl daemon-reload
+sudo systemctl enable --now flashhub-updater.path
+```
+
+#### 自动回滚说明
+
+`flashhub-apply-update` 在切换 `/opt/flashhub/current` 软链并启动 `flashhub.service` 后，会持续轮询 `http://127.0.0.1:8080/api/health` 最长 15 秒：
+
+- 若 15 秒内健康检查通过：将 `{"ok":true,...}` 写入 `/var/lib/flashhub/update/result.json`（属主 `flashhub:flashhub`），并清理临时安装包与 `applying.json`；
+- 若启动失败或 15 秒内健康检查超时：**自动将 `/opt/flashhub/current` 回滚到更新前的旧版本目录**并重启 `flashhub.service`，同时把失败原因写入 `result.json`（`ok: false`）供管理面板展示。
+
 ## 五、与现有业务隔离
 
 | 项 | 本服务 | 说明 |

@@ -1,5 +1,6 @@
 //! 服务共享状态。
 use crate::hotcfg::HotCfg;
+use crate::update_api::ServerUpdateManager;
 use flash_hub_core::Config;
 use flash_hub_core::aggregate::Aggregator;
 use flash_hub_core::push::PushService;
@@ -74,6 +75,8 @@ pub struct AppState {
     pub ws_small: flash_hub_core::onebot::ws_sink::WsSink,
     /// 出站发送通道（small 账号，默认走反向 WS）。
     pub sender: flash_hub_core::onebot::ws_sink::Sender,
+    /// 服务端版本检查与自动/手动更新管理器。
+    pub updater: ServerUpdateManager,
 }
 
 impl AppState {

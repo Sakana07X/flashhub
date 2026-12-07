@@ -32,7 +32,7 @@
 
 | 接口 | 是否带 ok |
 |---|---|
-| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/collectors` `/api/collector/heartbeat` `/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}` | 带 |
+| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/collectors` `/api/collector/heartbeat` `/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}` `/api/update/status` `/api/update/config` `/api/update/check` `/api/update/apply` | 带 |
 | `/api/personas` `/api/persona-folders` `/api/persona-bindings` `/api/settings` | **不带** |
 
 `web/src/api.ts` 的统一判断是 `if (!res.ok || data?.ok === false)`，新增接口请统一带 ok。
@@ -44,7 +44,10 @@
 | `UNAUTHORIZED` | 401 | 未带 token、token 错误、设备令牌已吊销或不匹配该接口的 token 类型 |
 | `VALIDATION` | 400 | 字段校验失败或请求体 JSON 非法（含 `POST /api/pair/claim`），`message` 是可展示的中文原因 |
 | `INVALID_CODE` | 400 | 配对码格式非法、不存在、已使用或已过期 |
+| `UNSUPPORTED` | 400 | 当前运行环境未安装更新助手，不支持在线应用更新 |
+| `NO_UPDATE` | 400 | 暂无可用更新或缺少对应的平台安装包资产 |
 | `NOT_FOUND` | 404 | 资源不存在（如删除不存在的角色卡或设备） |
+| `CONFLICT` | 409 | 服务端更新正在下载或应用中，禁止并发触发 |
 | `RATE_LIMITED` | 429 | 请求过于频繁（如配对码认领失败次数触发全局限频） |
 | `INTERNAL` | 500 | 数据库或上游（LLM / OneBot）失败 |
 
@@ -428,6 +431,60 @@
 
     404 {"ok":false,"error":{"code":"NOT_FOUND","message":"设备不存在"}}
 
+### 服务端在线更新
+
+全部需要 `Authorization: Bearer <panel-or-device-token>`。服务端进程保持非特权运行，只负责检查版本、流式下载校验并生成 `pending.json`，由独立的 systemd `.path` 助手执行切链与重启。
+
+#### GET /api/update/status
+
+返回当前服务端版本、最新发现版本、更新策略配置与最近执行状态：
+
+    200 {
+      "ok": true,
+      "current_version": "0.2.0",
+      "latest_version": "0.2.1",
+      "available": true,
+      "mode": "manual",
+      "interval_hours": 24,
+      "last_checked_at": 1796665000000,
+      "notes": "...",
+      "pub_date": "2026-12-08T01:00:00Z",
+      "release_url": "https://github.com/Sakana07X/flashhub/releases/tag/v0.2.1",
+      "state": "idle",
+      "can_apply": true,
+      "last_error": null,
+      "last_result": null
+    }
+
+- `mode`：`"manual"`（仅检查不自动下载安装）或 `"auto"`（周期检查发现新版本且 `can_apply=true` 时自动下载校验并触发升级）
+- `state`：`"idle"` / `"downloading"` / `"applying"` / `"failed"`
+- `can_apply`：仅 Unix 且检测到 `/usr/local/sbin/flashhub-apply-update`（或 `FLASHHUB_UPDATE_HELPER`）存在时为 `true`
+- `last_result`：读取更新目录下 `result.json`（`{"ok":true,"version":"0.2.1","finished_at":1796665100000,"error":null}`）
+
+#### PUT /api/update/config
+
+修改更新模式或周期（至少提供一项），写入 `settings` 表并立即唤醒后台调度器重算周期：
+
+    {"mode":"auto","interval_hours":12}
+
+- `mode`：可选，仅允许 `"manual"` / `"auto"`
+- `interval_hours`：可选，整数 `1..=720`（默认 `24`）
+- 校验失败或空对象返回 `400 VALIDATION`
+- 成功返回 `200` 完整 `ServerUpdateStatus`
+
+#### POST /api/update/check
+
+立即向 GitHub Release（或 `FLASHHUB_UPDATE_API_URL`）查询最新版本并返回 `200` 完整 `ServerUpdateStatus`。网络或解析异常安全记入 `last_error` 并将 `state` 置为 `"failed"`，不返回 `500`。
+
+#### POST /api/update/apply
+
+触发后台下载 Linux musl 安装包、校验 `.sha256` 并写入 `pending.json`：
+
+- 正在 `"downloading"` 或 `"applying"` 时返回 `409 CONFLICT`
+- `!can_apply` 返回 `400 UNSUPPORTED`
+- `!available` 或缺少 Linux musl 资产返回 `400 NO_UPDATE`
+- 校验通过后立即返回 `200` 完整 `ServerUpdateStatus`（`state` 为 `"downloading"`，下载验签完成后转为 `"applying"`）
+
 ---
 
 ## 5. 内部契约（非 HTTP，但影响排障）
@@ -446,6 +503,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-08 | 新增服务端在线更新接口（`GET /api/update/status`、`PUT /api/update/config`、`POST /api/update/check`、`POST /api/update/apply`） |
 | 2026-12-08 | 新增自定义分类配置（`GET/PUT /api/settings`）、`GET /api/important` 筛选与统计计数、`PATCH /api/important/{id}` 已处理标记、`POST /api/collector/heartbeat` 与 `GET /api/collectors`（并回填 `GET /api/status`） |
 | 2026-12-07 | 加固：`POST /api/pair/claim` 请求体非法统一返回 `400 VALIDATION` 且不计入限频；设备令牌格式预筛、`last_seen_at` 60 秒写节流；设备名清洗控制字符；`collector-token` 说明更正为 `ingest.collector_token_file` |
 | 2026-12-07 | 新增配对码登录与设备管理接口（`/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}`）；`require_token` 支持主令牌与设备令牌并存 |
