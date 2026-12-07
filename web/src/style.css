@@ -398,13 +398,6 @@ body {
     color: var(--accent-ink);
   }
 
-  .update-banner {
-    background-color: var(--accent-soft);
-    box-shadow:
-      var(--lg-shadow),
-      inset 0 0 0 1px color-mix(in oklab, var(--accent) 42%, transparent);
-  }
-
   .policy-option {
     display: flex;
     flex-direction: column;
@@ -483,6 +476,13 @@ body {
   box-shadow:
     var(--lg-shadow),
     inset 0 0 0 1px var(--warn-line);
+}
+
+.update-banner {
+  background-color: var(--accent-soft);
+  box-shadow:
+    var(--lg-shadow),
+    inset 0 0 0 1px color-mix(in oklab, var(--accent) 42%, transparent);
 }
 
 .offline-retry-btn {

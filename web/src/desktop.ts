@@ -56,7 +56,7 @@ export interface DesktopUpdateStatus {
   version: string | null
   notes: string | null
   pub_date: string | null
-  release_url: string
+  release_url: string | null
   last_checked_at: number | null
   state: 'idle' | 'checking' | 'downloading' | 'installing' | 'failed'
   error: string | null

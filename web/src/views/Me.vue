@@ -67,7 +67,20 @@ const updateErr = ref('')
 const updateProgress = ref<number | null>(null)
 const hasEventApi = hasTauriEventApi()
 const serverUpdate = ref<ServerUpdateStatus | null>(null)
+let disposed = false
 let unlistenUpdate: (() => void) | null = null
+
+const intervalOptions = computed(() => {
+  const current = policyIntervalHours.value
+  if (
+    Number.isFinite(current) &&
+    current > 0 &&
+    !UPDATE_INTERVAL_OPTIONS.some((o) => o.value === current)
+  ) {
+    return [...UPDATE_INTERVAL_OPTIONS, { value: current, label: `每 ${current} 小时` }]
+  }
+  return UPDATE_INTERVAL_OPTIONS
+})
 
 const desktopStateLabel = computed(() => {
   const s = updateInfo.value?.state
@@ -134,15 +147,26 @@ onMounted(async () => {
   if (ver.status === 'fulfilled' && ver.value) {
     appVersion.value = ver.value
   }
-  if (st.status === 'fulfilled' && st.value) {
+  if (st.status === 'fulfilled' && st.value && !disposed) {
     syncDesktopStatus(st.value)
   }
-  unlistenUpdate = await listenDesktopUpdateAvailable((status) => {
-    syncDesktopStatus(status)
+  if (disposed) return
+  const unlisten = await listenDesktopUpdateAvailable((status) => {
+    if (!disposed) syncDesktopStatus(status)
   })
+  if (disposed) {
+    try {
+      unlisten?.()
+    } catch {
+      /* ignore */
+    }
+  } else {
+    unlistenUpdate = unlisten
+  }
 })
 
 onUnmounted(() => {
+  disposed = true
   if (unlistenUpdate) {
     try {
       unlistenUpdate()
@@ -391,7 +415,7 @@ function logout() {
               class="field mt-1 min-h-[44px]"
               @change="policyMsg = ''"
             >
-              <option v-for="opt in UPDATE_INTERVAL_OPTIONS" :key="opt.value" :value="opt.value">
+              <option v-for="opt in intervalOptions" :key="opt.value" :value="opt.value">
                 {{ opt.label }}
               </option>
             </select>

@@ -398,6 +398,20 @@ const applyingServerUpdate = ref(false)
 const serverUpdateMsg = ref('')
 const serverUpdateErr = ref('')
 let healthPollTimer: number | null = null
+let healthPollAbort: AbortController | null = null
+let unmounted = false
+
+const serverUpdateIntervalOptions = computed(() => {
+  const current = serverUpdateInterval.value
+  if (
+    Number.isFinite(current) &&
+    current > 0 &&
+    !SERVER_UPDATE_INTERVALS.some((o) => o.value === current)
+  ) {
+    return [...SERVER_UPDATE_INTERVALS, { value: current, label: `每 ${current} 小时` }]
+  }
+  return SERVER_UPDATE_INTERVALS
+})
 
 const serverUpdateStateLabel = computed(() => {
   const s = serverUpdate.value?.state
@@ -430,6 +444,10 @@ function stopHealthPoll() {
   if (healthPollTimer !== null) {
     window.clearInterval(healthPollTimer)
     healthPollTimer = null
+  }
+  if (healthPollAbort) {
+    healthPollAbort.abort()
+    healthPollAbort = null
   }
 }
 
@@ -482,13 +500,21 @@ async function onCheckServerUpdate() {
   }
 }
 
-function startHealthPolling(targetVersion: string | null, prevVersion: string) {
+function startHealthPolling(
+  targetVersion: string | null,
+  prevVersion: string,
+  alreadyDisconnected = false,
+) {
   stopHealthPoll()
   let attempts = 0
-  let sawRestart = false
+  let sawRestart = alreadyDisconnected
   const maxAttempts = 48
 
   healthPollTimer = window.setInterval(async () => {
+    if (unmounted) {
+      stopHealthPoll()
+      return
+    }
     attempts += 1
     if (attempts > maxAttempts) {
       stopHealthPoll()
@@ -496,17 +522,25 @@ function startHealthPolling(targetVersion: string | null, prevVersion: string) {
       serverUpdateErr.value = '等待服务端重启超时，请刷新页面确认当前版本'
       return
     }
+    if (healthPollAbort) {
+      healthPollAbort.abort()
+    }
+    const controller = new AbortController()
+    healthPollAbort = controller
     try {
-      const h = await api.health()
+      const h = await api.health(controller.signal)
+      if (unmounted || controller.signal.aborted) return
       const liveVer = h?.version || ''
-      const versionChanged =
+      const versionChanged = Boolean(
         (targetVersion && liveVer === targetVersion) ||
-        (liveVer && prevVersion && liveVer !== prevVersion)
+          (liveVer && prevVersion && liveVer !== prevVersion),
+      )
       if (versionChanged || (sawRestart && h?.ok !== false)) {
         stopHealthPoll()
         applyingServerUpdate.value = false
         try {
           const st = await api.serverUpdateStatus()
+          if (unmounted) return
           syncServerUpdate(st)
           if (st.last_result && !st.last_result.ok) {
             serverUpdateErr.value = `升级未生效（已自动回滚）：${st.last_result.error || '未知原因'}`
@@ -514,12 +548,14 @@ function startHealthPolling(targetVersion: string | null, prevVersion: string) {
             serverUpdateMsg.value = `服务端已重启恢复，当前版本 v${st.current_version}`
           }
         } catch {
+          if (unmounted) return
           serverUpdateMsg.value = liveVer
             ? `服务端已更新至 v${liveVer}`
             : '服务端已重启恢复'
         }
       }
-    } catch {
+    } catch (e: any) {
+      if (unmounted || e?.name === 'AbortError') return
       sawRestart = true
     }
   }, 2500)
@@ -536,11 +572,11 @@ async function onConfirmApplyServerUpdate() {
   try {
     const st = await api.applyServerUpdate()
     syncServerUpdate(st)
-    startHealthPolling(targetVer, prevVer)
+    startHealthPolling(targetVer, prevVer, false)
   } catch (e: any) {
     // 服务端立即重启时请求可能断开，仍启动健康轮询确认恢复
     if (e instanceof TypeError) {
-      startHealthPolling(targetVer, prevVer)
+      startHealthPolling(targetVer, prevVer, true)
     } else {
       applyingServerUpdate.value = false
       serverUpdateErr.value = e?.message || '触发服务端升级失败'
@@ -555,6 +591,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  unmounted = true
   stopPairTimer()
   stopHealthPoll()
   if (copyResetTimer !== null) {
@@ -717,7 +754,7 @@ onUnmounted(() => {
               class="field mt-1 min-h-[44px]"
               @change="serverUpdateMsg = ''"
             >
-              <option v-for="opt in SERVER_UPDATE_INTERVALS" :key="opt.value" :value="opt.value">
+              <option v-for="opt in serverUpdateIntervalOptions" :key="opt.value" :value="opt.value">
                 {{ opt.label }}
               </option>
             </select>

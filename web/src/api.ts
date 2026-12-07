@@ -290,7 +290,7 @@ export interface ServerUpdateStatus {
   last_checked_at: number | null
   notes: string | null
   pub_date: string | null
-  release_url: string
+  release_url: string | null
   state: 'idle' | 'checking' | 'downloading' | 'applying' | 'failed'
   can_apply: boolean
   last_error: string | null
@@ -402,7 +402,8 @@ export const api = {
     req('/api/persona-bindings', { method: 'POST', body: JSON.stringify(body) }),
   removeBinding: (id: number) =>
     req<{ deleted: boolean }>(`/api/persona-bindings/${id}`, { method: 'DELETE' }),
-  health: () => reqPublic<{ ok?: boolean; version?: string }>('/api/health'),
+  health: (signal?: AbortSignal) =>
+    reqPublic<{ ok?: boolean; version?: string }>('/api/health', signal ? { signal } : {}),
   serverUpdateStatus: () => req<ServerUpdateStatus>('/api/update/status'),
   saveServerUpdateConfig: (patch: { mode?: UpdateMode; interval_hours?: number }) =>
     req<ServerUpdateStatus>('/api/update/config', {

@@ -81,12 +81,13 @@ const dismissedDesktopVer = ref(readSessionKey(DISMISS_DESKTOP_KEY))
 const dismissedServerVer = ref(readSessionKey(DISMISS_SERVER_KEY))
 let desktopUpdateChecked = false
 let serverUpdateChecked = false
+let disposed = false
 let unlistenDesktopUpdate: (() => void) | null = null
 
 const showDesktopUpdateBanner = computed(() => {
   if (bare.value || !tauriDesktop || localOffline) return false
   const st = desktopUpdate.value
-  if (!st?.available || !st.version) return false
+  if (!st || st.mode !== 'manual' || !st.available || !st.version) return false
   return dismissedDesktopVer.value !== st.version
 })
 
@@ -97,10 +98,15 @@ const hasServerUpdate = computed(() => {
 
 const showServerUpdateBanner = computed(() => {
   if (!hasServerUpdate.value || !isAdmin.value) return false
-  const ver = serverUpdate.value?.latest_version
-  if (!ver) return false
-  return dismissedServerVer.value !== ver
+  const st = serverUpdate.value
+  if (!st || st.mode !== 'manual' || !st.latest_version) return false
+  return dismissedServerVer.value !== st.latest_version
 })
+
+function resetServerUpdateState() {
+  serverUpdateChecked = false
+  serverUpdate.value = null
+}
 
 function dismissDesktopUpdate() {
   const ver = desktopUpdate.value?.version
@@ -117,25 +123,35 @@ function dismissServerUpdate() {
 }
 
 async function initUpdateChecks() {
-  if (bare.value || localOffline || !getToken()) return
+  if (disposed || bare.value || localOffline || !getToken()) return
   if (tauriDesktop && !desktopUpdateChecked) {
     desktopUpdateChecked = true
     try {
       const st = await getUpdateStatus()
-      if (st) desktopUpdate.value = st
+      if (!disposed && st) desktopUpdate.value = st
     } catch {
       /* 静默忽略 */
     }
-    if (!unlistenDesktopUpdate) {
-      unlistenDesktopUpdate = await listenDesktopUpdateAvailable((st) => {
-        desktopUpdate.value = st
+    if (!disposed && !unlistenDesktopUpdate) {
+      const unlisten = await listenDesktopUpdateAvailable((st) => {
+        if (!disposed) desktopUpdate.value = st
       })
+      if (disposed) {
+        try {
+          unlisten?.()
+        } catch {
+          /* ignore */
+        }
+      } else {
+        unlistenDesktopUpdate = unlisten
+      }
     }
   }
-  if (!offlineState.active && !serverUpdateChecked) {
+  if (!disposed && !offlineState.active && !serverUpdateChecked) {
     serverUpdateChecked = true
     try {
-      serverUpdate.value = await api.serverUpdateStatus()
+      const st = await api.serverUpdateStatus()
+      if (!disposed) serverUpdate.value = st
     } catch {
       /* 静默忽略 */
     }
@@ -149,6 +165,10 @@ onMounted(() => {
 watch(
   () => [bare.value, offlineState.active] as const,
   ([isBare, isOffline]) => {
+    if (isBare && !getToken()) {
+      resetServerUpdateState()
+      return
+    }
     if (!isBare && !isOffline) {
       void initUpdateChecks()
     }
@@ -156,6 +176,7 @@ watch(
 )
 
 onUnmounted(() => {
+  disposed = true
   if (unlistenDesktopUpdate) {
     try {
       unlistenDesktopUpdate()
@@ -204,6 +225,7 @@ async function onSwitchServer() {
 }
 
 function logout() {
+  resetServerUpdateState()
   setToken('')
   void clearOfflineCache()
   router.push('/login')
