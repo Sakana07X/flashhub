@@ -64,7 +64,10 @@ pub async fn create_pair_code(State(st): State<AppState>, body: Bytes) -> Respon
 }
 
 /// `POST /api/pair/claim`（免鉴权 + 全局滑动窗口限频）：凭配对码换取设备令牌。
-pub async fn claim_pair(State(st): State<AppState>, Json(body): Json<ClaimPairReq>) -> Response {
+///
+/// 请求体先做 JSON 解析再限频计数：格式非法直接返回统一的 `400 VALIDATION` 信封，
+/// 既不走框架默认纯文本 rejection，也不占用失败尝试名额。
+pub async fn claim_pair(State(st): State<AppState>, body: Bytes) -> Response {
     if st.pair_limiter.is_limited().await {
         return err_resp(
             StatusCode::TOO_MANY_REQUESTS,
@@ -73,7 +76,18 @@ pub async fn claim_pair(State(st): State<AppState>, Json(body): Json<ClaimPairRe
         );
     }
 
-    match devices::claim_pair_code(&st.pool, &body.code, body.name.as_deref()).await {
+    let req: ClaimPairReq = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                "请求体 JSON 格式非法",
+            );
+        }
+    };
+
+    match devices::claim_pair_code(&st.pool, &req.code, req.name.as_deref()).await {
         Ok(claimed) => (
             StatusCode::OK,
             Json(json!({
@@ -234,6 +248,22 @@ mod tests {
                 .expect("req"),
             None => builder.body(Body::empty()).expect("req"),
         };
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    }
+
+    async fn call_raw(app: &Router, method: Method, uri: &str, body: &str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("req");
         let resp = app.clone().oneshot(req).await.expect("oneshot");
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
@@ -440,5 +470,45 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(limited["error"]["code"], "RATE_LIMITED");
+    }
+
+    #[tokio::test]
+    async fn claim_rejects_malformed_body_with_validation_envelope() {
+        let (app, _st) = test_app().await;
+
+        // 非法 JSON / 空 body / 缺 code / code 类型错误，统一返回 400 VALIDATION 信封
+        for raw in [
+            "{not-json",
+            "",
+            "null",
+            "[]",
+            r#"{"name":"x"}"#,
+            r#"{"code":123}"#,
+        ] {
+            let (s, v) = call_raw(&app, Method::POST, "/api/pair/claim", raw).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "请求体 {raw:?} 应返回 400");
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"]["code"], "VALIDATION");
+            assert_eq!(v["error"]["message"], "请求体 JSON 格式非法");
+        }
+
+        // 格式非法不计入限频：连续 20 次仍是 400 VALIDATION 而非 429
+        for _ in 0..20 {
+            let (s, v) = call_raw(&app, Method::POST, "/api/pair/claim", "{broken").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+            assert_eq!(v["error"]["code"], "VALIDATION");
+        }
+
+        // 失败名额未被占用：合法 JSON 但配对码无效仍走 INVALID_CODE
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/pair/claim",
+            None,
+            Some(json!({"code": "000000"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "INVALID_CODE");
     }
 }

@@ -12,6 +12,18 @@ pub const DEFAULT_PAIR_TTL_MS: i64 = 300_000;
 /// 设备名最大字符数。
 const MAX_NAME_CHARS: usize = 64;
 
+/// 设备名为空（或清洗后为空）时使用的回退名。
+pub const DEFAULT_DEVICE_NAME: &str = "未命名设备";
+
+/// 设备令牌前缀。
+const DEVICE_TOKEN_PREFIX: &str = "fh_dev_";
+
+/// 设备令牌前缀后十六进制段长度（32 字节 → 64 字符）。
+const DEVICE_TOKEN_HEX_LEN: usize = 64;
+
+/// `last_seen_at` 的最小刷新间隔（60 秒）：高频轮询不再每次写库，降低 SQLite 写锁竞争。
+const LAST_SEEN_REFRESH_MS: i64 = 60_000;
+
 /// 唯一约束冲突时的最大重试次数（6 位配对码碰撞概率极低）。
 const MAX_CODE_GEN_ATTEMPTS: usize = 8;
 
@@ -66,7 +78,16 @@ pub fn generate_code() -> String {
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
-    format!("fh_dev_{}", hex::encode(bytes))
+    format!("{DEVICE_TOKEN_PREFIX}{}", hex::encode(bytes))
+}
+
+/// 设备令牌格式预筛：必须是 `fh_dev_` + 恰好 64 个 ASCII 十六进制字符（总长 71）。
+///
+/// 用于在触库前挡掉垃圾 Bearer 令牌，避免无效请求引发 SQLite 写尝试。
+pub fn is_device_token_format(token: &str) -> bool {
+    token.strip_prefix(DEVICE_TOKEN_PREFIX).is_some_and(|hex| {
+        hex.len() == DEVICE_TOKEN_HEX_LEN && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 /// 使用 CSPRNG 生成唯一设备短 ID（`dev_` + 16 位小写 hex）。
@@ -83,8 +104,31 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn truncate_name(raw: &str) -> String {
-    raw.trim().chars().take(MAX_NAME_CHARS).collect()
+/// 清洗设备名：控制字符与多余空白折叠为单个空格，去掉首尾空白后截断至 `MAX_NAME_CHARS` 字符。
+fn clean_device_name(raw: &str) -> String {
+    let flattened: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut collapsed = String::with_capacity(flattened.len());
+    for word in flattened.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    let truncated: String = collapsed.chars().take(MAX_NAME_CHARS).collect();
+    truncated.trim_end().to_string()
+}
+
+/// 规范化设备名：清洗控制字符与多余空白后截断，清洗后为空时回退为默认设备名。
+pub fn normalize_device_name(raw: &str) -> String {
+    let cleaned = clean_device_name(raw);
+    if cleaned.is_empty() {
+        DEFAULT_DEVICE_NAME.to_string()
+    } else {
+        cleaned
+    }
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {
@@ -100,7 +144,7 @@ pub async fn create_pair_code(
     let now = now_ms();
     let expires_at = now.saturating_add(ttl_ms);
     let ttl_sec = ttl_ms.max(0) / 1000;
-    let name = default_name.map(truncate_name).unwrap_or_default();
+    let name = default_name.map(clean_device_name).unwrap_or_default();
 
     sqlx::query("DELETE FROM pair_codes WHERE used_at IS NULL AND expires_at <= ?1")
         .bind(now)
@@ -134,7 +178,9 @@ pub async fn create_pair_code(
         }
     }
 
-    unreachable!("循环内最终分支会直接返回错误或成功")
+    Err(DeviceError::Db(sqlx::Error::Protocol(
+        "pair code generation attempts exhausted".to_string(),
+    )))
 }
 
 /// 原子消费配对码并签发新设备令牌（明文令牌仅此次返回）。
@@ -173,14 +219,14 @@ pub async fn claim_pair_code(
             .fetch_one(&mut *tx)
             .await?;
 
-    let req_name = device_name.map(truncate_name).unwrap_or_default();
-    let fallback_name = truncate_name(&preset_name);
+    let req_name = device_name.map(clean_device_name).unwrap_or_default();
+    let fallback_name = clean_device_name(&preset_name);
     let final_name = if !req_name.is_empty() {
         req_name
     } else if !fallback_name.is_empty() {
         fallback_name
     } else {
-        "未命名设备".to_string()
+        DEFAULT_DEVICE_NAME.to_string()
     };
 
     let id = generate_device_id();
@@ -208,28 +254,40 @@ pub async fn claim_pair_code(
     })
 }
 
-/// 校验设备令牌；有效则刷新 `last_seen_at` 并返回设备 ID。
+/// 校验设备令牌；有效则按 60 秒节流刷新 `last_seen_at` 并返回设备 ID。
+///
+/// 格式不符的令牌直接返回 `Ok(None)`，不触库；已吊销设备同样视为无效。
 pub async fn authenticate_device(
     pool: &SqlitePool,
     token: &str,
 ) -> Result<Option<String>, DeviceError> {
-    if token.trim().is_empty() {
+    if !is_device_token_format(token) {
         return Ok(None);
     }
     let token_hash = hash_secret(token);
     let now = now_ms();
-    let id: Option<String> = sqlx::query_scalar(
-        "UPDATE devices
-         SET last_seen_at = ?1
-         WHERE token_hash = ?2 AND revoked_at IS NULL
-         RETURNING id",
+
+    let found: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT id, last_seen_at FROM devices
+         WHERE token_hash = ?1 AND revoked_at IS NULL",
     )
-    .bind(now)
     .bind(&token_hash)
     .fetch_optional(pool)
     .await?;
 
-    Ok(id)
+    let Some((id, last_seen_at)) = found else {
+        return Ok(None);
+    };
+
+    if last_seen_at.is_none_or(|ts| now.saturating_sub(ts) >= LAST_SEEN_REFRESH_MS) {
+        sqlx::query("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2")
+            .bind(now)
+            .bind(&id)
+            .execute(pool)
+            .await?;
+    }
+
+    Ok(Some(id))
 }
 
 /// 按创建时间倒序返回设备列表（不含 `token_hash`）。
@@ -415,6 +473,190 @@ mod tests {
             .unwrap();
         let d2 = claim_pair_code(&pool, &c2.code, Some(&long)).await.unwrap();
         assert_eq!(d2.name.chars().count(), 64);
+
+        // 控制字符在落库前被折叠为单个空格
+        let c3 = create_pair_code(&pool, Some("会议室\r\n\t投影"), DEFAULT_PAIR_TTL_MS)
+            .await
+            .unwrap();
+        let d3 = claim_pair_code(&pool, &c3.code, Some("前台\r\n\r\n平板"))
+            .await
+            .unwrap();
+        assert_eq!(d3.name, "前台 平板");
+        assert!(d3.name.chars().all(|c| !c.is_control()));
+    }
+
+    #[test]
+    fn device_token_format_prefilter() {
+        let token = generate_token();
+        assert_eq!(token.len(), 71);
+        assert!(is_device_token_format(&token));
+
+        let hex64 = "a".repeat(64);
+        assert!(is_device_token_format(&format!("fh_dev_{hex64}")));
+
+        let mut bad_cases = vec![
+            String::new(),
+            "junk".to_string(),
+            "fh_dev_".to_string(),
+            format!("fh_dev_{}", "a".repeat(63)),
+            format!("fh_dev_{}", "a".repeat(65)),
+            format!("fh_dev_{}", "z".repeat(64)),
+            format!("fh_dev_{}", format!("{} ", "a".repeat(63))),
+            format!("fh_dev{}", "a".repeat(64)),
+            format!("FH_DEV_{hex64}"),
+            format!(" fh_dev_{hex64}"),
+            format!("fh_dev_{hex64} "),
+        ];
+        bad_cases.push("fh_dev_".to_string() + &"a".repeat(64) + "\n");
+        for bad in bad_cases {
+            assert!(!is_device_token_format(&bad), "不应通过格式预筛: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_name_strips_control_chars_and_collapses_spaces() {
+        assert_eq!(normalize_device_name("办公室\r\n\tiPad"), "办公室 iPad");
+        assert_eq!(normalize_device_name("  a \t\r\n b  "), "a b");
+        assert_eq!(normalize_device_name("平板\u{0}电脑"), "平板 电脑");
+        assert_eq!(normalize_device_name(""), DEFAULT_DEVICE_NAME);
+        assert_eq!(normalize_device_name(" \r\n\t "), DEFAULT_DEVICE_NAME);
+
+        let long = format!("{}\r\n{}", "x".repeat(50), "y".repeat(50));
+        let normalized = normalize_device_name(&long);
+        assert_eq!(normalized.chars().count(), 64);
+        assert!(normalized.chars().all(|c| !c.is_control()));
+        assert_eq!(normalized, format!("{} {}", "x".repeat(50), "y".repeat(13)));
+    }
+
+    async fn read_last_seen(pool: &SqlitePool, id: &str) -> Option<i64> {
+        sqlx::query_scalar("SELECT last_seen_at FROM devices WHERE id = ?1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("读取 last_seen_at")
+    }
+
+    #[tokio::test]
+    async fn authenticate_device_rejects_garbage_tokens_without_db_write() {
+        let pool = fresh_pool().await;
+        let created = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS)
+            .await
+            .unwrap();
+        let claimed = claim_pair_code(&pool, &created.code, Some("垃圾令牌"))
+            .await
+            .unwrap();
+        let before = read_last_seen(&pool, &claimed.id).await;
+
+        // 非 fh_dev_ 格式直接返回 Ok(None)，不触库
+        for garbage in [
+            String::new(),
+            "junk".to_string(),
+            "Bearer junk".to_string(),
+            "fh_dev_short".to_string(),
+            "a".repeat(71),
+        ] {
+            let r = authenticate_device(&pool, &garbage)
+                .await
+                .expect("不应报错");
+            assert!(r.is_none(), "垃圾令牌不应通过: {garbage:?}");
+        }
+
+        // 格式合法但库中不存在同样 Ok(None)
+        let unknown = format!("fh_dev_{}", "b".repeat(64));
+        assert!(
+            authenticate_device(&pool, &unknown)
+                .await
+                .expect("不应报错")
+                .is_none()
+        );
+
+        assert_eq!(
+            read_last_seen(&pool, &claimed.id).await,
+            before,
+            "垃圾令牌不应刷新 last_seen_at"
+        );
+
+        // 连接池关闭后垃圾令牌仍返回 Ok(None)，而合法格式令牌报错：
+        // 证明格式预筛确实发生在触库之前。
+        pool.close().await;
+        assert!(
+            authenticate_device(&pool, "junk")
+                .await
+                .expect("格式非法不应触库")
+                .is_none()
+        );
+        assert!(
+            authenticate_device(&pool, &claimed.token).await.is_err(),
+            "合法格式令牌应触发数据库访问并因连接池关闭而报错"
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticate_device_throttles_last_seen_writes() {
+        let pool = fresh_pool().await;
+        let created = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS)
+            .await
+            .unwrap();
+        let claimed = claim_pair_code(&pool, &created.code, Some("节流设备"))
+            .await
+            .unwrap();
+
+        // 60 秒内重复鉴权不重复写库
+        let recent = now_ms();
+        sqlx::query("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2")
+            .bind(recent)
+            .bind(&claimed.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let id = authenticate_device(&pool, &claimed.token)
+                .await
+                .expect("鉴权应成功")
+                .expect("设备应存在");
+            assert_eq!(id, claimed.id);
+        }
+        assert_eq!(read_last_seen(&pool, &claimed.id).await, Some(recent));
+
+        // last_seen_at 为空时必须刷新
+        sqlx::query("UPDATE devices SET last_seen_at = NULL WHERE id = ?1")
+            .bind(&claimed.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            authenticate_device(&pool, &claimed.token)
+                .await
+                .expect("鉴权应成功")
+                .is_some()
+        );
+        let after_null = read_last_seen(&pool, &claimed.id).await.expect("应写入");
+        assert!(after_null >= recent);
+
+        // 超过 60 秒后必须刷新
+        let stale = now_ms() - 61_000;
+        sqlx::query("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2")
+            .bind(stale)
+            .bind(&claimed.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let refreshed_at = now_ms();
+        assert!(
+            authenticate_device(&pool, &claimed.token)
+                .await
+                .expect("鉴权应成功")
+                .is_some()
+        );
+        let after_stale = read_last_seen(&pool, &claimed.id).await.expect("应刷新");
+        assert!(
+            after_stale > stale,
+            "超过 60 秒应刷新: {after_stale} vs {stale}"
+        );
+        assert!(
+            after_stale >= refreshed_at.saturating_sub(1_000),
+            "刷新后的时间应接近当前时刻: {after_stale} vs {refreshed_at}"
+        );
     }
 
     #[tokio::test]

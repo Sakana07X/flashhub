@@ -140,6 +140,15 @@ pub(crate) async fn execute_at(
     }
 }
 
+/// 读取一列并转换为目标类型；列名缺失或类型不符时返回可读错误，避免请求路径 panic。
+fn column<'r, T>(row: &'r sqlx::sqlite::SqliteRow, name: &str) -> Result<T, String>
+where
+    T: sqlx::Decode<'r, Sqlite> + sqlx::Type<Sqlite>,
+{
+    row.try_get::<T, _>(name)
+        .map_err(|e| format!("读取字段 {name} 失败: {e}"))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct SearchMessagesArgs {
     query: Option<String>,
@@ -216,23 +225,23 @@ async fn run_search_messages(
 
     let items: Vec<MessageItem> = rows
         .into_iter()
-        .map(|r| {
-            let ts: i64 = r.get("ts");
-            let sender_name: Option<String> = r.get("sender_name");
-            let sender_id: String = r.get("sender_id");
-            let text: String = r.get("text");
-            MessageItem {
+        .map(|r| -> Result<MessageItem, String> {
+            let ts: i64 = column(&r, "ts")?;
+            let sender_name: Option<String> = column(&r, "sender_name")?;
+            let sender_id: String = column(&r, "sender_id")?;
+            let text: String = column(&r, "text")?;
+            Ok(MessageItem {
                 ts_utc: format_utc_ms(ts),
                 ts,
-                group_id: r.get("group_id"),
-                group_name: r.get("group_name"),
+                group_id: column(&r, "group_id")?,
+                group_name: column(&r, "group_name")?,
                 sender_name: sender_name
                     .filter(|s| !s.trim().is_empty())
                     .or(Some(sender_id)),
                 text: truncate_chars(&text, MAX_TEXT_CHARS),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     serialize_with_cap(&items)
 }
@@ -353,20 +362,20 @@ async fn run_list_sources(pool: &SqlitePool, raw_args: &str) -> Result<String, S
 
     let items: Vec<SourceItem> = rows
         .into_iter()
-        .map(|r| {
-            let last_seen_at: i64 = r.get("last_seen_at");
-            SourceItem {
-                platform: r.get("platform"),
-                scope: r.get("scope"),
-                external_id: r.get("external_id"),
-                name: r.get("name"),
-                status: r.get("status"),
-                message_count: r.get("message_count"),
+        .map(|r| -> Result<SourceItem, String> {
+            let last_seen_at: i64 = column(&r, "last_seen_at")?;
+            Ok(SourceItem {
+                platform: column(&r, "platform")?,
+                scope: column(&r, "scope")?,
+                external_id: column(&r, "external_id")?,
+                name: column(&r, "name")?,
+                status: column(&r, "status")?,
+                message_count: column(&r, "message_count")?,
                 last_seen_at,
                 last_seen_utc: format_utc_ms(last_seen_at),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     serialize_with_cap(&items)
 }
@@ -423,25 +432,25 @@ async fn run_list_important(
 
     let items: Vec<ImportantItem> = rows
         .into_iter()
-        .map(|r| {
-            let ts: i64 = r.get("ts");
-            let sender_name: Option<String> = r.get("sender_name");
-            let sender_id: String = r.get("sender_id");
-            ImportantItem {
-                score: r.get("score"),
-                category: r.get("category"),
-                summary: r.get("summary"),
-                action: r.get("action"),
-                deadline: r.get("deadline"),
-                group_name: r.get("group_name"),
+        .map(|r| -> Result<ImportantItem, String> {
+            let ts: i64 = column(&r, "ts")?;
+            let sender_name: Option<String> = column(&r, "sender_name")?;
+            let sender_id: String = column(&r, "sender_id")?;
+            Ok(ImportantItem {
+                score: column(&r, "score")?,
+                category: column(&r, "category")?,
+                summary: column(&r, "summary")?,
+                action: column(&r, "action")?,
+                deadline: column(&r, "deadline")?,
+                group_name: column(&r, "group_name")?,
                 sender_name: sender_name
                     .filter(|s| !s.trim().is_empty())
                     .or(Some(sender_id)),
                 ts,
                 ts_utc: format_utc_ms(ts),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     serialize_with_cap(&items)
 }

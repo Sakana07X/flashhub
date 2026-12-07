@@ -21,7 +21,7 @@
 | 采集端（Windows 客户端、外部采集器） | `Authorization: Bearer <collector-token>` | `api::require_collector` |
 | 健康检查、配对码认领 | 无 | 无 |
 
-`panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。`collector-token` 是 `server.collector_token`，拿面板或设备令牌调 `/api/ingest` 会被拒，反之亦然。
+`panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。`collector-token` 是 `ingest.collector_token_file` 指向文件里的内容，拿面板或设备令牌调 `/api/ingest` 会被拒，反之亦然。
 
 ### 0.2 响应形状（写前端必须注意）
 
@@ -32,7 +32,7 @@
 
 | 接口 | 是否带 ok |
 |---|---|
-| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/pair/code` `/api/pair/claim` `/api/devices` | 带 |
+| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}` | 带 |
 | `/api/personas` `/api/persona-folders` `/api/persona-bindings` `/api/settings` | **不带** |
 
 `web/src/api.ts` 的统一判断是 `if (!res.ok || data?.ok === false)`，新增接口请统一带 ok。
@@ -42,7 +42,7 @@
 | code | HTTP | 含义 |
 |---|---|---|
 | `UNAUTHORIZED` | 401 | 未带 token、token 错误、设备令牌已吊销或不匹配该接口的 token 类型 |
-| `VALIDATION` | 400 | 字段校验失败，`message` 是可展示的中文原因 |
+| `VALIDATION` | 400 | 字段校验失败或请求体 JSON 非法（含 `POST /api/pair/claim`），`message` 是可展示的中文原因 |
 | `INVALID_CODE` | 400 | 配对码格式非法、不存在、已使用或已过期 |
 | `NOT_FOUND` | 404 | 资源不存在（如删除不存在的角色卡或设备） |
 | `RATE_LIMITED` | 429 | 请求过于频繁（如配对码认领失败次数触发全局限频） |
@@ -69,7 +69,8 @@
     {"code":"123456","name":"My Phone"}
 
 - `code`：必填，6 位数字配对码（服务端会做 `trim()`）
-- `name`：可选，设备名称；缺省或为空时回退为创建配对码时指定的预设名，再否则为 `"未命名设备"`（截断至 ≤ 64 字符）
+- `name`：可选，设备名称；控制字符与多余空白折叠为单个空格后截断至 ≤ 64 字符；缺省或为空时回退为创建配对码时指定的预设名，再否则为 `"未命名设备"`
+- 请求体必须是合法 JSON 对象且带 `code` 字段；空请求体、非法 JSON 与缺字段统一返回 `400 VALIDATION`，且**不计入**失败尝试次数（连续 15 次无效 `code` 仍会触发 429 限频）
 
 响应：
 
@@ -81,6 +82,7 @@
 错误响应：
 
 - `400 INVALID_CODE`：`{"ok":false,"error":{"code":"INVALID_CODE","message":"配对码无效或已过期"}}`
+- `400 VALIDATION`：`{"ok":false,"error":{"code":"VALIDATION","message":"请求体 JSON 格式非法"}}`（空请求体、非法 JSON 或缺 `code` 字段）
 - `429 RATE_LIMITED`：`{"ok":false,"error":{"code":"RATE_LIMITED","message":"尝试过于频繁，请稍后再试"}}`
 
 ---
@@ -319,7 +321,7 @@
 
 ### 配对码与设备管理
 
-全部需要 `Authorization: Bearer <panel-or-device-token>`（主令牌与已配对设备令牌均可调用；未认证或令牌已吊销返回 `401 UNAUTHORIZED`）。
+全部需要 `Authorization: Bearer <panel-or-device-token>`（主令牌与已配对设备令牌均可调用；未认证或令牌已吊销返回 `401 UNAUTHORIZED`）。设备令牌与主令牌在面板 API 权限等同，适合单主人多端自用场景。
 
 #### POST /api/pair/code
 
@@ -341,6 +343,8 @@
 按 `created_at` 倒序返回已配对设备列表（绝不返回 `token_hash`）。
 
     200 {"ok":true,"items":[{"id":"dev_0123456789abcdef","name":"iPad","created_at":1764899999000,"last_seen_at":1764900010000,"revoked_at":null,"active":true}]}
+
+`last_seen_at` 由设备令牌鉴权触发刷新，按 60 秒节流：60 秒内的重复请求不再写库，因此该字段实际精度为分钟级。格式不符（不是 `fh_dev_` 前缀加 64 个十六进制字符）的 Bearer 令牌一律按无效处理，不触库。
 
 #### DELETE /api/devices/{id}
 
@@ -370,6 +374,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-07 | 加固：`POST /api/pair/claim` 请求体非法统一返回 `400 VALIDATION` 且不计入限频；设备令牌格式预筛、`last_seen_at` 60 秒写节流；设备名清洗控制字符；`collector-token` 说明更正为 `ingest.collector_token_file` |
 | 2026-12-07 | 新增配对码登录与设备管理接口（`/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}`）；`require_token` 支持主令牌与设备令牌并存 |
 | 2026-12-04 | 新增 `/api/outbound`（Q2 出站审计）；`/api/settings` 支持 PUT 热生效；静默时段改为区间语义 |
 | 2026-12-03 | 新增 `/api/rules` CRUD、`/api/personas` 系列、`/api/settings` GET |
