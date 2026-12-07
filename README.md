@@ -125,9 +125,8 @@ cd web && npm ci && npm run build
 面板 REST 默认 `8080`，OneBot 反向 WS 默认 `6199`（路径 `/onebot/{small|big}`）。
 首次进入用 `config.toml` 里的 `server.token` 换会话。
 
-生产部署（systemd + nginx 反代 + 证书 + 缓存头）见 [docs/deployment.md](docs/deployment.md)，
-仓库里带了两份现成配置：`deploy/server-mobile/ultimate-calendar.service` 同款 unit 写法，
-以及 `deploy/nginx-flashhub.conf`（含 `/sw.js`、`manifest.webmanifest` 的 MIME 与不缓存头）。
+生产部署（systemd + nginx 反代 + 证书 + 缓存头）见 [docs/deployment.md](docs/deployment.md)（内含 systemd unit 示例），
+仓库内提供了现成 nginx 配置 [deploy/nginx-flashhub.conf](deploy/nginx-flashhub.conf)（含 `/sw.js`、`manifest.webmanifest` 的 MIME 与不缓存头）。
 
 ## 目录结构
 
@@ -139,7 +138,7 @@ FlashHub/
 │  ├─ cli/      运维命令（search / sources / enable / ignore）
 │  └─ desktop/  Tauri 壳：托盘、单实例、窗口记忆、自启
 ├─ web/         Vue 面板（桌面 + PWA 共用）
-├─ deploy/      systemd unit、nginx 配置
+├─ deploy/      nginx 配置（systemd unit 示例见 docs/deployment.md）
 ├─ design/      视觉令牌
 └─ docs/        架构、接口、部署、采集方案
 ```

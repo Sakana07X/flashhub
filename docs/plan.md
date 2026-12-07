@@ -96,16 +96,16 @@ pub trait Collector: Send + Sync {
 
 ## 5. 数据模型
 
-已建（migration 0001–0005）：
-`messages` `media` `message_media` `sources` `rules` `important` `pushes` `conversations` `collectors` `settings` + `messages_fts`(trigram)
+已建（`crates/core/migrations/` 当前实际包含 `0001_init`、`0002_sources`、`0006_persona`、`0007_outbound`、`0008_outbound_msg_id`）：
+- 基础与消息：`messages` `media` `message_media` `sources` `rules` `important` `pushes` `conversations` `collectors` `settings` + `messages_fts`（trigram）
+- 角色卡与出站审计：`personas` `persona_folders` `persona_bindings` `outbound`（含 `msg_id`）
 
 待建：
 
 | 表 | 阶段 | 用途 |
 |---|---|---|
-| `personas` `persona_folders` `persona_bindings` | P1 | 角色卡 |
-| `outbound` | Q2 | 发送队列与回执 |
-| `agents` | M6 | 会话状态、工具授权 |
+| `devices` | M8f | 配对码换取长期 token 与单设备吊销 |
+| `agents` | M6b | 会话状态与工具调用授权（按需引入） |
 
 ## 6. 接口契约
 
