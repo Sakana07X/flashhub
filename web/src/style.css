@@ -325,6 +325,24 @@ body {
   color: var(--fg);
 }
 
+.offline-banner {
+  background-color: var(--warn-bg);
+  box-shadow:
+    var(--lg-shadow),
+    inset 0 0 0 1px var(--warn-line);
+}
+
+.offline-retry-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+}
+
+.offline-retry-btn:focus-visible {
+  outline: 2px solid var(--warn);
+  outline-offset: 2px;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;

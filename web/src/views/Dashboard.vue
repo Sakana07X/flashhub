@@ -1,16 +1,34 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, fmtTime, type ImportantRow, type SourceRow, type StatusResp } from '../api'
 import CountUp from '../components/CountUp.vue'
+import {
+  isNetworkError,
+  loadOfflineSnapshot,
+  markOffline,
+  markOnline,
+  offlineState,
+  runWarmOfflineSync,
+} from '../offline'
 
 const st = ref<StatusResp | null>(null)
 const important = ref<ImportantRow[]>([])
 const pending = ref<SourceRow[]>([])
+const cachedPushCount = ref(0)
+const offlineMode = ref(false)
 const loading = ref(true)
 const err = ref('')
 
 const tiles = computed(() => {
+  if (offlineMode.value) {
+    return [
+      { label: '缓存重要', value: important.value.length, hint: '本地快照' },
+      { label: '缓存推送', value: cachedPushCount.value, hint: '本地快照' },
+      { label: '消息', value: 0, hint: '离线不可用' },
+      { label: '待确认', value: 0, hint: '离线不可用' },
+    ]
+  }
   const s = st.value
   return [
     { label: '消息', value: s?.messages ?? 0, hint: '已入库' },
@@ -35,16 +53,58 @@ const pipeline = computed(() => {
   ]
 })
 
+async function applyOfflineFallback() {
+  markOffline()
+  offlineMode.value = true
+  err.value = ''
+  st.value = null
+  pending.value = []
+  const snap = await loadOfflineSnapshot()
+  important.value = snap?.important ?? []
+  cachedPushCount.value = snap?.pushes.length ?? 0
+}
+
 async function load() {
   loading.value = true
   err.value = ''
+  if (offlineState.active) {
+    await applyOfflineFallback()
+    loading.value = false
+    return
+  }
+
   const [a, b, c] = await Promise.allSettled([api.status(), api.important(6), api.sources('pending')])
+  const netFailed =
+    (a.status === 'rejected' && isNetworkError(a.reason)) ||
+    (b.status === 'rejected' && isNetworkError(b.reason))
+
+  if (netFailed) {
+    await applyOfflineFallback()
+    loading.value = false
+    return
+  }
+
+  offlineMode.value = false
+  markOnline()
   if (a.status === 'fulfilled') st.value = a.value
   else err.value = a.reason?.message || '状态读取失败'
   if (b.status === 'fulfilled') important.value = b.value.items
   if (c.status === 'fulfilled') pending.value = c.value.items
   loading.value = false
+
+  if (a.status === 'fulfilled' || b.status === 'fulfilled') {
+    runWarmOfflineSync(() => Promise.allSettled([api.important(200), api.pushes(200)]))
+  }
 }
+
+watch(
+  () => offlineState.active,
+  (active, prev) => {
+    if (prev && !active) {
+      void load()
+    }
+  },
+)
 
 onMounted(load)
 </script>
@@ -55,7 +115,13 @@ onMounted(load)
       <div>
         <h1 class="text-xl font-semibold tracking-tight">看板</h1>
         <p class="text-[12px] muted">
-          {{ st ? `v${st.version} · ${st.llm?.enabled ? 'LLM 已启用' : 'LLM 未配置'}` : '读取中' }}
+          {{
+            offlineMode
+              ? `离线只读 · 已缓存 ${important.length} 条重要消息、${cachedPushCount} 条推送`
+              : st
+                ? `v${st.version} · ${st.llm?.enabled ? 'LLM 已启用' : 'LLM 未配置'}`
+                : '读取中'
+          }}
         </p>
       </div>
       <button class="btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
@@ -71,7 +137,7 @@ onMounted(load)
       </article>
     </section>
 
-    <section class="glass px-4 py-4">
+    <section v-if="pipeline.length" class="glass px-4 py-4">
       <h2 class="text-[13px] font-medium">处理管道</h2>
       <dl class="stagger mt-3 grid grid-cols-2 gap-x-6 gap-y-2 md:grid-cols-4">
         <div v-for="p in pipeline" :key="p.k" class="flex items-baseline justify-between gap-2">
@@ -87,7 +153,7 @@ onMounted(load)
         <RouterLink to="/inbox" class="text-[12px] muted">查看全部</RouterLink>
       </div>
       <p v-if="!important.length" class="glass px-4 py-6 text-center text-[13px] muted">
-        还没有判定为重要的消息
+        {{ offlineMode ? '本地暂无缓存的重要消息' : '还没有判定为重要的消息' }}
       </p>
       <div class="stagger space-y-2">
         <article v-for="m in important" :key="m.id" class="glass lift px-4 py-3">

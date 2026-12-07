@@ -1,3 +1,5 @@
+import { markOnline, saveImportantCache, savePushesCache } from './offline'
+
 const TOKEN_KEY = 'flashhub.token'
 export const UNAUTHORIZED_EVENT = 'flashhub:unauthorized'
 
@@ -252,8 +254,18 @@ export const api = {
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') qs.set(k, String(v))
     return req<{ items: MessageRow[]; next_before: number | null }>(`/api/messages?${qs}`)
   },
-  important: (limit = 50) => req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`),
-  pushes: (limit = 50) => req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`),
+  important: (limit = 50) =>
+    req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`).then((res) => {
+      markOnline()
+      void saveImportantCache(res.items)
+      return res
+    }),
+  pushes: (limit = 50) =>
+    req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`).then((res) => {
+      markOnline()
+      void savePushesCache(res.items)
+      return res
+    }),
   settings: () => req('/api/settings'),
   pushTest: (text = '') =>
     req<{ ok: boolean; id: number }>('/api/push/test', {

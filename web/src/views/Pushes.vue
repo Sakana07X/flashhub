@@ -1,9 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { api, fmtTime, type PushRow } from '../api'
+import {
+  isNetworkError,
+  loadOfflineSnapshot,
+  markOffline,
+  markOnline,
+  offlineState,
+} from '../offline'
 
 const items = ref<PushRow[]>([])
 const outs = ref<any[]>([])
+const offlineMode = ref(false)
 const loading = ref(true)
 const testing = ref(false)
 const testMsg = ref('')
@@ -27,10 +35,33 @@ function kindLabel(k: string) {
   return k
 }
 
+async function applyOfflineFallback() {
+  markOffline()
+  offlineMode.value = true
+  err.value = ''
+  outs.value = []
+  const snap = await loadOfflineSnapshot()
+  items.value = snap?.pushes ?? []
+}
+
 async function load() {
   loading.value = true
   err.value = ''
+  if (offlineState.active) {
+    await applyOfflineFallback()
+    loading.value = false
+    return
+  }
+
   const [a, b] = await Promise.allSettled([api.pushes(), api.outbound()])
+  if (a.status === 'rejected' && isNetworkError(a.reason)) {
+    await applyOfflineFallback()
+    loading.value = false
+    return
+  }
+
+  offlineMode.value = false
+  markOnline()
   if (a.status === 'fulfilled') {
     items.value = a.value.items
   } else {
@@ -43,6 +74,7 @@ async function load() {
 }
 
 async function sendTest() {
+  if (offlineMode.value || offlineState.active) return
   testing.value = true
   testMsg.value = ''
   try {
@@ -50,11 +82,25 @@ async function sendTest() {
     testMsg.value = '已入队 #' + r.id + '，5 秒后自动刷新结果'
     setTimeout(() => void load(), 5000)
   } catch (e: any) {
-    testMsg.value = e?.message || '测试推送失败'
+    if (isNetworkError(e)) {
+      await applyOfflineFallback()
+      testMsg.value = '当前处于离线状态，无法发送测试推送'
+    } else {
+      testMsg.value = e?.message || '测试推送失败'
+    }
   } finally {
     testing.value = false
   }
 }
+
+watch(
+  () => offlineState.active,
+  (active, prev) => {
+    if (prev && !active) {
+      void load()
+    }
+  },
+)
 
 onMounted(load)
 </script>
@@ -67,19 +113,28 @@ onMounted(load)
         <p class="text-[12px] muted">队列、发送记录与出站审计</p>
       </div>
       <div class="flex gap-2">
-        <button class="btn" :disabled="testing" @click="sendTest">
-          {{ testing ? '发送中…' : '发送测试推送' }}
+        <button class="btn" :disabled="testing || offlineMode || offlineState.active" @click="sendTest">
+          {{ offlineMode || offlineState.active ? '发送测试推送（离线不可用）' : testing ? '发送中…' : '发送测试推送' }}
         </button>
         <button class="btn" :disabled="loading" @click="load">刷新</button>
       </div>
     </header>
 
+    <p v-if="offlineMode" class="glass px-4 py-3 text-[13px]" style="color: var(--warn)">
+      当前离线，仅展示本地缓存的推送队列（共 {{ items.length }} 条）
+    </p>
     <p v-if="testMsg" class="glass px-4 py-3 text-[13px]">{{ testMsg }}</p>
     <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
 
     <div v-if="!items.length && !loading" class="glass px-6 py-12 text-center">
-      <p class="text-sm">还没有推送</p>
-      <p class="mt-2 text-[12px] muted">被判定为重要的消息会进入推送队列；也可以点右上角发一条测试推送自检链路。</p>
+      <p class="text-sm">{{ offlineMode ? '暂无本地缓存的推送记录' : '还没有推送' }}</p>
+      <p class="mt-2 text-[12px] muted">
+        {{
+          offlineMode
+            ? '恢复网络连接后会自动同步最近 200 条推送记录到本地。'
+            : '被判定为重要的消息会进入推送队列；也可以点右上角发一条测试推送自检链路。'
+        }}
+      </p>
     </div>
 
     <article v-for="p in items" :key="p.id" class="glass lift px-4 py-3">
@@ -96,7 +151,7 @@ onMounted(load)
 
     <h2 class="pt-3 text-[13px] font-medium">最近发送 · 出站审计</h2>
     <p v-if="!outs.length" class="glass px-4 py-6 text-center text-[12px] muted">
-      还没有主动发出过消息
+      {{ offlineMode ? '离线模式下暂不展示实时出站审计' : '还没有主动发出过消息' }}
     </p>
     <article v-for="o in outs" :key="o.id" class="glass lift px-4 py-3">
       <div class="flex items-center gap-2">

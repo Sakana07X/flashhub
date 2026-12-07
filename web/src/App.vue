@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
-import { Menu } from 'lucide-vue-next'
-import { setToken } from './api'
+import { Menu, RefreshCw, WifiOff } from 'lucide-vue-next'
+import { fmtTime, setToken } from './api'
 import { installViewTransitions, nav } from './nav'
+import { offlineState, retryReconnect } from './offline'
 import { cycleTheme, themeLabel } from './theme'
 import ThemeIcon from './components/ThemeIcon.vue'
 
@@ -38,6 +39,15 @@ watch(
 const DOCK = ['/dashboard', '/inbox', '/sources', '/pushes', '/settings']
 const dock = nav.filter((n) => DOCK.includes(n.to))
 const currentLabel = computed(() => nav.find((n) => n.to === route.path)?.label ?? 'FlashHub')
+const offlineBannerText = computed(() =>
+  offlineState.syncedAt
+    ? `离线 · 最后同步 ${fmtTime(offlineState.syncedAt)}`
+    : '离线 · 暂无本地缓存',
+)
+
+async function onRetryReconnect() {
+  await retryReconnect()
+}
 
 function logout() {
   setToken('')
@@ -102,6 +112,41 @@ function logout() {
         </header>
 
         <main class="min-w-0 flex-1 px-3 pt-3 pb-28 md:px-4 md:pt-4 md:pb-6 md:pr-6">
+          <section
+            v-if="offlineState.active"
+            class="glass offline-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <div class="flex min-w-0 flex-1 items-start gap-2.5">
+              <WifiOff class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--warn)" aria-hidden="true" />
+              <div class="min-w-0">
+                <p class="text-[13px] font-medium" style="color: var(--warn)">
+                  {{ offlineBannerText }}
+                </p>
+                <p v-if="offlineState.serverUrl" class="mt-0.5 truncate text-[12px] muted">
+                  服务器 {{ offlineState.serverUrl }}
+                </p>
+                <p v-if="offlineState.reconnectFailed" class="mt-0.5 text-[12px]" style="color: var(--danger)">
+                  仍无法连接服务器，请检查网络后重试
+                </p>
+              </div>
+            </div>
+            <button
+              class="btn offline-retry-btn shrink-0"
+              type="button"
+              :disabled="offlineState.reconnecting"
+              @click="onRetryReconnect"
+            >
+              <RefreshCw
+                class="h-4 w-4 shrink-0"
+                :class="{ 'animate-spin': offlineState.reconnecting }"
+                aria-hidden="true"
+              />
+              <span>{{ offlineState.reconnecting ? '连接中…' : '重试连接' }}</span>
+            </button>
+          </section>
           <RouterView />
         </main>
       </div>
