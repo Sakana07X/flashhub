@@ -7,7 +7,7 @@
 | `.github/workflows/ci.yml` | push main、PR、手动 | rustfmt、clippy（ubuntu + windows，`-D warnings`）、test（双平台）、web build（vue-tsc + vite，产物 `web-dist`）、cargo audit（仅提示，不阻塞） |
 | `.github/workflows/review.yml` | PR 打开/更新 | clippy、rustfmt、vue-tsc 结果转成行内注解，合并成一条可覆盖的 PR 评论 |
 | `.github/workflows/architecture.yml` | `crates/**`、`Cargo.toml`、`Cargo.lock` 变更、手动 | 用 `cargo-depgraph` + `dot` 重画 crate 依赖图，强制推送到 `arch-diagram` 分支（README 用 raw 链接引用），默认分支不受影响 |
-| `.github/workflows/release.yml` | push tag `v*`、手动 | Linux musl 包（server + cli + relay + web/dist + 配置样例 + nginx 示例，附 sha256）；Windows zip（三个二进制 + web/dist + Tauri NSIS 安装包，附 sha256）；tag 时自动建 Release |
+| `.github/workflows/release.yml` | push tag `v*`、手动 | Linux musl 包（server + cli + relay + web/dist + 配置样例 + nginx 示例，附 sha256）；Windows 服务端便携包 zip（server + cli + relay + web/dist + 配置样例，附 sha256）；Windows 桌面端 NSIS 安装包（配置签名密钥时附 `.sig` 与 `latest.json`）；tag 时自动建 Release，Release 说明顶部附产物对照表 |
 
 ## 本地复现
 
@@ -30,7 +30,13 @@ cd web && npm ci && npm run build
 git tag v0.1.1 && git push origin v0.1.1
 ```
 
-Release 附件：`flash-hub-<version>-linux-musl-x86_64.tar.gz`、`flash-hub-<version>-windows-x64.zip` 及对应 `.sha256`。
+Release 附件：
+
+- Linux 服务端：`flash-hub-<version>-linux-musl-x86_64.tar.gz` 及 `.sha256`。
+- Windows 服务端：`flash-hub-server-<version>-windows-x64.zip` 及 `.sha256`（服务端便携包，不含桌面端安装包）。
+- Windows 桌面端：`flashhub_<version>_x64-setup.exe`（NSIS 安装包）及签名文件 `.sig`、`latest.json`。
+
+两类 Windows 产物不要混用：`*_x64-setup.exe` 是桌面客户端，`flash-hub-server-*-windows-x64.zip` 是服务端便携包。
 
 ## 主分支保护（已启用 ruleset）
 

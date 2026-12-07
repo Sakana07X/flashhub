@@ -100,34 +100,35 @@ jobs:
         shell: pwsh
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { "dev-" + $env:GITHUB_SHA.Substring(0,7) }
-          $out = "flash-hub-$version-windows-x64"
+          $out = "flash-hub-server-$version-windows-x64"
           New-Item -ItemType Directory -Force -Path "dist/$out/web" | Out-Null
           Copy-Item target/release/flash-hub-server.exe, target/release/flash-hub-cli.exe, target/release/flash-hub-relay.exe "dist/$out/"
           Copy-Item -Recurse web/dist/* "dist/$out/web/"
           Copy-Item config.example.toml, LICENSE "dist/$out/"
-          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($setup) {
-            Copy-Item $setup.FullName "dist/$out/"
-            Copy-Item $setup.FullName "dist/"
-            $sig = Get-Item "$($setup.FullName).sig" -ErrorAction SilentlyContinue
-            if ($sig) {
-              Copy-Item $sig.FullName "dist/"
-              $latest = @{
-                version = $version
-                notes = "FlashHub $($env:GITHUB_REF_NAME) 桌面端更新"
-                pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-                platforms = @{
-                  "windows-x86_64" = @{
-                    signature = (Get-Content $sig.FullName -Raw).Trim()
-                    url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$($setup.Name)"
-                  }
-                }
-              }
-              $latest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/latest.json" -Encoding utf8NoBOM
-            }
-          }
           Compress-Archive -Path "dist/$out" -DestinationPath "dist/$out.zip" -Force
           (Get-FileHash "dist/$out.zip" -Algorithm SHA256).Hash.ToLower() + "  $out.zip" | Set-Content "dist/$out.zip.sha256"
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $setup) {
+            Write-Error "未找到 NSIS 安装包：target/release/bundle/nsis/*-setup.exe"
+            exit 1
+          }
+          Copy-Item $setup.FullName "dist/"
+          $sig = Get-Item "$($setup.FullName).sig" -ErrorAction SilentlyContinue
+          if ($sig) {
+            Copy-Item $sig.FullName "dist/"
+            $latest = @{
+              version = $version
+              notes = "FlashHub $($env:GITHUB_REF_NAME) 桌面端更新"
+              pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              platforms = @{
+                "windows-x86_64" = @{
+                  signature = (Get-Content $sig.FullName -Raw).Trim()
+                  url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$($setup.Name)"
+                }
+              }
+            }
+            $latest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/latest.json" -Encoding utf8NoBOM
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
@@ -153,3 +154,12 @@ jobs:
           files: artifacts/*
           generate_release_notes: true
           fail_on_unmatched_files: false
+          body: |
+            ## 下载说明
+
+            | 产物 | 用途 | 适用平台 |
+            | --- | --- | --- |
+            | `flashhub_*_x64-setup.exe` | **Windows 桌面客户端安装包**（安装即用，支持应用内更新） | Windows x64 桌面 |
+            | `flash-hub-server-*-windows-x64.zip` | **Windows 服务端便携包**（含 `flash-hub-server` / `cli` / `relay` 与 `web/`） | Windows x64 服务端 |
+            | `flash-hub-*-linux-musl-x86_64.tar.gz` | **Linux 服务端静态包**（含 `flash-hub-server` / `cli` / `relay` 与 `web/`） | Linux x86_64 服务端 |
+            | `*.sha256` / `*.sig` / `latest.json` | 完整性校验文件与桌面端更新签名清单 | 自动校验用 |
