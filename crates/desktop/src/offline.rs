@@ -53,16 +53,27 @@ fn error_chain_lowercase(err: &dyn Error) -> String {
     parts.join(" | ").to_ascii_lowercase()
 }
 
-fn translate_probe_error(err: &reqwest::Error) -> String {
-    if err.is_timeout() {
+fn classify_probe_error(is_timeout: bool, is_connect: bool, chain: &str, raw_err: &str) -> String {
+    if is_timeout {
         return "连接超时，请检查服务器地址或网络连通性".to_string();
     }
-    let chain = error_chain_lowercase(err);
+    if chain.contains("handshake eof")
+        || chain.contains("unexpected eof")
+        || chain.contains("connection reset")
+        || chain.contains("10054")
+        || chain.contains("broken pipe")
+        || chain.contains("强迫关闭")
+    {
+        return "TLS 握手被远端或中间网络重置，请检查域名/端口策略或代理设置，也可尝试直接连接"
+            .to_string();
+    }
     if chain.contains("certificate")
-        || chain.contains("tls")
-        || chain.contains("ssl")
         || chain.contains("unknown issuer")
+        || chain.contains("expired")
+        || chain.contains("not valid")
         || chain.contains("invalid peer")
+        || chain.contains("webpki")
+        || chain.contains("cert")
     {
         return "TLS 证书校验失败，请确认服务器 HTTPS 证书有效".to_string();
     }
@@ -76,10 +87,15 @@ fn translate_probe_error(err: &reqwest::Error) -> String {
     if chain.contains("refused") {
         return "连接被拒绝，请确认 FlashHub 服务端已启动且端口正确".to_string();
     }
-    if err.is_connect() {
+    if is_connect {
         return "无法连接到服务器，请检查地址、端口或防火墙设置".to_string();
     }
-    format!("请求服务端失败: {err}")
+    format!("请求服务端失败: {raw_err}")
+}
+
+fn translate_probe_error(err: &reqwest::Error) -> String {
+    let chain = error_chain_lowercase(err);
+    classify_probe_error(err.is_timeout(), err.is_connect(), &chain, &err.to_string())
 }
 
 /// 对输入地址做规范化并请求 `GET {url}/api/health`，解析服务元数据并翻译常见网络错误。
@@ -580,6 +596,77 @@ mod tests {
                     .join("flashhub")
                     .join("offline-cache.json")
             )
+        );
+    }
+
+    #[test]
+    fn classify_probe_error_distinguishes_handshake_reset_from_cert_failure() {
+        let reset_msg =
+            "TLS 握手被远端或中间网络重置，请检查域名/端口策略或代理设置，也可尝试直接连接";
+        let cert_msg = "TLS 证书校验失败，请确认服务器 HTTPS 证书有效";
+
+        for reset_chain in [
+            "error sending request | rustls tls handshake eof",
+            "unexpected eof while reading tls alert",
+            "connection reset by peer (os error 10054)",
+            "broken pipe during tls handshake",
+            "远程主机强迫关闭了一个现有的连接。 (os error 10054)",
+        ] {
+            let msg = classify_probe_error(false, true, reset_chain, reset_chain);
+            assert_eq!(msg, reset_msg, "chain={reset_chain}");
+            assert_ne!(msg, cert_msg, "handshake reset misclassified as cert error");
+        }
+
+        // 仅含宽泛 tls/ssl 字样但无真实证书错误关键字时，不应误判为证书校验失败
+        let generic_tls =
+            classify_probe_error(false, true, "tls connect error", "tls connect error");
+        assert_ne!(generic_tls, cert_msg);
+        assert_eq!(
+            generic_tls,
+            "无法连接到服务器，请检查地址、端口或防火墙设置"
+        );
+
+        for cert_chain in [
+            "invalid peer certificate: unknownissuer",
+            "certificate has expired",
+            "certificate not valid for name",
+            "webpki error: bad cert",
+            "unknown issuer",
+        ] {
+            let msg = classify_probe_error(false, true, cert_chain, cert_chain);
+            assert_eq!(msg, cert_msg, "chain={cert_chain}");
+        }
+
+        assert_eq!(
+            classify_probe_error(true, false, "timed out", "timed out"),
+            "连接超时，请检查服务器地址或网络连通性"
+        );
+        assert_eq!(
+            classify_probe_error(false, true, "failed to lookup address", "dns error"),
+            "域名解析失败，请检查服务器域名拼写"
+        );
+        assert_eq!(
+            classify_probe_error(false, true, "connection refused", "refused"),
+            "连接被拒绝，请确认 FlashHub 服务端已启动且端口正确"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_server_detail_classifies_immediate_tls_eof_as_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let res = probe_server_detail(&format!("https://{addr}"), Duration::from_secs(2)).await;
+        assert!(!res.ok);
+        let err = res.error.unwrap();
+        assert_eq!(
+            err,
+            "TLS 握手被远端或中间网络重置，请检查域名/端口策略或代理设置，也可尝试直接连接"
         );
     }
 }

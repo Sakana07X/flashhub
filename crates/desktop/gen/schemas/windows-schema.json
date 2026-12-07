@@ -213,6 +213,12 @@
           "markdownDescription": "允许读取当前配置的服务器地址"
         },
         {
+          "description": "允许读取桌面端更新状态与策略配置",
+          "type": "string",
+          "const": "allow-get-update-status",
+          "markdownDescription": "允许读取桌面端更新状态与策略配置"
+        },
+        {
           "description": "允许下载并安装桌面端更新",
           "type": "string",
           "const": "allow-install-update",
@@ -265,6 +271,12 @@
           "type": "string",
           "const": "allow-save-server-url",
           "markdownDescription": "允许保存并切换 FlashHub 服务器地址"
+        },
+        {
+          "description": "允许保存桌面端更新策略配置",
+          "type": "string",
+          "const": "allow-save-update-config",
+          "markdownDescription": "允许保存桌面端更新策略配置"
         },
         {
           "description": "允许启动内嵌 QQ Relay",

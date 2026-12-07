@@ -39,6 +39,8 @@ const REMOTE_DESKTOP_PERMISSIONS: &[&str] = &[
     "allow-open-server-setup",
     "allow-open-external-url",
     "allow-get-app-version",
+    "allow-get-update-status",
+    "allow-save-update-config",
     "allow-check-update",
     "allow-install-update",
     "allow-get-collectors-status",
@@ -329,6 +331,7 @@ fn main() {
         .plugin(tauri_plugin_process::init())
         .manage(RegisteredOrigins::default())
         .manage(CollectorManager::default())
+        .manage(updater::DesktopUpdateManager::default())
         .invoke_handler(tauri::generate_handler![
             save_offline_cache,
             load_offline_cache,
@@ -340,6 +343,8 @@ fn main() {
             open_server_setup,
             open_external_url,
             updater::get_app_version,
+            updater::get_update_status,
+            updater::save_update_config,
             updater::check_update,
             updater::install_update,
             collectors::get_collectors_status,
@@ -459,15 +464,8 @@ fn main() {
                         } else {
                             let _ = open_server_setup(handle.clone());
                         }
-                        let res = updater::check_update_inner(&handle).await;
-                        if res.available
-                            && let Some(ver) = res.version
-                            && let Some(tray) = handle.tray_by_id("main")
-                        {
-                            let _ = tray.set_tooltip(Some(&format!(
-                                "FlashHub 消息中枢（有新版本 v{ver}）"
-                            )));
-                        }
+                        let mgr = handle.state::<updater::DesktopUpdateManager>();
+                        let _ = updater::run_manual_check(&handle, &mgr).await;
                     });
                 }
                 "autostart" => {
@@ -535,17 +533,7 @@ fn main() {
             });
         }
 
-        let update_handle = app.handle().clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let res = updater::check_update_inner(&update_handle).await;
-            if res.available
-                && let Some(ver) = res.version
-                && let Some(tray) = update_handle.tray_by_id("main")
-            {
-                let _ = tray.set_tooltip(Some(&format!("FlashHub 消息中枢（有新版本 v{ver}）")));
-            }
-        });
+        updater::spawn_update_loop(app.handle().clone());
 
         Ok(())
     });

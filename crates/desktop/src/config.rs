@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 
 const PLACEHOLDER_HOST: &str = "flashhub.example.com";
 
+pub const DEFAULT_UPDATE_MODE: &str = "manual";
+pub const DEFAULT_UPDATE_INTERVAL_HOURS: u32 = 24;
+pub const MIN_UPDATE_INTERVAL_HOURS: u32 = 1;
+pub const MAX_UPDATE_INTERVAL_HOURS: u32 = 720;
+
 fn default_relay_listen() -> String {
     "127.0.0.1:6198".to_string()
 }
@@ -22,6 +27,14 @@ fn default_wx_bridge() -> String {
     "http://127.0.0.1:9000".to_string()
 }
 
+fn default_update_mode() -> String {
+    DEFAULT_UPDATE_MODE.to_string()
+}
+
+fn default_update_interval_hours() -> u32 {
+    DEFAULT_UPDATE_INTERVAL_HOURS
+}
+
 /// 桌面端总配置，全字段带 `#[serde(default)]`，完全兼容旧版 `{"server": "..."}`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopConfig {
@@ -31,6 +44,8 @@ pub struct DesktopConfig {
     pub relay: RelayUserConfig,
     #[serde(default)]
     pub wechat: WechatUserConfig,
+    #[serde(default)]
+    pub update: UpdateUserConfig,
 }
 
 /// 内嵌 QQ Relay 用户配置。
@@ -81,6 +96,41 @@ impl Default for WechatUserConfig {
     }
 }
 
+/// 桌面端更新策略配置（手动提示 / 周期自动更新）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateUserConfig {
+    #[serde(default = "default_update_mode")]
+    pub mode: String, // "manual" | "auto"
+    #[serde(default = "default_update_interval_hours")]
+    pub interval_hours: u32, // 1..=720, default 24
+}
+
+impl Default for UpdateUserConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_update_mode(),
+            interval_hours: default_update_interval_hours(),
+        }
+    }
+}
+
+/// 校验并规范化桌面端更新策略配置。
+pub fn validate_update_config(cfg: &UpdateUserConfig) -> Result<UpdateUserConfig, String> {
+    let mode = cfg.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "manual" | "auto") {
+        return Err("更新模式仅允许 manual（手动提示）或 auto（周期自动更新）".to_string());
+    }
+    if !(MIN_UPDATE_INTERVAL_HOURS..=MAX_UPDATE_INTERVAL_HOURS).contains(&cfg.interval_hours) {
+        return Err(format!(
+            "检查周期必须在 {MIN_UPDATE_INTERVAL_HOURS} 到 {MAX_UPDATE_INTERVAL_HOURS} 小时之间"
+        ));
+    }
+    Ok(UpdateUserConfig {
+        mode,
+        interval_hours: cfg.interval_hours,
+    })
+}
+
 /// 暴露给前端的脱敏 Relay 配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayPublicConfig {
@@ -100,9 +150,32 @@ pub struct DesktopPublicConfig {
     pub configured: bool,
     pub relay: RelayPublicConfig,
     pub wechat: WechatUserConfig,
+    pub update: UpdateUserConfig,
 }
 
 impl DesktopConfig {
+    /// 返回规范化后的更新策略配置，文件内存在非法字段时安全回落默认区间。
+    pub fn effective_update_config(&self) -> UpdateUserConfig {
+        validate_update_config(&self.update).unwrap_or_else(|_| {
+            let mode = match self.update.mode.trim().to_ascii_lowercase().as_str() {
+                "manual" => "manual".to_string(),
+                "auto" => "auto".to_string(),
+                _ => DEFAULT_UPDATE_MODE.to_string(),
+            };
+            let interval_hours = if (MIN_UPDATE_INTERVAL_HOURS..=MAX_UPDATE_INTERVAL_HOURS)
+                .contains(&self.update.interval_hours)
+            {
+                self.update.interval_hours
+            } else {
+                DEFAULT_UPDATE_INTERVAL_HOURS
+            };
+            UpdateUserConfig {
+                mode,
+                interval_hours,
+            }
+        })
+    }
+
     /// 判断是否已完成有效服务器配置（非空、合法 URL、且非示例占位域名）。
     pub fn is_server_configured(&self) -> bool {
         let Some(raw) = self.server.as_deref() else {
@@ -145,6 +218,7 @@ impl DesktopConfig {
                 upstream: self.relay.upstream.clone(),
             },
             wechat: self.wechat.clone(),
+            update: self.effective_update_config(),
         }
     }
 }
@@ -356,12 +430,18 @@ mod tests {
         assert_eq!(legacy.relay.listen, "127.0.0.1:6198");
         assert_eq!(legacy.relay.account, "small");
         assert_eq!(legacy.wechat.bridge_url, "http://127.0.0.1:9000");
+        assert_eq!(legacy.update.mode, DEFAULT_UPDATE_MODE);
+        assert_eq!(legacy.update.interval_hours, DEFAULT_UPDATE_INTERVAL_HOURS);
 
         let mut updated = legacy;
         updated.relay.enabled = true;
         updated.relay.auto_start = true;
         updated.relay.collector_token = "tok-123456".into();
         updated.wechat.enabled = true;
+        updated.update = UpdateUserConfig {
+            mode: "auto".into(),
+            interval_hours: 12,
+        };
 
         save_config(&path, &updated).unwrap();
         assert!(!temp_path_for(&path).exists());
@@ -371,6 +451,7 @@ mod tests {
         let public = reloaded.to_public();
         assert!(public.relay.has_collector_token);
         assert!(!public.relay.collector_token_masked.contains("123456"));
+        assert_eq!(public.update, updated.update);
         assert_eq!(mask_secret(""), "");
         assert_eq!(mask_secret("abcde"), "*****");
         assert_eq!(mask_secret("abcdef"), "******");
@@ -396,6 +477,79 @@ mod tests {
                 Some(OsString::from("/home")),
             ),
             Some(PathBuf::from("/xdg").join("flashhub").join("desktop.json"))
+        );
+    }
+
+    #[test]
+    fn validate_update_config_checks_mode_and_interval_bounds() {
+        assert_eq!(
+            validate_update_config(&UpdateUserConfig {
+                mode: "manual".into(),
+                interval_hours: 1,
+            })
+            .unwrap(),
+            UpdateUserConfig {
+                mode: "manual".into(),
+                interval_hours: 1,
+            }
+        );
+        assert_eq!(
+            validate_update_config(&UpdateUserConfig {
+                mode: " AUTO ".into(),
+                interval_hours: 720,
+            })
+            .unwrap(),
+            UpdateUserConfig {
+                mode: "auto".into(),
+                interval_hours: 720,
+            }
+        );
+
+        assert!(
+            validate_update_config(&UpdateUserConfig {
+                mode: "disabled".into(),
+                interval_hours: 24,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_update_config(&UpdateUserConfig {
+                mode: "".into(),
+                interval_hours: 24,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_update_config(&UpdateUserConfig {
+                mode: "manual".into(),
+                interval_hours: 0,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_update_config(&UpdateUserConfig {
+                mode: "auto".into(),
+                interval_hours: 721,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn to_public_normalizes_invalid_update_config_from_disk() {
+        let cfg = DesktopConfig {
+            update: UpdateUserConfig {
+                mode: "bogus".into(),
+                interval_hours: 0,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.to_public().update,
+            UpdateUserConfig {
+                mode: "manual".into(),
+                interval_hours: 24,
+            }
         );
     }
 }

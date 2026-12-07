@@ -29,6 +29,16 @@ description = "允许读取桌面端当前版本号"
 commands.allow = ["get_app_version"]
 
 [[permission]]
+identifier = "allow-get-update-status"
+description = "允许读取桌面端更新状态与策略配置"
+commands.allow = ["get_update_status"]
+
+[[permission]]
+identifier = "allow-save-update-config"
+description = "允许保存桌面端更新策略配置"
+commands.allow = ["save_update_config"]
+
+[[permission]]
 identifier = "allow-check-update"
 description = "允许检查桌面端应用更新"
 commands.allow = ["check_update"]

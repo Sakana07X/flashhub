@@ -28,6 +28,10 @@
   "wechat": {
     "enabled": false,
     "bridge_url": "http://127.0.0.1:9000"
+  },
+  "update": {
+    "mode": "manual",
+    "interval_hours": 24
   }
 }
 ```
@@ -39,6 +43,11 @@
 3. **已配置但服务器离线**：回落内置 `index.html?offline=1` 离线页，支持读取本地最近快照并在服务端恢复后一键重连至 `{server}/app/feed`。
 
 用户可通过引导页 `test_server_url` 校验服务端健康检查 JSON（返回 `version`、`llm_enabled`、`owner_configured` 与中文错误提示），通过 `save_server_url` 规范化并原子写入 `desktop.json` 后直接进入 `{server}/login`；也可随时从托盘菜单「切换服务器…」返回 `index.html?setup=1`。
+
+### 网络代理、原生证书库与 TLS 探测区分
+
+- 桌面端及工作区 `reqwest` 默认启用 `system-proxy` 与 `rustls-tls-native-roots`（同时保留 `rustls-tls` 内置 webpki 兜底），自动继承 Windows / macOS / Linux 系统代理与企业/本机根证书；
+- 健康探测错误翻译优先识别远端或中间网络导致的握手/连接重置（`handshake eof`、`unexpected eof`、`connection reset`、`10054`、`broken pipe`、`强迫关闭`），准确提示检查域名/端口策略或代理设置，避免被宽泛误判为「TLS 证书校验失败」。
 
 ## 本机采集中心（内嵌 QQ Relay + 微信预留槽）
 
@@ -55,8 +64,15 @@
 ## 原生自动更新（Tauri Updater + Minisign）
 
 - `crates/desktop/tauri.conf.json` 已开启 `bundle.createUpdaterArtifacts = true`，并配置 `plugins.updater` 的 Minisign 公钥与更新端点 `https://github.com/Sakana07X/flashhub/releases/latest/download/latest.json`（Windows 安装模式 `passive`）；
-- 启动后延迟 5 秒后台静默检查一次更新，若发现新版本仅更新托盘 tooltip 提示，不强制弹窗打断；
-- 前端通过受控命令 `get_app_version`、`check_update`、`install_update` 触发检查与安装，安装期间向前端推送 `updater-progress`（`{ downloaded, total }`）事件，完成后重启应用；
+- **更新策略配置（`desktop.json` 的 `update` 段）**：
+  - `mode`：`"manual"`（默认，手动提示）或 `"auto"`（周期自动更新）；
+  - `interval_hours`：检查周期（`1..=720` 小时，默认 `24`）；旧版无 `update` 字段的配置自动兼容回落为 `manual` + `24`。
+- **后台周期检查与通知**：
+  - 桌面端启动后延迟 8 秒执行首次检查，之后按 `interval_hours` 定时周期执行；用户通过 `save_update_config` 修改策略或周期后立即唤醒调度器生效；
+  - 发现新版本时统一更新托盘 tooltip 为 `FlashHub 消息中枢（发现新版本 v{ver}）`；
+  - `"manual"` 模式下通过 `desktop-update-available` 事件通知界面弹出提示横幅，绝不擅自下载重启；
+  - `"auto"` 模式下若当前版本未曾自动尝试失败，则自动下载（推送 `updater-progress` 事件）、验签安装并重启；若自动安装失败，回写 `state = "failed"` 与 `error` 并发出 `desktop-update-available` 供人工知情或手动重试，同一版本不重复死循环重试。
+- 前端通过受控命令 `get_app_version`、`get_update_status`、`save_update_config`、`check_update`、`install_update` 触发查询、配置与安装；
 - `.github/workflows/release.yml` 在 `windows` 构建中传入 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secrets：配置密钥时自动生成 `.sig` 与 `dist/latest.json` 并上传至 GitHub Release；未配置密钥的普通测试构建仍可正常产出 zip 与 NSIS 安装包。
 
 ## 为什么加载远程地址而不是只打包 dist
@@ -100,7 +116,9 @@
 | 命令 | 入参 | 返回值 | 说明 |
 | --- | --- | --- | --- |
 | `get_app_version` | 无 | `Promise<string>` | 返回当前桌面端版本号 |
-| `check_update` | 无 | `Promise<UpdateCheckResult>` | 检查 GitHub Release 更新，异常转为 `error` 字段而不崩溃 |
+| `get_update_status` | 无 | `Promise<DesktopUpdateStatus>` | 返回当前更新状态（`state`、`last_checked_at`、策略 `mode` / `interval_hours`、新版本元信息与错误） |
+| `save_update_config` | `{ config: { mode, interval_hours } }` | `Promise<DesktopUpdateStatus>` | 校验 `manual`/`auto` 与 `1..=720` 周期，原子写入 `desktop.json` 并立即唤醒调度器 |
+| `check_update` | 无 | `Promise<DesktopUpdateStatus>` | 手动检查 GitHub Release 更新，更新缓存态并在 `manual` 发现新版时更新托盘与发送事件 |
 | `install_update` | 无 | `Promise<void>` | 下载校验并安装更新，推送 `updater-progress` 事件后重启 |
 
 ### 本机采集中心

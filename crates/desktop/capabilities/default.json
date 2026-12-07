@@ -17,6 +17,8 @@
     "allow-open-server-setup",
     "allow-open-external-url",
     "allow-get-app-version",
+    "allow-get-update-status",
+    "allow-save-update-config",
     "allow-check-update",
     "allow-install-update",
     "allow-get-collectors-status",
