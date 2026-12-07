@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { api, fmtTime, type PushRow } from '../api'
 import {
   isNetworkError,
@@ -8,6 +9,9 @@ import {
   markOnline,
   offlineState,
 } from '../offline'
+
+const route = useRoute()
+const isAdmin = computed(() => route.meta.area === 'admin')
 
 const items = ref<PushRow[]>([])
 const outs = ref<any[]>([])
@@ -53,22 +57,38 @@ async function load() {
     return
   }
 
-  const [a, b] = await Promise.allSettled([api.pushes(), api.outbound()])
-  if (a.status === 'rejected' && isNetworkError(a.reason)) {
-    await applyOfflineFallback()
-    loading.value = false
-    return
-  }
+  if (isAdmin.value) {
+    const [a, b] = await Promise.allSettled([api.pushes(), api.outbound()])
+    if (a.status === 'rejected' && isNetworkError(a.reason)) {
+      await applyOfflineFallback()
+      loading.value = false
+      return
+    }
 
-  offlineMode.value = false
-  markOnline()
-  if (a.status === 'fulfilled') {
-    items.value = a.value.items
+    offlineMode.value = false
+    markOnline()
+    if (a.status === 'fulfilled') {
+      items.value = a.value.items
+    } else {
+      err.value = (a.reason as any)?.message || '推送列表加载失败'
+    }
+    if (b.status === 'fulfilled') {
+      outs.value = (b.value as any).items ?? []
+    }
   } else {
-    err.value = (a.reason as any)?.message || '推送列表加载失败'
-  }
-  if (b.status === 'fulfilled') {
-    outs.value = (b.value as any).items ?? []
+    outs.value = []
+    try {
+      const a = await api.pushes()
+      offlineMode.value = false
+      markOnline()
+      items.value = a.items
+    } catch (e: any) {
+      if (isNetworkError(e)) {
+        await applyOfflineFallback()
+      } else {
+        err.value = e?.message || '推送列表加载失败'
+      }
+    }
   }
   loading.value = false
 }
@@ -102,6 +122,10 @@ watch(
   },
 )
 
+watch(isAdmin, () => {
+  void load()
+})
+
 onMounted(load)
 </script>
 
@@ -109,14 +133,21 @@ onMounted(load)
   <div class="mx-auto max-w-3xl space-y-3 stagger">
     <header class="flex items-end justify-between gap-3">
       <div>
-        <h1 class="text-xl font-semibold tracking-tight">推送</h1>
-        <p class="text-[12px] muted">队列、发送记录与出站审计</p>
+        <h1 class="text-xl font-semibold tracking-tight">{{ isAdmin ? '推送管理' : '推送记录' }}</h1>
+        <p class="text-[12px] muted">
+          {{ isAdmin ? '队列、发送记录与出站审计' : '重要消息触达记录' }}
+        </p>
       </div>
       <div class="flex gap-2">
-        <button class="btn" :disabled="testing || offlineMode || offlineState.active" @click="sendTest">
+        <button
+          v-if="isAdmin"
+          class="btn min-h-[44px]"
+          :disabled="testing || offlineMode || offlineState.active"
+          @click="sendTest"
+        >
           {{ offlineMode || offlineState.active ? '发送测试推送（离线不可用）' : testing ? '发送中…' : '发送测试推送' }}
         </button>
-        <button class="btn" :disabled="loading" @click="load">刷新</button>
+        <button class="btn min-h-[44px]" :disabled="loading" @click="load">刷新</button>
       </div>
     </header>
 
@@ -132,7 +163,9 @@ onMounted(load)
         {{
           offlineMode
             ? '恢复网络连接后会自动同步最近 200 条推送记录到本地。'
-            : '被判定为重要的消息会进入推送队列；也可以点右上角发一条测试推送自检链路。'
+            : isAdmin
+              ? '被判定为重要的消息会进入推送队列；也可以点右上角发一条测试推送自检链路。'
+              : '被判定为重要的消息触发推送后，会在这里保留触达记录。'
         }}
       </p>
     </div>
@@ -149,20 +182,22 @@ onMounted(load)
       <p v-if="p.retry" class="mt-1 text-[11px]" style="color: var(--warn)">重试 {{ p.retry }} 次</p>
     </article>
 
-    <h2 class="pt-3 text-[13px] font-medium">最近发送 · 出站审计</h2>
-    <p v-if="!outs.length" class="glass px-4 py-6 text-center text-[12px] muted">
-      {{ offlineMode ? '离线模式下暂不展示实时出站审计' : '还没有主动发出过消息' }}
-    </p>
-    <article v-for="o in outs" :key="o.id" class="glass lift px-4 py-3">
-      <div class="flex items-center gap-2">
-        <span :class="statusClass(o.status)">{{ o.status === 'sent' ? '已送达' : '失败' }}</span>
-        <span class="badge">{{ kindLabel(o.kind) }}</span>
-        <span class="text-[11px] muted">{{ o.target }}</span>
-        <span v-if="o.msg_id" class="text-[11px] muted">#{{ o.msg_id }}</span>
-        <span class="ml-auto text-[11px] muted">{{ fmtTime(o.created_at) }}</span>
-      </div>
-      <p class="mt-2 text-[13px] leading-6 whitespace-pre-wrap">{{ o.text }}</p>
-      <p v-if="o.error" class="mt-1 text-[11px]" style="color: var(--danger)">{{ o.error }}</p>
-    </article>
+    <template v-if="isAdmin">
+      <h2 class="pt-3 text-[13px] font-medium">最近发送 · 出站审计</h2>
+      <p v-if="!outs.length" class="glass px-4 py-6 text-center text-[12px] muted">
+        {{ offlineMode ? '离线模式下暂不展示实时出站审计' : '还没有主动发出过消息' }}
+      </p>
+      <article v-for="o in outs" :key="o.id" class="glass lift px-4 py-3">
+        <div class="flex items-center gap-2">
+          <span :class="statusClass(o.status)">{{ o.status === 'sent' ? '已送达' : '失败' }}</span>
+          <span class="badge">{{ kindLabel(o.kind) }}</span>
+          <span class="text-[11px] muted">{{ o.target }}</span>
+          <span v-if="o.msg_id" class="text-[11px] muted">#{{ o.msg_id }}</span>
+          <span class="ml-auto text-[11px] muted">{{ fmtTime(o.created_at) }}</span>
+        </div>
+        <p class="mt-2 text-[13px] leading-6 whitespace-pre-wrap">{{ o.text }}</p>
+        <p v-if="o.error" class="mt-1 text-[11px]" style="color: var(--danger)">{{ o.error }}</p>
+      </article>
+    </template>
   </div>
 </template>

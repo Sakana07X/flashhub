@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { KeyRound, Smartphone } from 'lucide-vue-next'
+import { KeyRound, Server, Smartphone } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { api, setToken } from '../api'
+import { isTauriEnv, openServerSetup } from '../desktop'
 import { setTheme, themeState as theme, type Theme } from '../theme'
 
 type LoginMode = 'pair' | 'token'
 
 const router = useRouter()
+const tauriDesktop = isTauriEnv()
 const mode = ref<LoginMode>('pair')
 const pairTabEl = ref<HTMLButtonElement | null>(null)
 const tokenTabEl = ref<HTMLButtonElement | null>(null)
@@ -73,7 +75,7 @@ async function submitPair() {
   try {
     const res = await api.claimPairCode(code, deviceName.value.trim() || undefined)
     setToken(res.token)
-    router.push('/dashboard')
+    router.push('/app/feed')
   } catch (e: any) {
     err.value = e?.message || '配对失败，请检查配对码'
   } finally {
@@ -92,7 +94,7 @@ async function submitToken() {
   setToken(t)
   try {
     await api.status()
-    router.push('/inbox')
+    router.push('/app/feed')
   } catch (e: any) {
     setToken('')
     err.value = e?.message || '登录失败'
@@ -182,7 +184,7 @@ async function submitToken() {
           <div>
             <label class="block text-[12px] font-medium dim" for="pair-code">6 位配对码</label>
             <p id="pair-code-hint" class="mt-0.5 text-[11px] muted">
-              在已登录设备的「设置 → 设备与配对」生成一次性配对码
+              在已登录设备的「管理后台 → 设置 → 设备与配对」生成一次性配对码
             </p>
             <input
               id="pair-code"
@@ -253,6 +255,17 @@ async function submitToken() {
           令牌位于服务器 <code class="font-mono">/etc/flashhub/config.toml</code> 的
           <code class="font-mono">server.token</code>。
         </p>
+      </div>
+
+      <div v-if="tauriDesktop" class="mt-5 border-t border-[var(--line)] pt-3 text-center">
+        <button
+          type="button"
+          class="inline-flex min-h-[36px] items-center gap-1.5 text-[12px] muted hover:text-[var(--fg)]"
+          @click="openServerSetup"
+        >
+          <Server class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>切换服务器</span>
+        </button>
       </div>
     </div>
   </div>

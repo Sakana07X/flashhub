@@ -1,30 +1,73 @@
 import { nextTick } from 'vue'
 import type { Component } from 'vue'
 import type { Router } from 'vue-router'
-import { BellRing, Bot, Filter, LayoutDashboard, MessagesSquare, Rss, Settings } from 'lucide-vue-next'
+import {
+  BellRing,
+  Bot,
+  Cpu,
+  Filter,
+  Layers,
+  LayoutDashboard,
+  MessagesSquare,
+  Rss,
+  Settings,
+  User,
+} from 'lucide-vue-next'
+import { isTauriEnv } from './desktop'
+
+export type NavArea = 'app' | 'admin'
 
 export interface NavItem {
   to: string
   label: string
   /** 图标组件本身，渲染端用 <component :is> 挂上，尺寸与颜色交给 class/currentColor */
   icon: Component
+  desktopOnly?: boolean
 }
 
-export const nav: NavItem[] = [
-  { to: '/dashboard', label: '看板', icon: LayoutDashboard },
-  { to: '/inbox', label: '消息', icon: MessagesSquare },
-  { to: '/sources', label: '来源', icon: Rss },
-  { to: '/personas', label: '角色', icon: Bot },
-  { to: '/rules', label: '规则', icon: Filter },
-  { to: '/pushes', label: '推送', icon: BellRing },
-  { to: '/settings', label: '设置', icon: Settings },
+const APP_NAV_ALL: NavItem[] = [
+  { to: '/app/feed', label: '分类', icon: Layers },
+  { to: '/app/messages', label: '消息', icon: MessagesSquare },
+  { to: '/app/pushes', label: '推送', icon: BellRing },
+  { to: '/app/collectors', label: '采集', icon: Cpu, desktopOnly: true },
+  { to: '/app/me', label: '我的', icon: User },
 ]
 
-export function navIndex(path: string): number {
-  return nav.findIndex((n) => n.to === path)
+export const adminNav: NavItem[] = [
+  { to: '/admin/overview', label: '概览', icon: LayoutDashboard },
+  { to: '/admin/sources', label: '来源', icon: Rss },
+  { to: '/admin/rules', label: '规则', icon: Filter },
+  { to: '/admin/personas', label: '角色', icon: Bot },
+  { to: '/admin/pushes', label: '推送', icon: BellRing },
+  { to: '/admin/settings', label: '设置', icon: Settings },
+]
+
+export function getAppNav(): NavItem[] {
+  const tauri = isTauriEnv()
+  return APP_NAV_ALL.filter((item) => !item.desktopOnly || tauri)
+}
+
+export const appDockNav: NavItem[] = APP_NAV_ALL.filter((item) => !item.desktopOnly)
+
+export function getNavForArea(area: NavArea): NavItem[] {
+  return area === 'admin' ? adminNav : getAppNav()
+}
+
+export function findNavLabel(path: string): string {
+  const found =
+    APP_NAV_ALL.find((n) => n.to === path) ?? adminNav.find((n) => n.to === path)
+  return found?.label ?? 'FlashHub'
+}
+
+function navIndex(path: string): number {
+  const list = path.startsWith('/admin') ? adminNav : getAppNav()
+  return list.findIndex((n) => n.to === path)
 }
 
 function direction(from: string, to: string): 'forward' | 'back' {
+  const fromAdmin = from.startsWith('/admin')
+  const toAdmin = to.startsWith('/admin')
+  if (fromAdmin !== toAdmin) return toAdmin ? 'forward' : 'back'
   const a = navIndex(from)
   const b = navIndex(to)
   if (a < 0 || b < 0) return 'forward'
@@ -50,7 +93,8 @@ export function installViewTransitions(router: Router) {
   if (!window.matchMedia('(min-width: 768px)').matches) return
   installed = true
 
-  const wrap = <T extends (...args: any[]) => any>(fn: T) =>
+  const wrap =
+    <T extends (...args: any[]) => any>(fn: T) =>
     (...args: Parameters<T>) => {
       const from = router.currentRoute.value.path
       let result: unknown
@@ -59,10 +103,8 @@ export function installViewTransitions(router: Router) {
         document.documentElement.dataset.nav = direction(from, router.currentRoute.value.path)
         await nextTick()
       })
-      // 不等 finished：一旦某次过渡没收敛，router 会一直挂在 await 上，
-  // 屏幕上的过渡层也会留在原地吃掉滚动手势。
-  transition.finished.catch(() => {})
-  return result
+      transition.finished.catch(() => {})
+      return result
     }
 
   router.push = wrap(router.push.bind(router)) as typeof router.push

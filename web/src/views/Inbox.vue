@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import { api, fmtTime, type ImportantRow, type MessageRow, type SourceRow } from '../api'
 import {
   isNetworkError,
@@ -148,7 +149,11 @@ function onSearch() {
       <div v-if="!items.length && !loading" class="glass px-6 py-12 text-center">
         <p class="text-sm">还没有消息</p>
         <p class="mt-2 text-[12px] muted">
-          在「来源」里启用群后，采集端上报的消息才会入库。
+          在
+          <RouterLink to="/admin/sources" class="underline underline-offset-2">
+            管理后台 → 来源
+          </RouterLink>
+          里启用群后，采集端上报的消息才会入库。
         </p>
       </div>
 

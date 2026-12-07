@@ -67,6 +67,17 @@ async function reqPublic<T = any>(path: string, init: RequestInit = {}): Promise
   return parseJsonOrThrow<T>(res)
 }
 
+export interface CollectorRow {
+  id: number
+  name: string
+  platform: string
+  version: string | null
+  status: string
+  online: boolean
+  last_seen: number
+  meta: Record<string, any> | null
+}
+
 export interface StatusResp {
   ok: boolean
   version: string
@@ -79,6 +90,7 @@ export interface StatusResp {
   llm?: { enabled: boolean; judged: number; important: number; failed: number }
   rules?: number
   onebot?: Record<string, string>
+  collectors?: CollectorRow[]
 }
 
 export interface Dialog {
@@ -133,6 +145,7 @@ export interface SettingsPatch {
   llm_text_model?: string
   llm_vision_model?: string
   llm_api_key?: string
+  llm_categories?: string[]
   push_max_per_minute?: number
   push_quiet_hours?: string[]
   push_important_threshold?: number
@@ -189,12 +202,39 @@ export interface ImportantRow {
   action: string | null
   deadline: string | null
   notified: boolean
+  handled?: boolean
+  handled_at?: number | null
   created_at: number
   text: string
   group_id: string
   group_name: string | null
   sender_name: string | null
   ts: number
+}
+
+export interface ImportantCounts {
+  total: number
+  unhandled: number
+  with_deadline: number
+  by_category: Record<string, number>
+}
+
+export interface ImportantQuery {
+  category?: string
+  source?: string
+  q?: string
+  handled?: '0' | '1' | 'all'
+  has_deadline?: boolean
+  before?: number
+  limit?: number
+}
+
+export interface ImportantListResp {
+  ok?: boolean
+  items: ImportantRow[]
+  next_before: number | null
+  categories?: string[]
+  counts?: ImportantCounts
 }
 
 export interface PushRow {
@@ -232,7 +272,8 @@ export interface DeviceRow {
 }
 
 export const api = {
-  status: () => req('/api/status'),
+  status: () => req<StatusResp>('/api/status'),
+  collectors: () => req<{ ok: boolean; items: CollectorRow[] }>('/api/collectors'),
   createPairCode: (name?: string) =>
     req<PairCodeResp>('/api/pair/code', {
       method: 'POST',
@@ -254,12 +295,33 @@ export const api = {
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') qs.set(k, String(v))
     return req<{ items: MessageRow[]; next_before: number | null }>(`/api/messages?${qs}`)
   },
-  important: (limit = 50) =>
-    req<{ items: ImportantRow[] }>(`/api/important?limit=${limit}`).then((res) => {
+  important: (params: number | ImportantQuery = 50) => {
+    const query: ImportantQuery = typeof params === 'number' ? { limit: params } : params
+    const qs = new URLSearchParams()
+    if (query.category) qs.set('category', query.category)
+    if (query.source) qs.set('source', query.source)
+    if (query.q) qs.set('q', query.q)
+    if (query.handled) qs.set('handled', query.handled)
+    if (query.has_deadline) qs.set('has_deadline', 'true')
+    if (query.before !== undefined) qs.set('before', String(query.before))
+    if (query.limit !== undefined) qs.set('limit', String(query.limit))
+    const suffix = qs.toString()
+    return req<ImportantListResp>(`/api/important${suffix ? `?${suffix}` : ''}`).then((res) => {
       markOnline()
-      void saveImportantCache(res.items)
+      if (Array.isArray(res.items) && res.items.length > 0) {
+        void saveImportantCache(res.items)
+      }
       return res
-    }),
+    })
+  },
+  setImportantHandled: (id: number, handled: boolean) =>
+    req<{ ok: boolean; id: number; handled: boolean; handled_at: number | null }>(
+      `/api/important/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ handled }),
+      },
+    ),
   pushes: (limit = 50) =>
     req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`).then((res) => {
       markOnline()

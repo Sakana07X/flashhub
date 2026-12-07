@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { api, fmtTime, type ImportantRow, type SourceRow, type StatusResp } from '../api'
+import { Radio } from 'lucide-vue-next'
+import {
+  api,
+  fmtTime,
+  type CollectorRow,
+  type ImportantRow,
+  type SourceRow,
+  type StatusResp,
+} from '../api'
 import CountUp from '../components/CountUp.vue'
 import {
   isNetworkError,
@@ -13,6 +21,7 @@ import {
 } from '../offline'
 
 const st = ref<StatusResp | null>(null)
+const collectors = ref<CollectorRow[]>([])
 const important = ref<ImportantRow[]>([])
 const pending = ref<SourceRow[]>([])
 const cachedPushCount = ref(0)
@@ -58,6 +67,7 @@ async function applyOfflineFallback() {
   offlineMode.value = true
   err.value = ''
   st.value = null
+  collectors.value = []
   pending.value = []
   const snap = await loadOfflineSnapshot()
   important.value = snap?.important ?? []
@@ -73,7 +83,12 @@ async function load() {
     return
   }
 
-  const [a, b, c] = await Promise.allSettled([api.status(), api.important(6), api.sources('pending')])
+  const [a, b, c, d] = await Promise.allSettled([
+    api.status(),
+    api.important(6),
+    api.sources('pending'),
+    api.collectors(),
+  ])
   const netFailed =
     (a.status === 'rejected' && isNetworkError(a.reason)) ||
     (b.status === 'rejected' && isNetworkError(b.reason))
@@ -86,8 +101,15 @@ async function load() {
 
   offlineMode.value = false
   markOnline()
-  if (a.status === 'fulfilled') st.value = a.value
-  else err.value = a.reason?.message || '状态读取失败'
+  if (a.status === 'fulfilled') {
+    st.value = a.value
+    collectors.value = a.value.collectors ?? []
+  } else {
+    err.value = a.reason?.message || '状态读取失败'
+  }
+  if (d.status === 'fulfilled' && Array.isArray(d.value.items) && d.value.items.length > 0) {
+    collectors.value = d.value.items
+  }
   if (b.status === 'fulfilled') important.value = b.value.items
   if (c.status === 'fulfilled') pending.value = c.value.items
   loading.value = false
@@ -113,7 +135,7 @@ onMounted(load)
   <div class="mx-auto max-w-4xl space-y-4">
     <header class="flex items-end justify-between gap-3">
       <div>
-        <h1 class="text-xl font-semibold tracking-tight">看板</h1>
+        <h1 class="text-xl font-semibold tracking-tight">概览</h1>
         <p class="text-[12px] muted">
           {{
             offlineMode
@@ -147,10 +169,55 @@ onMounted(load)
       </dl>
     </section>
 
+    <section v-if="!offlineMode" class="glass space-y-3 px-4 py-4">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <Radio class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+          <h2 class="text-[13px] font-medium">采集端心跳状态</h2>
+        </div>
+        <span class="text-[11px] muted">
+          在线 {{ collectors.filter((c) => c.online).length }} / {{ collectors.length }}
+        </span>
+      </div>
+      <p v-if="!collectors.length" class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-4 py-5 text-center text-[12px] muted">
+        尚未收到采集端心跳上报
+      </p>
+      <ul v-else class="grid gap-2.5 sm:grid-cols-2">
+        <li
+          v-for="c in collectors"
+          :key="c.id"
+          class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-3"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              class="inline-block h-2 w-2 shrink-0 rounded-full"
+              :style="{ background: c.online ? 'var(--ok)' : 'var(--danger)' }"
+              aria-hidden="true"
+            />
+            <span class="truncate text-[13px] font-medium">{{ c.name }}</span>
+            <span class="badge">{{ c.platform === 'qq' ? 'QQ' : c.platform === 'wechat' ? '微信' : c.platform }}</span>
+            <span v-if="c.version" class="badge font-mono">v{{ c.version }}</span>
+            <span class="ml-auto" :class="c.online ? 'badge badge-ok' : 'badge badge-danger'">
+              {{ c.online ? '在线' : '离线' }}
+            </span>
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] muted">
+            <span>最后心跳：{{ c.last_seen ? fmtTime(c.last_seen) : '未知' }}</span>
+            <span v-if="c.meta && typeof c.meta.pending === 'number'">
+              待发 {{ c.meta.pending }}
+            </span>
+            <span v-if="c.meta && typeof c.meta.forwarded === 'number'">
+              已转发 {{ c.meta.forwarded }}
+            </span>
+          </div>
+        </li>
+      </ul>
+    </section>
+
     <section class="space-y-2">
       <div class="flex items-center justify-between px-1">
         <h2 class="text-[12px] font-medium">最近重要</h2>
-        <RouterLink to="/inbox" class="text-[12px] muted">查看全部</RouterLink>
+        <RouterLink to="/app/feed" class="text-[12px] muted">查看全部</RouterLink>
       </div>
       <p v-if="!important.length" class="glass px-4 py-6 text-center text-[13px] muted">
         {{ offlineMode ? '本地暂无缓存的重要消息' : '还没有判定为重要的消息' }}
@@ -173,7 +240,7 @@ onMounted(load)
         <h2 class="text-[12px] font-medium" style="color: var(--warn)">
           待确认来源 · {{ pending.length }}
         </h2>
-        <RouterLink to="/sources" class="text-[12px] muted">去处理</RouterLink>
+        <RouterLink to="/admin/sources" class="text-[12px] muted">去处理</RouterLink>
       </div>
       <div class="stagger space-y-2">
         <article v-for="s in pending.slice(0, 4)" :key="s.id" class="glass lift px-4 py-3">

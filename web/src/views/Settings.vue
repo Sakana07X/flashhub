@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
-import { Check, Copy, Monitor, Moon, RefreshCw, Smartphone, Sun, Trash2 } from 'lucide-vue-next'
+import { Check, Copy, Monitor, Moon, Plus, RefreshCw, RotateCcw, Smartphone, Sun, Trash2, X } from 'lucide-vue-next'
 import { api, fmtTime, type DeviceRow, type PairCodeResp, type SettingsPatch } from '../api'
 import { setTheme, themeState as theme, type Theme } from '../theme'
+
+const DEFAULT_CATEGORIES = ['通知', '作业', '考试', '活动', '其他']
 
 const loading = ref(true)
 const saving = ref(false)
@@ -24,6 +26,51 @@ const form = ref({
   filter_min_length: 4,
   keywordsText: '',
 })
+
+const categories = ref<string[]>([...DEFAULT_CATEGORIES])
+const newCategory = ref('')
+const savingCategories = ref(false)
+
+function addCategories() {
+  const parts = newCategory.value
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!parts.length) return
+  const next = [...categories.value]
+  for (const p of parts) {
+    if (!next.includes(p)) next.push(p)
+  }
+  categories.value = next
+  newCategory.value = ''
+}
+
+function removeCategory(cat: string) {
+  if (categories.value.length <= 1) return
+  categories.value = categories.value.filter((c) => c !== cat)
+}
+
+function resetDefaultCategories() {
+  categories.value = [...DEFAULT_CATEGORIES]
+}
+
+async function saveCategoriesOnly() {
+  if (!categories.value.length) return
+  savingCategories.value = true
+  err.value = ''
+  msg.value = ''
+  warn.value = ''
+  try {
+    const r: any = await api.saveSettings({ llm_categories: categories.value })
+    editable.value = r.editable || editable.value
+    msg.value = '信息分类维度已保存并即时生效'
+    if (r.warning) warn.value = r.warning
+  } catch (e: any) {
+    err.value = e?.message || '保存分类维度失败'
+  } finally {
+    savingCategories.value = false
+  }
+}
 
 const appearances: { value: Theme; label: string; icon: Component }[] = [
   { value: 'system', label: '跟随系统', icon: Monitor },
@@ -52,6 +99,11 @@ async function load() {
     form.value.push_important_threshold = d.push?.important_threshold ?? 0.6
     form.value.filter_min_length = d.filter?.min_length ?? 4
     form.value.keywordsText = (d.filter?.keywords || []).join(', ')
+    if (Array.isArray(d.categories) && d.categories.length > 0) {
+      categories.value = d.categories.filter((c: unknown): c is string => typeof c === 'string' && c.trim().length > 0)
+    } else {
+      categories.value = [...DEFAULT_CATEGORIES]
+    }
   } catch (e: any) {
     err.value = e?.message || '加载失败'
   } finally {
@@ -80,6 +132,7 @@ async function save() {
         .split(/[,，\n]/)
         .map((s) => s.trim())
         .filter(Boolean),
+      llm_categories: categories.value.length ? categories.value : [...DEFAULT_CATEGORIES],
     }
     if (form.value.owner_qq.trim()) body.owner_qq = form.value.owner_qq.trim()
     if (form.value.llm_api_key.trim()) body.llm_api_key = form.value.llm_api_key.trim()
@@ -434,6 +487,69 @@ onUnmounted(() => {
     <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
 
     <template v-else>
+      <section class="glass space-y-3 px-4 py-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-[13px] font-medium">信息分类维度</h2>
+            <p class="mt-0.5 text-[11px] muted">
+              定义 LLM 归类与阅读端分类信息流的标签集合，保存后即时生效
+            </p>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              class="btn min-h-[38px]"
+              @click="resetDefaultCategories"
+            >
+              <RotateCcw class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>恢复默认 5 类</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary min-h-[38px]"
+              :disabled="savingCategories || !categories.length"
+              @click="saveCategoriesOnly"
+            >
+              {{ savingCategories ? '保存中…' : '保存分类' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-2" role="list" aria-label="当前分类标签">
+          <span
+            v-for="cat in categories"
+            :key="cat"
+            role="listitem"
+            class="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-[var(--line-strong)] bg-[var(--field-bg)] py-1 pr-1.5 pl-3 text-[12.5px]"
+          >
+            <span>{{ cat }}</span>
+            <button
+              type="button"
+              class="inline-flex h-6 w-6 items-center justify-center rounded-full hover:bg-[var(--glass-bg-hover)] disabled:opacity-35"
+              :disabled="categories.length <= 1"
+              :aria-label="`删除分类 ${cat}`"
+              @click="removeCategory(cat)"
+            >
+              <X class="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </span>
+        </div>
+
+        <form class="flex flex-col gap-2 sm:flex-row" @submit.prevent="addCategories">
+          <input
+            v-model="newCategory"
+            type="text"
+            class="field min-h-[44px] flex-1"
+            placeholder="输入新分类名称（支持逗号分隔一次添加多个）"
+            aria-label="新增分类名称"
+          />
+          <button type="submit" class="btn min-h-[44px] shrink-0">
+            <Plus class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>添加分类</span>
+          </button>
+        </form>
+      </section>
+
       <section class="glass space-y-3 px-4 py-4">
         <h2 class="flex items-center gap-2 text-[13px] font-medium">
           模型
