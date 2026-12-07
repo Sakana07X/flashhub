@@ -34,7 +34,7 @@ Release 附件：
 
 - Linux 服务端：`flash-hub-<version>-linux-musl-x86_64.tar.gz` 及 `.sha256`。
 - Windows 服务端：`flash-hub-server-<version>-windows-x64.zip` 及 `.sha256`（服务端便携包，不含桌面端安装包）。
-- Windows 桌面端：`flashhub_<version>_x64-setup.exe`（NSIS 安装包）及签名文件 `.sig`、`latest.json`。
+- Windows 桌面端：`flashhub_<version>_x64-setup.exe`（NSIS 安装包）；配置 `TAURI_SIGNING_PRIVATE_KEY` 签名密钥时另附签名文件 `.sig` 与 `latest.json`，未配置密钥时仅产出安装包本身。
 
 两类 Windows 产物不要混用：`*_x64-setup.exe` 是桌面客户端，`flash-hub-server-*-windows-x64.zip` 是服务端便携包。
 

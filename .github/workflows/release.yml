@@ -160,6 +160,6 @@ jobs:
             | 产物 | 用途 | 适用平台 |
             | --- | --- | --- |
             | `flashhub_*_x64-setup.exe` | **Windows 桌面客户端安装包**（安装即用，支持应用内更新） | Windows x64 桌面 |
-            | `flash-hub-server-*-windows-x64.zip` | **Windows 服务端便携包**（含 `flash-hub-server` / `cli` / `relay` 与 `web/`） | Windows x64 服务端 |
-            | `flash-hub-*-linux-musl-x86_64.tar.gz` | **Linux 服务端静态包**（含 `flash-hub-server` / `cli` / `relay` 与 `web/`） | Linux x86_64 服务端 |
-            | `*.sha256` / `*.sig` / `latest.json` | 完整性校验文件与桌面端更新签名清单 | 自动校验用 |
+            | `flash-hub-server-*-windows-x64.zip` | **Windows 服务端便携包**（含 `flash-hub-server` / `cli` / `relay`、`web/`、`config.example.toml`、`LICENSE`） | Windows x64 服务端 |
+            | `flash-hub-*-linux-musl-x86_64.tar.gz` | **Linux 服务端静态包**（含 `flash-hub-server` / `cli` / `relay`、`web/`、`config.example.toml`、`nginx-flashhub.conf`、`LICENSE`） | Linux x86_64 服务端 |
+            | `*.sha256` / `*.sig` / `latest.json` | 完整性校验文件与桌面端更新签名清单（`.sig` 与 `latest.json` 仅在配置 `TAURI_SIGNING_PRIVATE_KEY` 签名密钥时附带） | 自动校验用 |
