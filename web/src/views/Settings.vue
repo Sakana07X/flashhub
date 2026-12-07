@@ -435,9 +435,7 @@ function syncServerUpdate(st: ServerUpdateStatus) {
   if (typeof st.interval_hours === 'number' && st.interval_hours > 0) {
     serverUpdateInterval.value = st.interval_hours
   }
-  if (st.last_error) {
-    serverUpdateErr.value = st.last_error
-  }
+  serverUpdateErr.value = st.last_error || ''
 }
 
 function stopHealthPoll() {

@@ -106,9 +106,7 @@ function syncDesktopStatus(st: DesktopUpdateStatus | null) {
   if (typeof st.interval_hours === 'number' && st.interval_hours > 0) {
     policyIntervalHours.value = st.interval_hours
   }
-  if (st.error) {
-    updateErr.value = st.error
-  }
+  updateErr.value = st.error || ''
 }
 
 const displayServer = computed(() => {

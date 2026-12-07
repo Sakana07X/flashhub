@@ -400,65 +400,63 @@ function logout() {
             </div>
           </section>
 
-          <section
-            v-if="showDesktopUpdateBanner"
-            class="glass update-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-          >
-            <div class="flex min-w-0 flex-1 items-center gap-2.5">
-              <Download class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
-              <p class="min-w-0 truncate text-[13px] font-medium">
-                桌面客户端发现新版本
-                <span class="font-mono font-semibold">v{{ desktopUpdate?.version }}</span>
-              </p>
-            </div>
-            <div class="flex shrink-0 flex-wrap items-center gap-2">
-              <RouterLink to="/app/me" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
-                立即更新
-              </RouterLink>
-              <button
-                type="button"
-                class="btn min-h-[40px] shrink-0 px-3"
-                aria-label="稍后提醒客户端更新"
-                @click="dismissDesktopUpdate"
-              >
-                <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>稍后</span>
-              </button>
-            </div>
-          </section>
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <section
+              v-if="showDesktopUpdateBanner"
+              class="glass update-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+            >
+              <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                <Download class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
+                <p class="min-w-0 truncate text-[13px] font-medium">
+                  桌面客户端发现新版本
+                  <span class="font-mono font-semibold">v{{ desktopUpdate?.version }}</span>
+                </p>
+              </div>
+              <div class="flex shrink-0 flex-wrap items-center gap-2">
+                <RouterLink to="/app/me" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
+                  立即更新
+                </RouterLink>
+                <button
+                  type="button"
+                  class="btn min-h-[40px] shrink-0 px-3"
+                  aria-label="稍后提醒客户端更新"
+                  @click="dismissDesktopUpdate"
+                >
+                  <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>稍后</span>
+                </button>
+              </div>
+            </section>
+          </div>
 
-          <section
-            v-if="showServerUpdateBanner"
-            class="glass update-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-          >
-            <div class="flex min-w-0 flex-1 items-center gap-2.5">
-              <Sparkles class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
-              <p class="min-w-0 truncate text-[13px] font-medium">
-                服务端发现新版本
-                <span class="font-mono font-semibold">v{{ serverUpdate?.latest_version }}</span>
-              </p>
-            </div>
-            <div class="flex shrink-0 flex-wrap items-center gap-2">
-              <RouterLink to="/admin/settings" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
-                去更新
-              </RouterLink>
-              <button
-                type="button"
-                class="btn min-h-[40px] shrink-0 px-3"
-                aria-label="稍后提醒服务端更新"
-                @click="dismissServerUpdate"
-              >
-                <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>稍后</span>
-              </button>
-            </div>
-          </section>
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <section
+              v-if="showServerUpdateBanner"
+              class="glass update-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+            >
+              <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                <Sparkles class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
+                <p class="min-w-0 truncate text-[13px] font-medium">
+                  服务端发现新版本
+                  <span class="font-mono font-semibold">v{{ serverUpdate?.latest_version }}</span>
+                </p>
+              </div>
+              <div class="flex shrink-0 flex-wrap items-center gap-2">
+                <RouterLink to="/admin/settings" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
+                  去更新
+                </RouterLink>
+                <button
+                  type="button"
+                  class="btn min-h-[40px] shrink-0 px-3"
+                  aria-label="稍后提醒服务端更新"
+                  @click="dismissServerUpdate"
+                >
+                  <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>稍后</span>
+                </button>
+              </div>
+            </section>
+          </div>
 
           <RouterView />
         </main>
