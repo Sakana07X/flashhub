@@ -27,6 +27,7 @@ pub const DEFAULT_UPDATE_API_URL: &str =
 const DEFAULT_UPDATE_HELPER: &str = "/usr/local/sbin/flashhub-apply-update";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(15);
+const APPLY_TIMEOUT_MS: i64 = 600_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerUpdateStatus {
@@ -130,6 +131,20 @@ impl ServerUpdateManager {
         st.can_apply = can_apply;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn simulate_applying_for_test(&self, requested_at: i64) {
+        let mut st = self.inner.lock().await;
+        st.state = "applying".to_string();
+        st.applying_requested_at = Some(requested_at);
+        st.last_error = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_auto_version_blocked_for_test(&self, version: &str) -> bool {
+        let st = self.inner.lock().await;
+        st.failed_auto_versions.contains(version)
+    }
+
     pub async fn sync_config(&self, mode: String, interval_hours: u32) {
         {
             let mut st = self.inner.lock().await;
@@ -142,23 +157,7 @@ impl ServerUpdateManager {
     pub async fn status(&self) -> ServerUpdateStatus {
         let mut st = self.inner.lock().await;
         let last_result = read_last_result(&st.update_dir);
-        if st.state == "applying"
-            && let Some(ref res) = last_result
-            && st
-                .applying_requested_at
-                .is_some_and(|req_at| res.finished_at >= req_at)
-        {
-            if res.ok {
-                st.state = "idle".to_string();
-                st.last_error = None;
-            } else {
-                st.state = "failed".to_string();
-                st.last_error = res
-                    .error
-                    .clone()
-                    .or_else(|| Some("服务端更新脚本执行失败".to_string()));
-            }
-        }
+        reconcile_applying_state(&mut st, last_result.as_ref(), now_ms());
 
         ServerUpdateStatus {
             ok: true,
@@ -221,6 +220,9 @@ impl ServerUpdateManager {
     pub async fn try_start_apply(&self) -> Result<ServerUpdateStatus, (StatusCode, Json<Value>)> {
         let (release, update_dir, allow_localhost) = {
             let mut st = self.inner.lock().await;
+            let last_result = read_last_result(&st.update_dir);
+            reconcile_applying_state(&mut st, last_result.as_ref(), now_ms());
+
             if st.state == "downloading" || st.state == "applying" {
                 return Err(err_resp(
                     StatusCode::CONFLICT,
@@ -267,6 +269,34 @@ impl ServerUpdateManager {
         Ok(self.status().await)
     }
 
+    async fn take_auto_apply_target(&self) -> Option<(ReleaseInfo, PathBuf, bool)> {
+        let mut st = self.inner.lock().await;
+        let last_result = read_last_result(&st.update_dir);
+        reconcile_applying_state(&mut st, last_result.as_ref(), now_ms());
+
+        let can_trigger = st.mode == "auto"
+            && st.available
+            && st.can_apply
+            && st.state != "downloading"
+            && st.state != "applying";
+        if can_trigger
+            && let Some(ref ver) = st.latest_version
+            && !st.failed_auto_versions.contains(ver)
+            && let Some(ref rel) = st.latest_release
+            && rel.linux_tarball_url.is_some()
+            && rel.linux_sha256_url.is_some()
+        {
+            let rel = rel.clone();
+            let dir = st.update_dir.clone();
+            let allow_local = st.allow_localhost;
+            st.state = "downloading".to_string();
+            st.last_error = None;
+            Some((rel, dir, allow_local))
+        } else {
+            None
+        }
+    }
+
     async fn run_download_and_stage(
         &self,
         release: ReleaseInfo,
@@ -292,6 +322,55 @@ impl ServerUpdateManager {
                 }
                 tracing::warn!(error = %e, "下载或校验服务端更新包失败");
             }
+        }
+    }
+}
+
+fn reconcile_applying_state(
+    st: &mut UpdateRuntimeState,
+    last_result: Option<&UpdateApplyResult>,
+    now: i64,
+) {
+    if let Some(res) = last_result
+        && !res.ok
+        && (st
+            .applying_requested_at
+            .is_some_and(|req_at| res.finished_at >= req_at)
+            || st.latest_version.as_deref() == Some(res.version.as_str()))
+    {
+        st.failed_auto_versions.insert(res.version.clone());
+    }
+
+    if st.state != "applying" {
+        return;
+    }
+
+    if let Some(res) = last_result
+        && st
+            .applying_requested_at
+            .is_some_and(|req_at| res.finished_at >= req_at)
+    {
+        if res.ok {
+            st.state = "idle".to_string();
+            st.last_error = None;
+        } else {
+            st.state = "failed".to_string();
+            st.last_error = res
+                .error
+                .clone()
+                .or_else(|| Some("服务端更新脚本执行失败".to_string()));
+        }
+        return;
+    }
+
+    if st
+        .applying_requested_at
+        .is_some_and(|req_at| now.saturating_sub(req_at) >= APPLY_TIMEOUT_MS)
+    {
+        st.state = "failed".to_string();
+        st.last_error = Some("更新应用超时，请检查更新助手服务日志后重试".to_string());
+        if let Some(ver) = st.latest_version.clone() {
+            st.failed_auto_versions.insert(ver);
         }
     }
 }
@@ -362,32 +441,7 @@ pub fn spawn_update_loop(state: AppState) {
             }
 
             // auto 模式下若发现可用更新且本周期尚未尝试失败，自动下载验签并写入 pending.json。
-            let maybe_auto = {
-                let mut st = state.updater.inner.lock().await;
-                let can_trigger = st.mode == "auto"
-                    && st.available
-                    && st.can_apply
-                    && st.state != "downloading"
-                    && st.state != "applying";
-                if can_trigger
-                    && let Some(ref ver) = st.latest_version
-                    && !st.failed_auto_versions.contains(ver)
-                    && let Some(ref rel) = st.latest_release
-                    && rel.linux_tarball_url.is_some()
-                    && rel.linux_sha256_url.is_some()
-                {
-                    let rel = rel.clone();
-                    let dir = st.update_dir.clone();
-                    let allow_local = st.allow_localhost;
-                    st.state = "downloading".to_string();
-                    st.last_error = None;
-                    Some((rel, dir, allow_local))
-                } else {
-                    None
-                }
-            };
-
-            if let Some((rel, dir, allow_local)) = maybe_auto {
+            if let Some((rel, dir, allow_local)) = state.updater.take_auto_apply_target().await {
                 state
                     .updater
                     .run_download_and_stage(rel, dir, allow_local, true)
@@ -839,6 +893,103 @@ mod tests {
         assert_eq!(body["state"], "failed");
         assert!(body["last_error"].as_str().is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn applying_timeout_self_heals_on_status_and_allows_retry() {
+        let (app, st, dir) = test_app().await;
+        let update_dir = dir.join("update");
+        let (base, server) = spawn_mock_github("v9.9.9", b"mock-tarball".to_vec()).await;
+
+        st.updater
+            .configure_for_test(update_dir.clone(), format!("{base}/latest"), true)
+            .await;
+        let (code, checked) = call_json(&app, Method::POST, "/api/update/check", None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(checked["available"], true);
+
+        // 1. status() 读取到超时 applying 状态时自动收敛为 failed
+        st.updater
+            .simulate_applying_for_test(now_ms() - APPLY_TIMEOUT_MS - 1_000)
+            .await;
+        let (code, status_body) = call_json(&app, Method::GET, "/api/update/status", None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(status_body["state"], "failed");
+        assert!(
+            status_body["last_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("超时"))
+        );
+
+        // 2. try_start_apply() 遇到已超时的 applying 状态也应自愈而非返回 409 CONFLICT
+        st.updater
+            .simulate_applying_for_test(now_ms() - APPLY_TIMEOUT_MS - 1_000)
+            .await;
+        let (code, retried) = call_json(&app, Method::POST, "/api/update/apply", None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(matches!(
+            retried["state"].as_str(),
+            Some("downloading" | "applying")
+        ));
+
+        for _ in 0..50 {
+            if update_dir.join("pending.json").is_file() {
+                let (_, s) = call_json(&app, Method::GET, "/api/update/status", None).await;
+                if s["state"] == "applying" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_blocks_version_after_script_failure_result() {
+        let (app, st, dir) = test_app().await;
+        let update_dir = dir.join("update");
+        std::fs::create_dir_all(&update_dir).expect("mkdir update");
+        let (base, server) = spawn_mock_github("v9.9.9", b"mock-tarball".to_vec()).await;
+
+        st.updater
+            .configure_for_test(update_dir.clone(), format!("{base}/latest"), true)
+            .await;
+        let (code, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/update/config",
+            Some(json!({ "mode": "auto", "interval_hours": 24 })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+
+        let (code, _) = call_json(&app, Method::POST, "/api/update/check", None).await;
+        assert_eq!(code, StatusCode::OK);
+
+        // 模拟应用开始后，特权助手脚本写入失败 result.json（如健康检查超时回滚）
+        let req_ts = now_ms() - 5_000;
+        st.updater.simulate_applying_for_test(req_ts).await;
+        let result_json = json!({
+            "ok": false,
+            "version": "9.9.9",
+            "finished_at": now_ms(),
+            "error": "health check timed out after 30s"
+        });
+        std::fs::write(update_dir.join("result.json"), result_json.to_string())
+            .expect("write result.json");
+
+        let (code, status_body) = call_json(&app, Method::GET, "/api/update/status", None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(status_body["state"], "failed");
+        assert_eq!(status_body["last_result"]["ok"], false);
+        assert!(st.updater.is_auto_version_blocked_for_test("9.9.9").await);
+        // auto 周期调度不再重复拉取同一个失败版本
+        assert!(st.updater.take_auto_apply_target().await.is_none());
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

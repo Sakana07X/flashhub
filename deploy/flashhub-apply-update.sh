@@ -16,11 +16,16 @@ HEALTH_URL="http://127.0.0.1:8080/api/health"
 mkdir -p "$UPDATE_DIR" "$RELEASES_DIR" "$BACKUP_DIR"
 
 exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    exit 0
+if ! flock -w 30 9; then
+    echo "[flashhub-apply-update] ERROR: failed to acquire lock within 30s" >&2
+    exit 1
 fi
 
 if [ ! -f "$PENDING_FILE" ]; then
+    if [ -f "$APPLYING_FILE" ]; then
+        echo "[flashhub-apply-update] WARN: removing stale applying.json without pending.json" >&2
+        rm -f "$APPLYING_FILE"
+    fi
     exit 0
 fi
 
@@ -157,8 +162,8 @@ if [ -z "$SRC_DIR" ]; then
 fi
 
 for required in "flash-hub-server" "flash-hub-cli" "flash-hub-relay" "web/index.html"; do
-    if [ ! -e "${SRC_DIR}/${required}" ]; then
-        fail_and_exit "extracted package missing required file: ${required}"
+    if [ ! -f "${SRC_DIR}/${required}" ] || [ -L "${SRC_DIR}/${required}" ]; then
+        fail_and_exit "extracted package missing required regular file: ${required}"
     fi
 done
 
@@ -207,7 +212,8 @@ if ! systemctl start "$SERVICE_NAME"; then
 fi
 
 HEALTH_OK="false"
-for _ in $(seq 1 15); do
+DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
     if curl -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
         HEALTH_OK="true"
         break
@@ -226,4 +232,4 @@ if [ -n "$PREV" ] && [ -d "$PREV" ]; then
     ln -sfn "$PREV" "$CURRENT_LINK"
     systemctl restart "$SERVICE_NAME" || systemctl start "$SERVICE_NAME" || true
 fi
-fail_and_exit "health check timed out after 15s; rolled back to previous release"
+fail_and_exit "health check timed out after 30s; rolled back to previous release"

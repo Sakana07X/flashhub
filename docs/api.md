@@ -2,7 +2,7 @@
 
 版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-08（v0.2.0 后端分类与采集心跳）。
+最后同步：2026-12-08（v0.2.1 服务端在线更新）。
 
 ---
 
@@ -441,15 +441,15 @@
 
     200 {
       "ok": true,
-      "current_version": "0.2.0",
-      "latest_version": "0.2.1",
+      "current_version": "0.2.1",
+      "latest_version": "0.2.2",
       "available": true,
       "mode": "manual",
       "interval_hours": 24,
       "last_checked_at": 1796665000000,
       "notes": "...",
       "pub_date": "2026-12-08T01:00:00Z",
-      "release_url": "https://github.com/Sakana07X/flashhub/releases/tag/v0.2.1",
+      "release_url": "https://github.com/Sakana07X/flashhub/releases/tag/v0.2.2",
       "state": "idle",
       "can_apply": true,
       "last_error": null,
@@ -459,7 +459,7 @@
 - `mode`：`"manual"`（仅检查不自动下载安装）或 `"auto"`（周期检查发现新版本且 `can_apply=true` 时自动下载校验并触发升级）
 - `state`：`"idle"` / `"downloading"` / `"applying"` / `"failed"`
 - `can_apply`：仅 Unix 且检测到 `/usr/local/sbin/flashhub-apply-update`（或 `FLASHHUB_UPDATE_HELPER`）存在时为 `true`
-- `last_result`：读取更新目录下 `result.json`（`{"ok":true,"version":"0.2.1","finished_at":1796665100000,"error":null}`）
+- `last_result`：读取更新目录下 `result.json`（`{"ok":true,"version":"0.2.2","finished_at":1796665100000,"error":null}`）
 
 #### PUT /api/update/config
 

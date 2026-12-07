@@ -209,10 +209,10 @@ sudo systemctl enable --now flashhub-updater.path
 
 #### 自动回滚说明
 
-`flashhub-apply-update` 在切换 `/opt/flashhub/current` 软链并启动 `flashhub.service` 后，会持续轮询 `http://127.0.0.1:8080/api/health` 最长 15 秒：
+`flashhub-apply-update` 在切换 `/opt/flashhub/current` 软链并启动 `flashhub.service` 后，会持续执行最长约 30 秒 `/api/health` 健康探测（`http://127.0.0.1:8080/api/health`，单次超时 2 秒）：
 
-- 若 15 秒内健康检查通过：将 `{"ok":true,...}` 写入 `/var/lib/flashhub/update/result.json`（属主 `flashhub:flashhub`），并清理临时安装包与 `applying.json`；
-- 若启动失败或 15 秒内健康检查超时：**自动将 `/opt/flashhub/current` 回滚到更新前的旧版本目录**并重启 `flashhub.service`，同时把失败原因写入 `result.json`（`ok: false`）供管理面板展示。
+- 若在 30 秒内健康检查通过：将 `{"ok":true,...}` 写入 `/var/lib/flashhub/update/result.json`（属主 `flashhub:flashhub`），并清理临时安装包与 `applying.json`；
+- 若启动失败或 30 秒内健康检查超时：**自动将 `/opt/flashhub/current` 回滚到更新前的旧版本目录**并重启 `flashhub.service`，同时把失败原因写入 `result.json`（`ok: false`）供管理面板展示。
 
 ## 五、与现有业务隔离
 
