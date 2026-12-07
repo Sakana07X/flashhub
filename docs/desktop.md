@@ -101,10 +101,9 @@ cargo build --release -p flash-hub-desktop
 
 ## 后续（按依赖顺序）
 
-1. **M9b 前端离线页适配**：在 `web/src/offline.ts` 与视图层接入 `save_offline_cache` / `load_offline_cache` / `reconnect_server` / `get_server_url`，离线模式下展示「离线 · 最后同步 xx:xx」及缓存条数；
-2. **NSIS 安装包实测**：基于 Release 流水线产出的安装程序做本机安装与升级验证；
-3. **采集 supervisor（Q3）**：桌面端按配置拉起 QQ 采集后端（OneBot 客户端）与微信采集器，监控健康、失败重启，状态通过 `POST /api/ingest` 与 `/api/status` 的 `collectors` 字段回传；
-4. **通知**：面板的 Web Push 之外，桌面端可用系统 toast（`tauri-plugin-notification`），把「重要消息」推到 Windows 通知中心。
+1. **NSIS 安装包实测**：基于 Release 流水线产出的安装程序做本机安装与升级验证（含真机 WebView2 离线启动与恢复重连复测）；
+2. **采集 supervisor（Q3）**：桌面端按配置拉起 QQ 采集后端（OneBot 客户端）与微信采集器，监控健康、失败重启，状态通过 `POST /api/ingest` 与 `/api/status` 的 `collectors` 字段回传；
+3. **通知**：面板的 Web Push 之外，桌面端可用系统 toast（`tauri-plugin-notification`），把「重要消息」推到 Windows 通知中心。
 
 ## 许可边界（复述）
 
