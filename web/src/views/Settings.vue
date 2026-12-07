@@ -182,7 +182,8 @@ async function generatePairCode() {
   try {
     const res = await api.createPairCode(pairName.value.trim() || undefined)
     pairInfo.value = res
-    pairDeadlineMs.value = Date.now() + Math.max(0, res.ttl_sec) * 1000
+    const ttlSec = Number.isFinite(res.ttl_sec) && res.ttl_sec > 0 ? res.ttl_sec : 0
+    pairDeadlineMs.value = ttlSec > 0 ? Date.now() + ttlSec * 1000 : 0
     startPairTimer()
   } catch (e: any) {
     deviceErr.value = e?.message || '生成配对码失败'

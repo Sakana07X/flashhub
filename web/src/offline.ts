@@ -60,7 +60,11 @@ function stripOfflineQuery(): void {
   const params = new URLSearchParams(location.search)
   params.delete('offline')
   const qs = params.toString()
-  history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash)
+  window.history.replaceState(
+    window.history.state,
+    '',
+    location.pathname + (qs ? '?' + qs : '') + location.hash,
+  )
 }
 
 export function hasOfflineQuery(search?: string): boolean {
@@ -293,8 +297,12 @@ function enqueueSnapshotUpdate(
 }
 
 export function clearOfflineCache(): Promise<void> {
-  setOfflineSession(false)
+  offlineState.active = false
+  offlineState.reconnectFailed = false
+  offlineState.reconnecting = false
+  offlineState.serverUrl = ''
   offlineState.syncedAt = null
+  setOfflineSession(false)
   lastWarmSyncAt = 0
   writeQueue = writeQueue
     .catch(() => {})
