@@ -1,7 +1,30 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
-import { Check, Copy, Monitor, Moon, Plus, RefreshCw, RotateCcw, Smartphone, Sun, Trash2, X } from 'lucide-vue-next'
-import { api, fmtTime, type DeviceRow, type PairCodeResp, type SettingsPatch } from '../api'
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Monitor,
+  Moon,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  Smartphone,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
+import {
+  api,
+  fmtTime,
+  type DeviceRow,
+  type PairCodeResp,
+  type ServerUpdateStatus,
+  type SettingsPatch,
+  type UpdateMode,
+} from '../api'
 import { setTheme, themeState as theme, type Theme } from '../theme'
 
 const DEFAULT_CATEGORIES = ['通知', '作业', '考试', '活动', '其他']
@@ -355,13 +378,185 @@ async function revokeDevice(d: DeviceRow) {
   }
 }
 
+// ── 服务端版本与更新 ──────────────────────────────────────────────────────────
+const SERVER_UPDATE_INTERVALS = [
+  { value: 6, label: '每 6 小时' },
+  { value: 12, label: '每 12 小时' },
+  { value: 24, label: '每天（24 小时）' },
+  { value: 72, label: '每 3 天（72 小时）' },
+  { value: 168, label: '每周（168 小时）' },
+]
+
+const serverUpdate = ref<ServerUpdateStatus | null>(null)
+const serverUpdateLoading = ref(true)
+const serverUpdateMode = ref<UpdateMode>('manual')
+const serverUpdateInterval = ref<number>(24)
+const savingServerUpdate = ref(false)
+const checkingServerUpdate = ref(false)
+const confirmApplyOpen = ref(false)
+const applyingServerUpdate = ref(false)
+const serverUpdateMsg = ref('')
+const serverUpdateErr = ref('')
+let healthPollTimer: number | null = null
+
+const serverUpdateStateLabel = computed(() => {
+  const s = serverUpdate.value?.state
+  switch (s) {
+    case 'checking':
+      return '正在检查更新'
+    case 'downloading':
+      return '正在下载新版本'
+    case 'applying':
+      return '正在应用更新并重启'
+    case 'failed':
+      return '上次更新失败'
+    default:
+      return '空闲'
+  }
+})
+
+function syncServerUpdate(st: ServerUpdateStatus) {
+  serverUpdate.value = st
+  serverUpdateMode.value = st.mode === 'auto' ? 'auto' : 'manual'
+  if (typeof st.interval_hours === 'number' && st.interval_hours > 0) {
+    serverUpdateInterval.value = st.interval_hours
+  }
+  if (st.last_error) {
+    serverUpdateErr.value = st.last_error
+  }
+}
+
+function stopHealthPoll() {
+  if (healthPollTimer !== null) {
+    window.clearInterval(healthPollTimer)
+    healthPollTimer = null
+  }
+}
+
+async function loadServerUpdate() {
+  serverUpdateLoading.value = true
+  serverUpdateErr.value = ''
+  try {
+    const st = await api.serverUpdateStatus()
+    syncServerUpdate(st)
+  } catch (e: any) {
+    serverUpdateErr.value = e?.message || '读取服务端更新状态失败'
+  } finally {
+    serverUpdateLoading.value = false
+  }
+}
+
+async function onSaveServerUpdatePolicy() {
+  savingServerUpdate.value = true
+  serverUpdateErr.value = ''
+  serverUpdateMsg.value = ''
+  try {
+    const st = await api.saveServerUpdateConfig({
+      mode: serverUpdateMode.value,
+      interval_hours: Number(serverUpdateInterval.value) || 24,
+    })
+    syncServerUpdate(st)
+    serverUpdateMsg.value = '服务端更新策略已保存'
+  } catch (e: any) {
+    serverUpdateErr.value = e?.message || '保存更新策略失败'
+  } finally {
+    savingServerUpdate.value = false
+  }
+}
+
+async function onCheckServerUpdate() {
+  checkingServerUpdate.value = true
+  serverUpdateErr.value = ''
+  serverUpdateMsg.value = ''
+  confirmApplyOpen.value = false
+  try {
+    const st = await api.checkServerUpdate()
+    syncServerUpdate(st)
+    if (!st.available && !st.last_error) {
+      serverUpdateMsg.value = `服务端已是最新版本（v${st.current_version}）`
+    }
+  } catch (e: any) {
+    serverUpdateErr.value = e?.message || '检查服务端更新失败'
+  } finally {
+    checkingServerUpdate.value = false
+  }
+}
+
+function startHealthPolling(targetVersion: string | null, prevVersion: string) {
+  stopHealthPoll()
+  let attempts = 0
+  let sawRestart = false
+  const maxAttempts = 48
+
+  healthPollTimer = window.setInterval(async () => {
+    attempts += 1
+    if (attempts > maxAttempts) {
+      stopHealthPoll()
+      applyingServerUpdate.value = false
+      serverUpdateErr.value = '等待服务端重启超时，请刷新页面确认当前版本'
+      return
+    }
+    try {
+      const h = await api.health()
+      const liveVer = h?.version || ''
+      const versionChanged =
+        (targetVersion && liveVer === targetVersion) ||
+        (liveVer && prevVersion && liveVer !== prevVersion)
+      if (versionChanged || (sawRestart && h?.ok !== false)) {
+        stopHealthPoll()
+        applyingServerUpdate.value = false
+        try {
+          const st = await api.serverUpdateStatus()
+          syncServerUpdate(st)
+          if (st.last_result && !st.last_result.ok) {
+            serverUpdateErr.value = `升级未生效（已自动回滚）：${st.last_result.error || '未知原因'}`
+          } else {
+            serverUpdateMsg.value = `服务端已重启恢复，当前版本 v${st.current_version}`
+          }
+        } catch {
+          serverUpdateMsg.value = liveVer
+            ? `服务端已更新至 v${liveVer}`
+            : '服务端已重启恢复'
+        }
+      }
+    } catch {
+      sawRestart = true
+    }
+  }, 2500)
+}
+
+async function onConfirmApplyServerUpdate() {
+  if (applyingServerUpdate.value) return
+  const targetVer = serverUpdate.value?.latest_version ?? null
+  const prevVer = serverUpdate.value?.current_version ?? ''
+  confirmApplyOpen.value = false
+  applyingServerUpdate.value = true
+  serverUpdateErr.value = ''
+  serverUpdateMsg.value = ''
+  try {
+    const st = await api.applyServerUpdate()
+    syncServerUpdate(st)
+    startHealthPolling(targetVer, prevVer)
+  } catch (e: any) {
+    // 服务端立即重启时请求可能断开，仍启动健康轮询确认恢复
+    if (e instanceof TypeError) {
+      startHealthPolling(targetVer, prevVer)
+    } else {
+      applyingServerUpdate.value = false
+      serverUpdateErr.value = e?.message || '触发服务端升级失败'
+    }
+  }
+}
+
 onMounted(() => {
   void load()
   void loadDevices()
+  void loadServerUpdate()
 })
 
 onUnmounted(() => {
   stopPairTimer()
+  stopHealthPoll()
   if (copyResetTimer !== null) {
     window.clearTimeout(copyResetTimer)
     copyResetTimer = null
@@ -400,6 +595,260 @@ onUnmounted(() => {
           <span>{{ o.label }}</span>
         </button>
       </div>
+    </section>
+
+    <section class="glass space-y-4 px-4 py-4">
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <Server class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+            <h2 class="text-[13px] font-medium">服务端版本与更新</h2>
+            <span v-if="serverUpdate?.current_version || info?.version" class="badge font-mono">
+              v{{ serverUpdate?.current_version || info?.version }}
+            </span>
+            <span
+              v-if="serverUpdate?.available && serverUpdate?.latest_version"
+              class="badge badge-ok font-mono"
+            >
+              有新版本 v{{ serverUpdate.latest_version }}
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] muted">
+            <span>状态：{{ applyingServerUpdate ? '下载并重启中…' : serverUpdateStateLabel }}</span>
+            <span>
+              上次检查：{{
+                serverUpdate?.last_checked_at ? fmtTime(serverUpdate.last_checked_at) : '尚未检查'
+              }}
+            </span>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn min-h-[44px] shrink-0"
+          :disabled="checkingServerUpdate || applyingServerUpdate || serverUpdateLoading"
+          @click="onCheckServerUpdate"
+        >
+          <RefreshCw
+            class="h-4 w-4 shrink-0"
+            :class="{ 'animate-spin': checkingServerUpdate }"
+            aria-hidden="true"
+          />
+          <span>{{ checkingServerUpdate ? '检查中…' : '立即检查更新' }}</span>
+        </button>
+      </div>
+
+      <div
+        v-if="serverUpdate?.last_result"
+        class="rounded-xl border px-3.5 py-2.5 text-[12px]"
+        :style="
+          serverUpdate.last_result.ok
+            ? 'border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok)'
+            : 'border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)'
+        "
+      >
+        <template v-if="serverUpdate.last_result.ok">
+          上次升级成功：v{{ serverUpdate.last_result.version }}（{{
+            fmtTime(serverUpdate.last_result.finished_at)
+          }}）
+        </template>
+        <template v-else>
+          上次升级失败（已自动回滚）：{{ serverUpdate.last_result.error || '未知原因' }}（{{
+            fmtTime(serverUpdate.last_result.finished_at)
+          }}）
+        </template>
+      </div>
+
+      <div class="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5">
+        <fieldset class="space-y-2">
+          <legend class="text-[12px] font-medium dim">更新方式</legend>
+          <div class="grid gap-2 sm:grid-cols-2">
+            <label class="policy-option">
+              <input
+                v-model="serverUpdateMode"
+                type="radio"
+                name="server-update-mode"
+                value="manual"
+                class="sr-only"
+                @change="serverUpdateMsg = ''"
+              />
+              <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                <span>手动更新（有新版本提示）</span>
+                <Check
+                  v-if="serverUpdateMode === 'manual'"
+                  class="h-4 w-4 shrink-0"
+                  style="color: var(--accent)"
+                  aria-hidden="true"
+                />
+              </span>
+              <span class="text-[11.5px] leading-4 muted">
+                发现新版本后在管理后台提示，由管理员确认升级
+              </span>
+            </label>
+            <label class="policy-option">
+              <input
+                v-model="serverUpdateMode"
+                type="radio"
+                name="server-update-mode"
+                value="auto"
+                class="sr-only"
+                @change="serverUpdateMsg = ''"
+              />
+              <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                <span>自动更新（按周期自动升级）</span>
+                <Check
+                  v-if="serverUpdateMode === 'auto'"
+                  class="h-4 w-4 shrink-0"
+                  style="color: var(--accent)"
+                  aria-hidden="true"
+                />
+              </span>
+              <span class="text-[11.5px] leading-4 muted">
+                按设定周期自动检查并在支持的环境执行升级重启
+              </span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
+          <label class="block flex-1">
+            <span class="text-[12px] font-medium dim">检查 / 更新周期</span>
+            <select
+              v-model.number="serverUpdateInterval"
+              class="field mt-1 min-h-[44px]"
+              @change="serverUpdateMsg = ''"
+            >
+              <option v-for="opt in SERVER_UPDATE_INTERVALS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn btn-primary min-h-[44px] shrink-0"
+            :disabled="savingServerUpdate || applyingServerUpdate"
+            @click="onSaveServerUpdatePolicy"
+          >
+            {{ savingServerUpdate ? '保存中…' : '保存更新策略' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 发现新版本操作区 -->
+      <div
+        v-if="serverUpdate?.available"
+        role="status"
+        aria-live="polite"
+        class="space-y-3 rounded-xl border p-3.5"
+        style="border-color: var(--ok-line); background: var(--ok-bg)"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="badge badge-ok">发现新版本</span>
+            <span class="font-mono text-sm font-semibold">v{{ serverUpdate.latest_version }}</span>
+          </div>
+          <span v-if="serverUpdate.pub_date" class="text-[11px] muted">
+            {{ serverUpdate.pub_date }}
+          </span>
+        </div>
+
+        <p
+          v-if="serverUpdate.notes"
+          class="max-h-40 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--field-bg)] p-2.5 text-[12px] leading-5 whitespace-pre-wrap dim"
+        >
+          {{ serverUpdate.notes }}
+        </p>
+
+        <div v-if="applyingServerUpdate" class="space-y-1.5">
+          <div class="text-[12px] dim">下载并重启中，正在等待服务端恢复上线…</div>
+          <div class="progress-track" role="progressbar" aria-label="服务端升级进度">
+            <div class="progress-fill progress-indeterminate" />
+          </div>
+        </div>
+
+        <template v-else-if="serverUpdate.can_apply">
+          <div
+            v-if="confirmApplyOpen"
+            class="space-y-2.5 rounded-xl border border-[var(--line-strong)] bg-[var(--field-bg)] p-3"
+          >
+            <p class="text-[12.5px]">
+              确认立即升级服务端至
+              <span class="font-mono font-semibold">v{{ serverUpdate.latest_version }}</span>？
+              升级期间服务将短暂重启（约 5–15 秒），失败会自动回滚。
+            </p>
+            <div class="flex flex-wrap gap-2">
+              <button
+                type="button"
+                class="btn btn-primary min-h-[44px]"
+                @click="onConfirmApplyServerUpdate"
+              >
+                <Download class="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>确认升级并重启</span>
+              </button>
+              <button
+                type="button"
+                class="btn min-h-[44px]"
+                @click="confirmApplyOpen = false"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+          <div v-else class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              class="btn btn-primary min-h-[44px]"
+              @click="confirmApplyOpen = true"
+            >
+              <Download class="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>立即更新服务端</span>
+            </button>
+            <a
+              v-if="serverUpdate.release_url"
+              :href="serverUpdate.release_url"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn min-h-[44px]"
+            >
+              <ExternalLink class="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>查看 Release</span>
+            </a>
+          </div>
+        </template>
+
+        <div v-else class="space-y-2">
+          <p class="text-[12.5px] dim">
+            当前服务器未安装 systemd 更新助手，请查看部署文档或手动下载升级。
+          </p>
+          <a
+            v-if="serverUpdate.release_url"
+            :href="serverUpdate.release_url"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn min-h-[44px]"
+          >
+            <ExternalLink class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>打开 Release 页面</span>
+          </a>
+        </div>
+      </div>
+
+      <p
+        v-if="serverUpdateErr"
+        role="alert"
+        class="text-[12px]"
+        style="color: var(--danger)"
+      >
+        {{ serverUpdateErr }}
+      </p>
+      <p
+        v-if="serverUpdateMsg"
+        role="status"
+        aria-live="polite"
+        class="text-[12px]"
+        style="color: var(--ok)"
+      >
+        {{ serverUpdateMsg }}
+      </p>
     </section>
 
     <section class="glass space-y-4 px-4 py-4">

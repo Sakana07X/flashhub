@@ -449,7 +449,7 @@ onMounted(async () => {
             <input
               v-model="queryText"
               type="search"
-              class="field min-h-[44px] pl-9"
+              class="field field-with-icon min-h-[44px] pl-10"
               placeholder="搜索摘要、建议动作或原文"
               aria-label="搜索重要消息"
               enterkeyhint="search"

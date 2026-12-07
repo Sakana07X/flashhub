@@ -1,3 +1,12 @@
+import type { UpdateMode } from './api'
+
+export type { UpdateMode }
+
+export interface UpdatePolicyConfig {
+  mode: UpdateMode
+  interval_hours: number
+}
+
 export interface RelayPublicConfig {
   enabled: boolean
   auto_start: boolean
@@ -27,6 +36,7 @@ export interface DesktopPublicConfig {
   server: string | null
   relay: RelayPublicConfig
   wechat: WechatUserConfig
+  update?: UpdatePolicyConfig
 }
 
 export interface ServerTestResult {
@@ -38,15 +48,21 @@ export interface ServerTestResult {
   error?: string
 }
 
-export interface UpdateCheckResult {
+export interface DesktopUpdateStatus {
   current_version: string
+  mode: UpdateMode
+  interval_hours: number
   available: boolean
-  version?: string
-  notes?: string
-  pub_date?: string
+  version: string | null
+  notes: string | null
+  pub_date: string | null
   release_url: string
-  error?: string
+  last_checked_at: number | null
+  state: 'idle' | 'checking' | 'downloading' | 'installing' | 'failed'
+  error: string | null
 }
+
+export type UpdateCheckResult = DesktopUpdateStatus
 
 export interface UpdaterProgressPayload {
   event?: string
@@ -162,10 +178,35 @@ export async function getAppVersion(): Promise<string | null> {
   return invoke<string>('get_app_version')
 }
 
-export async function checkUpdate(): Promise<UpdateCheckResult | null> {
+export async function getUpdateStatus(): Promise<DesktopUpdateStatus | null> {
   const invoke = getInvoke()
   if (!invoke) return null
-  return invoke<UpdateCheckResult>('check_update')
+  return invoke<DesktopUpdateStatus>('get_update_status')
+}
+
+export async function saveUpdateConfig(config: UpdatePolicyConfig): Promise<DesktopUpdateStatus> {
+  const invoke = requireInvoke()
+  return invoke<DesktopUpdateStatus>('save_update_config', { config })
+}
+
+export async function checkUpdate(): Promise<DesktopUpdateStatus | null> {
+  const invoke = getInvoke()
+  if (!invoke) return null
+  return invoke<DesktopUpdateStatus>('check_update')
+}
+
+export async function listenDesktopUpdateAvailable(
+  handler: (status: DesktopUpdateStatus) => void,
+): Promise<(() => void) | null> {
+  const listen = getListen()
+  if (!listen) return null
+  try {
+    return await listen<DesktopUpdateStatus>('desktop-update-available', (ev) => {
+      if (ev && ev.payload) handler(ev.payload)
+    })
+  } catch {
+    return null
+  }
 }
 
 export async function installUpdate(

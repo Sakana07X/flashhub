@@ -1,17 +1,32 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import {
   ArrowLeft,
   ArrowRight,
+  Download,
   Menu,
   RefreshCw,
   Server,
   ShieldCheck,
+  Sparkles,
   WifiOff,
+  X,
 } from 'lucide-vue-next'
-import { fmtTime, setToken } from './api'
-import { isTauriEnv, openServerSetup } from './desktop'
+import {
+  api,
+  fmtTime,
+  getToken,
+  setToken,
+  type ServerUpdateStatus,
+} from './api'
+import {
+  getUpdateStatus,
+  isTauriEnv,
+  listenDesktopUpdateAvailable,
+  openServerSetup,
+  type DesktopUpdateStatus,
+} from './desktop'
 import {
   appDockNav,
   findNavLabel,
@@ -40,6 +55,116 @@ const isAdmin = computed(() => area.value === 'admin')
 const currentNav = computed(() => getNavForArea(area.value))
 const localOffline = isLocalOfflineOrigin()
 const tauriDesktop = isTauriEnv()
+
+const DISMISS_DESKTOP_KEY = 'flashhub.dismissed_desktop_update'
+const DISMISS_SERVER_KEY = 'flashhub.dismissed_server_update'
+
+function readSessionKey(key: string): string {
+  try {
+    return sessionStorage.getItem(key) || ''
+  } catch {
+    return ''
+  }
+}
+
+function writeSessionKey(key: string, val: string) {
+  try {
+    sessionStorage.setItem(key, val)
+  } catch {
+    /* ignore */
+  }
+}
+
+const desktopUpdate = ref<DesktopUpdateStatus | null>(null)
+const serverUpdate = ref<ServerUpdateStatus | null>(null)
+const dismissedDesktopVer = ref(readSessionKey(DISMISS_DESKTOP_KEY))
+const dismissedServerVer = ref(readSessionKey(DISMISS_SERVER_KEY))
+let desktopUpdateChecked = false
+let serverUpdateChecked = false
+let unlistenDesktopUpdate: (() => void) | null = null
+
+const showDesktopUpdateBanner = computed(() => {
+  if (bare.value || !tauriDesktop || localOffline) return false
+  const st = desktopUpdate.value
+  if (!st?.available || !st.version) return false
+  return dismissedDesktopVer.value !== st.version
+})
+
+const hasServerUpdate = computed(() => {
+  if (bare.value || localOffline || offlineState.active) return false
+  return Boolean(serverUpdate.value?.available && serverUpdate.value?.latest_version)
+})
+
+const showServerUpdateBanner = computed(() => {
+  if (!hasServerUpdate.value || !isAdmin.value) return false
+  const ver = serverUpdate.value?.latest_version
+  if (!ver) return false
+  return dismissedServerVer.value !== ver
+})
+
+function dismissDesktopUpdate() {
+  const ver = desktopUpdate.value?.version
+  if (!ver) return
+  dismissedDesktopVer.value = ver
+  writeSessionKey(DISMISS_DESKTOP_KEY, ver)
+}
+
+function dismissServerUpdate() {
+  const ver = serverUpdate.value?.latest_version
+  if (!ver) return
+  dismissedServerVer.value = ver
+  writeSessionKey(DISMISS_SERVER_KEY, ver)
+}
+
+async function initUpdateChecks() {
+  if (bare.value || localOffline || !getToken()) return
+  if (tauriDesktop && !desktopUpdateChecked) {
+    desktopUpdateChecked = true
+    try {
+      const st = await getUpdateStatus()
+      if (st) desktopUpdate.value = st
+    } catch {
+      /* 静默忽略 */
+    }
+    if (!unlistenDesktopUpdate) {
+      unlistenDesktopUpdate = await listenDesktopUpdateAvailable((st) => {
+        desktopUpdate.value = st
+      })
+    }
+  }
+  if (!offlineState.active && !serverUpdateChecked) {
+    serverUpdateChecked = true
+    try {
+      serverUpdate.value = await api.serverUpdateStatus()
+    } catch {
+      /* 静默忽略 */
+    }
+  }
+}
+
+onMounted(() => {
+  void initUpdateChecks()
+})
+
+watch(
+  () => [bare.value, offlineState.active] as const,
+  ([isBare, isOffline]) => {
+    if (!isBare && !isOffline) {
+      void initUpdateChecks()
+    }
+  },
+)
+
+onUnmounted(() => {
+  if (unlistenDesktopUpdate) {
+    try {
+      unlistenDesktopUpdate()
+    } catch {
+      /* ignore */
+    }
+    unlistenDesktopUpdate = null
+  }
+})
 
 // 移动端导航抽屉：原生 dialog，showModal 自带 top-layer、Esc、焦点陷阱
 const drawerEl = ref<HTMLDialogElement | null>(null)
@@ -129,6 +254,12 @@ function logout() {
             <span class="inline-flex items-center gap-2">
               <ShieldCheck class="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>管理后台</span>
+              <span
+                v-if="hasServerUpdate"
+                class="inline-flex items-center rounded-full bg-white/20 px-1.5 py-0.5 text-[10px] leading-none font-semibold"
+              >
+                新版本
+              </span>
             </span>
             <ArrowRight class="h-4 w-4 shrink-0" aria-hidden="true" />
           </RouterLink>
@@ -246,6 +377,67 @@ function logout() {
               </button>
             </div>
           </section>
+
+          <section
+            v-if="showDesktopUpdateBanner"
+            class="glass update-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <div class="flex min-w-0 flex-1 items-center gap-2.5">
+              <Download class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
+              <p class="min-w-0 truncate text-[13px] font-medium">
+                桌面客户端发现新版本
+                <span class="font-mono font-semibold">v{{ desktopUpdate?.version }}</span>
+              </p>
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <RouterLink to="/app/me" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
+                立即更新
+              </RouterLink>
+              <button
+                type="button"
+                class="btn min-h-[40px] shrink-0 px-3"
+                aria-label="稍后提醒客户端更新"
+                @click="dismissDesktopUpdate"
+              >
+                <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>稍后</span>
+              </button>
+            </div>
+          </section>
+
+          <section
+            v-if="showServerUpdateBanner"
+            class="glass update-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <div class="flex min-w-0 flex-1 items-center gap-2.5">
+              <Sparkles class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
+              <p class="min-w-0 truncate text-[13px] font-medium">
+                服务端发现新版本
+                <span class="font-mono font-semibold">v{{ serverUpdate?.latest_version }}</span>
+              </p>
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <RouterLink to="/admin/settings" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
+                去更新
+              </RouterLink>
+              <button
+                type="button"
+                class="btn min-h-[40px] shrink-0 px-3"
+                aria-label="稍后提醒服务端更新"
+                @click="dismissServerUpdate"
+              >
+                <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>稍后</span>
+              </button>
+            </div>
+          </section>
+
           <RouterView />
         </main>
       </div>
@@ -303,6 +495,12 @@ function logout() {
             <span class="inline-flex items-center gap-2">
               <ShieldCheck class="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>管理后台</span>
+              <span
+                v-if="hasServerUpdate"
+                class="inline-flex items-center rounded-full bg-white/20 px-1.5 py-0.5 text-[10px] leading-none font-semibold"
+              >
+                新版本
+              </span>
             </span>
             <ArrowRight class="h-4 w-4 shrink-0" aria-hidden="true" />
           </RouterLink>

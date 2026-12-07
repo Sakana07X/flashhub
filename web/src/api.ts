@@ -271,6 +271,32 @@ export interface DeviceRow {
   active: boolean
 }
 
+export type UpdateMode = 'manual' | 'auto'
+
+export interface ServerUpdateApplyResult {
+  ok: boolean
+  version: string
+  finished_at: number
+  error?: string | null
+}
+
+export interface ServerUpdateStatus {
+  ok?: boolean
+  current_version: string
+  latest_version: string | null
+  available: boolean
+  mode: UpdateMode
+  interval_hours: number
+  last_checked_at: number | null
+  notes: string | null
+  pub_date: string | null
+  release_url: string
+  state: 'idle' | 'checking' | 'downloading' | 'applying' | 'failed'
+  can_apply: boolean
+  last_error: string | null
+  last_result: ServerUpdateApplyResult | null
+}
+
 export const api = {
   status: () => req<StatusResp>('/api/status'),
   collectors: () => req<{ ok: boolean; items: CollectorRow[] }>('/api/collectors'),
@@ -376,6 +402,21 @@ export const api = {
     req('/api/persona-bindings', { method: 'POST', body: JSON.stringify(body) }),
   removeBinding: (id: number) =>
     req<{ deleted: boolean }>(`/api/persona-bindings/${id}`, { method: 'DELETE' }),
+  health: () => reqPublic<{ ok?: boolean; version?: string }>('/api/health'),
+  serverUpdateStatus: () => req<ServerUpdateStatus>('/api/update/status'),
+  saveServerUpdateConfig: (patch: { mode?: UpdateMode; interval_hours?: number }) =>
+    req<ServerUpdateStatus>('/api/update/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  checkServerUpdate: () =>
+    req<ServerUpdateStatus>('/api/update/check', {
+      method: 'POST',
+    }),
+  applyServerUpdate: () =>
+    req<ServerUpdateStatus>('/api/update/apply', {
+      method: 'POST',
+    }),
 }
 
 export function fmtTime(ms: number): string {

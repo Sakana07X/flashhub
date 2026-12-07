@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { CheckCircle2, PlugZap, Server, XCircle } from 'lucide-vue-next'
+import { ArrowRight, CheckCircle2, PlugZap, Server, XCircle } from 'lucide-vue-next'
 import ThemeIcon from '../components/ThemeIcon.vue'
 import {
   getAppVersion,
@@ -22,6 +22,31 @@ const testing = ref(false)
 const saving = ref(false)
 const testResult = ref<ServerTestResult | null>(null)
 const err = ref('')
+const probeFailed = ref(false)
+const urlInputEl = ref<HTMLInputElement | null>(null)
+
+function validateServerUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return '请先输入 FlashHub 服务器地址'
+  try {
+    const candidate = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '服务器地址仅支持 HTTP 或 HTTPS 协议'
+    }
+    if (!parsed.hostname) {
+      return '服务器地址格式无效，请检查域名或 IP'
+    }
+    return null
+  } catch {
+    return '服务器地址格式无效，请输入有效的 HTTP / HTTPS 地址'
+  }
+}
+
+function onUrlInput() {
+  err.value = ''
+  probeFailed.value = false
+}
 
 onMounted(async () => {
   if (!tauriDesktop) return
@@ -36,13 +61,17 @@ onMounted(async () => {
 
 async function onTest() {
   const raw = serverUrl.value.trim()
-  if (!raw) {
-    err.value = '请先输入 FlashHub 服务器地址'
+  const validationErr = validateServerUrl(raw)
+  if (validationErr) {
+    err.value = validationErr
     testResult.value = null
+    probeFailed.value = false
+    urlInputEl.value?.focus()
     return
   }
   testing.value = true
   err.value = ''
+  probeFailed.value = false
   testResult.value = null
   try {
     const res = await testServerUrl(raw)
@@ -51,9 +80,11 @@ async function onTest() {
       serverUrl.value = res.normalized_url
     } else if (!res.ok) {
       err.value = res.error || '无法连接到该服务器，请检查地址与网络'
+      probeFailed.value = true
     }
   } catch (e: any) {
     err.value = e?.message || '连接测试失败'
+    probeFailed.value = true
   } finally {
     testing.value = false
   }
@@ -61,12 +92,16 @@ async function onTest() {
 
 async function onSaveAndConnect() {
   const raw = serverUrl.value.trim()
-  if (!raw) {
-    err.value = '请输入 FlashHub 服务器地址'
+  const validationErr = validateServerUrl(raw)
+  if (validationErr) {
+    err.value = validationErr
+    probeFailed.value = false
+    urlInputEl.value?.focus()
     return
   }
   saving.value = true
   err.value = ''
+  probeFailed.value = false
   try {
     // 若尚未测试通过，先测一次以给出清晰反馈
     if (!testResult.value?.ok || testResult.value.normalized_url !== raw) {
@@ -74,6 +109,7 @@ async function onSaveAndConnect() {
       testResult.value = check
       if (!check.ok) {
         err.value = check.error || '服务器连通性校验未通过，请确认地址正确'
+        probeFailed.value = true
         saving.value = false
         return
       }
@@ -82,6 +118,27 @@ async function onSaveAndConnect() {
     await saveServerUrl(serverUrl.value.trim())
   } catch (e: any) {
     err.value = e?.message || '保存服务器地址失败'
+    probeFailed.value = true
+  } finally {
+    saving.value = false
+  }
+}
+
+async function onForceConnect() {
+  const raw = serverUrl.value.trim()
+  const validationErr = validateServerUrl(raw)
+  if (validationErr) {
+    err.value = validationErr
+    urlInputEl.value?.focus()
+    return
+  }
+  saving.value = true
+  err.value = ''
+  try {
+    await saveServerUrl(raw)
+  } catch (e: any) {
+    err.value = e?.message || '保存服务器地址失败'
+    probeFailed.value = true
   } finally {
     saving.value = false
   }
@@ -159,16 +216,18 @@ async function onSaveAndConnect() {
               />
               <input
                 id="server-url"
+                ref="urlInputEl"
                 v-model="serverUrl"
                 type="url"
-                class="field min-h-[44px] pl-9 font-mono text-[13px]"
+                class="field field-with-icon min-h-[44px] pl-10 font-mono text-[13px]"
                 placeholder="https://hub.example.com:8443"
                 autocorrect="off"
                 autocapitalize="none"
                 spellcheck="false"
                 enterkeyhint="done"
-                aria-describedby="server-url-hint"
-                @input="err = ''"
+                :aria-invalid="err ? 'true' : 'false'"
+                :aria-describedby="err ? 'server-url-hint server-url-error' : 'server-url-hint'"
+                @input="onUrlInput"
               />
             </div>
           </div>
@@ -204,12 +263,26 @@ async function onSaveAndConnect() {
           <!-- 校验或保存错误 -->
           <div
             v-if="err"
+            id="server-url-error"
             role="alert"
-            class="flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12.5px]"
+            class="space-y-2.5 rounded-xl border px-3.5 py-3 text-[12.5px]"
             style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
           >
-            <XCircle class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span class="break-words">{{ err }}</span>
+            <div class="flex items-start gap-2">
+              <XCircle class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span class="break-words">{{ err }}</span>
+            </div>
+            <div v-if="probeFailed" class="pt-0.5">
+              <button
+                type="button"
+                class="btn min-h-[44px] w-full justify-center text-[12.5px]"
+                :disabled="saving || testing"
+                @click="onForceConnect"
+              >
+                <span>{{ saving ? '正在打开…' : '忽略探测，直接打开该地址' }}</span>
+                <ArrowRight class="h-4 w-4 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
           </div>
 
           <div class="flex flex-col gap-2 sm:flex-row">

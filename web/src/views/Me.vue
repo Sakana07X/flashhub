@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, type Component } from 'vue'
+import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import {
   ArrowRight,
+  Check,
   Download,
   ExternalLink,
   LogOut,
@@ -15,17 +16,20 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-vue-next'
-import { setToken } from '../api'
+import { api, fmtTime, setToken, type ServerUpdateStatus, type UpdateMode } from '../api'
 import {
   checkUpdate,
   getAppVersion,
   getDesktopConfig,
+  getUpdateStatus,
   hasTauriEventApi,
   installUpdate,
   isTauriEnv,
+  listenDesktopUpdateAvailable,
   openExternalUrl,
   openServerSetup,
-  type UpdateCheckResult,
+  saveUpdateConfig,
+  type DesktopUpdateStatus,
 } from '../desktop'
 import { clearOfflineCache, isLocalOfflineOrigin, offlineState } from '../offline'
 import { setTheme, themeState as theme, type Theme } from '../theme'
@@ -43,13 +47,56 @@ const appearances: { value: Theme; label: string; icon: Component }[] = [
 const serverUrl = ref('')
 const appVersion = ref('')
 
-// 更新状态
+// 更新状态与策略
+const UPDATE_INTERVAL_OPTIONS = [
+  { value: 6, label: '每 6 小时' },
+  { value: 12, label: '每 12 小时' },
+  { value: 24, label: '每天（24 小时）' },
+  { value: 72, label: '每 3 天（72 小时）' },
+  { value: 168, label: '每周（168 小时）' },
+]
+
 const checkingUpdate = ref(false)
 const installingUpdate = ref(false)
-const updateInfo = ref<UpdateCheckResult | null>(null)
+const savingPolicy = ref(false)
+const updateInfo = ref<DesktopUpdateStatus | null>(null)
+const policyMode = ref<UpdateMode>('manual')
+const policyIntervalHours = ref<number>(24)
+const policyMsg = ref('')
 const updateErr = ref('')
 const updateProgress = ref<number | null>(null)
 const hasEventApi = hasTauriEventApi()
+const serverUpdate = ref<ServerUpdateStatus | null>(null)
+let unlistenUpdate: (() => void) | null = null
+
+const desktopStateLabel = computed(() => {
+  const s = updateInfo.value?.state
+  switch (s) {
+    case 'checking':
+      return '正在检查更新'
+    case 'downloading':
+      return '正在下载安装包'
+    case 'installing':
+      return '正在安装更新'
+    case 'failed':
+      return '上次检查或安装失败'
+    default:
+      return '空闲'
+  }
+})
+
+function syncDesktopStatus(st: DesktopUpdateStatus | null) {
+  if (!st) return
+  updateInfo.value = st
+  if (st.current_version) appVersion.value = st.current_version
+  policyMode.value = st.mode === 'auto' ? 'auto' : 'manual'
+  if (typeof st.interval_hours === 'number' && st.interval_hours > 0) {
+    policyIntervalHours.value = st.interval_hours
+  }
+  if (st.error) {
+    updateErr.value = st.error
+  }
+}
 
 const displayServer = computed(() => {
   if (serverUrl.value) return serverUrl.value
@@ -59,15 +106,71 @@ const displayServer = computed(() => {
 })
 
 onMounted(async () => {
+  if (!offlineState.active && !localOffline) {
+    api
+      .serverUpdateStatus()
+      .then((res) => {
+        serverUpdate.value = res
+      })
+      .catch(() => {
+        /* 静默忽略 */
+      })
+  }
   if (!tauriDesktop) return
-  const [cfg, ver] = await Promise.allSettled([getDesktopConfig(), getAppVersion()])
+  const [cfg, ver, st] = await Promise.allSettled([
+    getDesktopConfig(),
+    getAppVersion(),
+    getUpdateStatus(),
+  ])
   if (cfg.status === 'fulfilled' && cfg.value) {
     if (cfg.value.server) serverUrl.value = cfg.value.server
+    if (cfg.value.update) {
+      policyMode.value = cfg.value.update.mode === 'auto' ? 'auto' : 'manual'
+      if (cfg.value.update.interval_hours > 0) {
+        policyIntervalHours.value = cfg.value.update.interval_hours
+      }
+    }
   }
   if (ver.status === 'fulfilled' && ver.value) {
     appVersion.value = ver.value
   }
+  if (st.status === 'fulfilled' && st.value) {
+    syncDesktopStatus(st.value)
+  }
+  unlistenUpdate = await listenDesktopUpdateAvailable((status) => {
+    syncDesktopStatus(status)
+  })
 })
+
+onUnmounted(() => {
+  if (unlistenUpdate) {
+    try {
+      unlistenUpdate()
+    } catch {
+      /* ignore */
+    }
+    unlistenUpdate = null
+  }
+})
+
+async function onSavePolicy() {
+  if (!tauriDesktop || savingPolicy.value) return
+  savingPolicy.value = true
+  updateErr.value = ''
+  policyMsg.value = ''
+  try {
+    const res = await saveUpdateConfig({
+      mode: policyMode.value,
+      interval_hours: Number(policyIntervalHours.value) || 24,
+    })
+    syncDesktopStatus(res)
+    policyMsg.value = '更新策略已保存'
+  } catch (e: any) {
+    updateErr.value = e?.message || '保存更新策略失败'
+  } finally {
+    savingPolicy.value = false
+  }
+}
 
 async function onSwitchServer() {
   if (tauriDesktop) {
@@ -81,14 +184,11 @@ async function onCheckUpdate() {
   if (!tauriDesktop || checkingUpdate.value) return
   checkingUpdate.value = true
   updateErr.value = ''
+  policyMsg.value = ''
   updateProgress.value = null
   try {
     const res = await checkUpdate()
-    updateInfo.value = res
-    if (res?.current_version) appVersion.value = res.current_version
-    if (res?.error) {
-      updateErr.value = res.error
-    }
+    syncDesktopStatus(res)
   } catch (e: any) {
     updateErr.value = e?.message || '检查更新失败，请稍后重试'
   } finally {
@@ -199,13 +299,22 @@ function logout() {
     </section>
 
     <!-- 桌面客户端更新卡片（仅 Tauri 桌面端显示） -->
-    <section v-if="tauriDesktop" class="glass space-y-3 px-4 py-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="text-[13px] font-medium">桌面客户端更新</h2>
-          <p class="mt-0.5 text-[12px] muted">
-            当前版本：{{ appVersion ? `v${appVersion}` : '读取中…' }}
-          </p>
+    <section v-if="tauriDesktop" class="glass space-y-4 px-4 py-4">
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-[13px] font-medium">桌面客户端更新</h2>
+            <span v-if="appVersion" class="badge font-mono">v{{ appVersion }}</span>
+            <span v-if="updateInfo?.available && updateInfo?.version" class="badge badge-ok font-mono">
+              有新版本 v{{ updateInfo.version }}
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] muted">
+            <span>状态：{{ desktopStateLabel }}</span>
+            <span>
+              上次检查：{{ updateInfo?.last_checked_at ? fmtTime(updateInfo.last_checked_at) : '尚未检查' }}
+            </span>
+          </div>
         </div>
         <button
           type="button"
@@ -218,12 +327,92 @@ function logout() {
             :class="{ 'animate-spin': checkingUpdate }"
             aria-hidden="true"
           />
-          <span>{{ checkingUpdate ? '检查中…' : '检查更新' }}</span>
+          <span>{{ checkingUpdate ? '检查中…' : '立即检查' }}</span>
         </button>
       </div>
 
+      <!-- 更新方式与检查周期 -->
+      <div class="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5">
+        <fieldset class="space-y-2">
+          <legend class="text-[12px] font-medium dim">更新方式</legend>
+          <div class="grid gap-2 sm:grid-cols-2">
+            <label class="policy-option">
+              <input
+                v-model="policyMode"
+                type="radio"
+                name="desktop-update-mode"
+                value="manual"
+                class="sr-only"
+                @change="policyMsg = ''"
+              />
+              <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                <span>手动更新</span>
+                <Check
+                  v-if="policyMode === 'manual'"
+                  class="h-4 w-4 shrink-0"
+                  style="color: var(--accent)"
+                  aria-hidden="true"
+                />
+              </span>
+              <span class="text-[11.5px] leading-4 muted">
+                仅在发现新版本时给出提示，由你决定何时安装
+              </span>
+            </label>
+            <label class="policy-option">
+              <input
+                v-model="policyMode"
+                type="radio"
+                name="desktop-update-mode"
+                value="auto"
+                class="sr-only"
+                @change="policyMsg = ''"
+              />
+              <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                <span>自动更新</span>
+                <Check
+                  v-if="policyMode === 'auto'"
+                  class="h-4 w-4 shrink-0"
+                  style="color: var(--accent)"
+                  aria-hidden="true"
+                />
+              </span>
+              <span class="text-[11.5px] leading-4 muted">
+                按设定周期自动检查、验签下载并重启更新
+              </span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
+          <label class="block flex-1">
+            <span class="text-[12px] font-medium dim">检查 / 更新周期</span>
+            <select
+              v-model.number="policyIntervalHours"
+              class="field mt-1 min-h-[44px]"
+              @change="policyMsg = ''"
+            >
+              <option v-for="opt in UPDATE_INTERVAL_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn btn-primary min-h-[44px] shrink-0"
+            :disabled="savingPolicy || installingUpdate"
+            @click="onSavePolicy"
+          >
+            {{ savingPolicy ? '保存中…' : '保存更新策略' }}
+          </button>
+        </div>
+
+        <p v-if="policyMsg" role="status" aria-live="polite" class="text-[12px]" style="color: var(--ok)">
+          {{ policyMsg }}
+        </p>
+      </div>
+
       <div
-        v-if="updateInfo && !updateInfo.available && !updateErr"
+        v-if="updateInfo && !updateInfo.available && !updateErr && updateInfo.last_checked_at"
         role="status"
         aria-live="polite"
         class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-2.5 text-[12.5px] dim"
@@ -320,9 +509,15 @@ function logout() {
     <section class="glass px-4 py-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="min-w-0">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <ShieldCheck class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
             <h2 class="text-[13px] font-medium">服务端管理后台</h2>
+            <span
+              v-if="serverUpdate?.available && serverUpdate?.latest_version"
+              class="badge badge-ok font-mono"
+            >
+              新版本 v{{ serverUpdate.latest_version }}
+            </span>
           </div>
           <p class="mt-1 text-[12px] muted">
             查看处理管道与采集端心跳、审批群来源、编辑过滤规则、角色卡与系统设置。

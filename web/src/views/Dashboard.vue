@@ -7,6 +7,7 @@ import {
   fmtTime,
   type CollectorRow,
   type ImportantRow,
+  type ServerUpdateStatus,
   type SourceRow,
   type StatusResp,
 } from '../api'
@@ -21,6 +22,7 @@ import {
 } from '../offline'
 
 const st = ref<StatusResp | null>(null)
+const serverUpdate = ref<ServerUpdateStatus | null>(null)
 const collectors = ref<CollectorRow[]>([])
 const important = ref<ImportantRow[]>([])
 const pending = ref<SourceRow[]>([])
@@ -83,11 +85,12 @@ async function load() {
     return
   }
 
-  const [a, b, c, d] = await Promise.allSettled([
+  const [a, b, c, d, u] = await Promise.allSettled([
     api.status(),
     api.important(6),
     api.sources('pending'),
     api.collectors(),
+    api.serverUpdateStatus(),
   ])
   const netFailed =
     (a.status === 'rejected' && isNetworkError(a.reason)) ||
@@ -112,6 +115,7 @@ async function load() {
   }
   if (b.status === 'fulfilled') important.value = b.value.items
   if (c.status === 'fulfilled') pending.value = c.value.items
+  if (u.status === 'fulfilled') serverUpdate.value = u.value
   loading.value = false
 
   if (a.status === 'fulfilled' || b.status === 'fulfilled') {
@@ -134,8 +138,17 @@ onMounted(load)
 <template>
   <div class="mx-auto max-w-4xl space-y-4">
     <header class="flex items-end justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-semibold tracking-tight">概览</h1>
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="text-xl font-semibold tracking-tight">概览</h1>
+          <RouterLink
+            v-if="!offlineMode && serverUpdate?.available && serverUpdate?.latest_version"
+            to="/admin/settings"
+            class="badge badge-ok font-mono transition-opacity hover:opacity-85"
+          >
+            新版本 v{{ serverUpdate.latest_version }} →
+          </RouterLink>
+        </div>
         <p class="text-[12px] muted">
           {{
             offlineMode
