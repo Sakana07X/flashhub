@@ -4,7 +4,7 @@ import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { Menu, RefreshCw, WifiOff } from 'lucide-vue-next'
 import { fmtTime, setToken } from './api'
 import { installViewTransitions, nav } from './nav'
-import { offlineState, retryReconnect } from './offline'
+import { clearOfflineCache, offlineState, retryReconnect } from './offline'
 import { cycleTheme, themeLabel } from './theme'
 import ThemeIcon from './components/ThemeIcon.vue'
 
@@ -51,6 +51,7 @@ async function onRetryReconnect() {
 
 function logout() {
   setToken('')
+  void clearOfflineCache()
   router.push('/login')
 }
 </script>

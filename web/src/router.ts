@@ -1,5 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { hasOfflineQuery, markOffline, offlineState } from './offline'
+import {
+  hasOfflineQuery,
+  hasOfflineSession,
+  isLocalOfflineOrigin,
+  markOffline,
+  offlineState,
+} from './offline'
 
 const routes = [
   { path: '/', redirect: '/dashboard' },
@@ -20,9 +26,15 @@ const router = createRouter({ history: createWebHistory(), routes })
 
 router.beforeEach((to) => {
   const token = localStorage.getItem('flashhub.token')
-  const offlineMode = offlineState.active || to.query.offline === '1' || hasOfflineQuery()
+  const localOffline = isLocalOfflineOrigin()
+  const wantsOffline =
+    offlineState.active ||
+    to.query.offline === '1' ||
+    hasOfflineQuery() ||
+    (localOffline && hasOfflineSession())
+  const canUseOffline = localOffline || Boolean(token)
 
-  if (offlineMode) {
+  if (wantsOffline && canUseOffline) {
     if (!offlineState.active) markOffline()
     if (to.path === '/' || to.path === '/index.html' || to.path === '/login') return '/dashboard'
     if (!token && !OFFLINE_ALLOWED.has(to.path)) return '/dashboard'

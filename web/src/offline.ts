@@ -11,6 +11,7 @@ const DB_NAME = 'flashhub-offline'
 const DB_VERSION = 1
 const STORE_NAME = 'cache'
 const SNAPSHOT_KEY = 'snapshot'
+const OFFLINE_SESSION_KEY = 'flashhub.offline'
 const MAX_ITEMS = 200
 const RECONNECT_TIMEOUT_MS = 3000
 const WARM_SYNC_COOLDOWN_MS = 5 * 60 * 1000
@@ -28,6 +29,38 @@ function getTauriInvoke(): TauriInvoke | null {
 
 export function isTauriEnv(): boolean {
   return getTauriInvoke() !== null
+}
+
+export function isLocalOfflineOrigin(): boolean {
+  if (typeof window === 'undefined') return false
+  return window.location.hostname === 'tauri.localhost' || window.location.protocol === 'tauri:'
+}
+
+export function hasOfflineSession(): boolean {
+  if (typeof sessionStorage === 'undefined') return false
+  try {
+    return sessionStorage.getItem(OFFLINE_SESSION_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function setOfflineSession(active: boolean): void {
+  if (typeof sessionStorage === 'undefined') return
+  try {
+    if (active) sessionStorage.setItem(OFFLINE_SESSION_KEY, '1')
+    else sessionStorage.removeItem(OFFLINE_SESSION_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
+function stripOfflineQuery(): void {
+  if (typeof location === 'undefined' || !hasOfflineQuery()) return
+  const params = new URLSearchParams(location.search)
+  params.delete('offline')
+  const qs = params.toString()
+  history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash)
 }
 
 export function hasOfflineQuery(search?: string): boolean {
@@ -154,6 +187,36 @@ async function writeIdbSnapshot(snapshot: OfflineSnapshot): Promise<boolean> {
   })
 }
 
+async function clearIdbSnapshot(): Promise<void> {
+  const db = await openDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      tx.objectStore(STORE_NAME).delete(SNAPSHOT_KEY)
+      tx.oncomplete = () => {
+        db.close()
+        resolve()
+      }
+      tx.onerror = () => {
+        db.close()
+        resolve()
+      }
+      tx.onabort = () => {
+        db.close()
+        resolve()
+      }
+    } catch {
+      try {
+        db.close()
+      } catch {
+        /* ignore */
+      }
+      resolve()
+    }
+  })
+}
+
 async function readTauriSnapshot(): Promise<OfflineSnapshot | null> {
   const invoke = getTauriInvoke()
   if (!invoke) return null
@@ -167,7 +230,7 @@ async function readTauriSnapshot(): Promise<OfflineSnapshot | null> {
 
 async function fetchServerUrl(): Promise<void> {
   const invoke = getTauriInvoke()
-  if (!invoke || offlineState.serverUrl) return
+  if (!invoke || !isLocalOfflineOrigin() || offlineState.serverUrl) return
   try {
     const url = await invoke<string>('get_server_url')
     if (typeof url === 'string' && url.trim()) {
@@ -176,6 +239,22 @@ async function fetchServerUrl(): Promise<void> {
   } catch {
     /* ignore */
   }
+}
+
+function mergeByIdDesc<T extends { id: number; created_at: number }>(
+  existing: T[],
+  incoming: T[],
+): T[] {
+  const byId = new Map<number, T>()
+  for (const item of existing) {
+    byId.set(item.id, item)
+  }
+  for (const item of incoming) {
+    byId.set(item.id, item)
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.created_at - a.created_at || b.id - a.id)
+    .slice(0, MAX_ITEMS)
 }
 
 let writeQueue: Promise<void> = Promise.resolve()
@@ -190,8 +269,12 @@ function enqueueSnapshotUpdate(
         const current = await readIdbSnapshot()
         const next: OfflineSnapshot = {
           synced_at: Date.now(),
-          important: (patch.important ?? current?.important ?? []).slice(0, MAX_ITEMS),
-          pushes: (patch.pushes ?? current?.pushes ?? []).slice(0, MAX_ITEMS),
+          important: patch.important
+            ? mergeByIdDesc(current?.important ?? [], patch.important)
+            : (current?.important ?? []).slice(0, MAX_ITEMS),
+          pushes: patch.pushes
+            ? mergeByIdDesc(current?.pushes ?? [], patch.pushes)
+            : (current?.pushes ?? []).slice(0, MAX_ITEMS),
         }
         const saved = await writeIdbSnapshot(next)
         offlineState.syncedAt = next.synced_at
@@ -204,6 +287,30 @@ function enqueueSnapshotUpdate(
         }
       } catch {
         /* 隐私模式或存储受限时静默降级 */
+      }
+    })
+  return writeQueue
+}
+
+export function clearOfflineCache(): Promise<void> {
+  setOfflineSession(false)
+  offlineState.syncedAt = null
+  lastWarmSyncAt = 0
+  writeQueue = writeQueue
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await clearIdbSnapshot()
+        const invoke = getTauriInvoke()
+        if (invoke) {
+          void invoke('save_offline_cache', {
+            snapshot: { synced_at: 0, important: [], pushes: [] },
+          }).catch(() => {
+            /* ignore */
+          })
+        }
+      } catch {
+        /* ignore */
       }
     })
   return writeQueue
@@ -237,6 +344,9 @@ export async function loadOfflineSnapshot(): Promise<OfflineSnapshot | null> {
 
 export function markOffline(): void {
   offlineState.active = true
+  if (isLocalOfflineOrigin() || (isTauriEnv() && hasOfflineQuery())) {
+    setOfflineSession(true)
+  }
   if (offlineState.syncedAt === null) {
     void loadOfflineSnapshot()
   }
@@ -246,6 +356,31 @@ export function markOffline(): void {
 export function markOnline(): void {
   offlineState.active = false
   offlineState.reconnectFailed = false
+  setOfflineSession(false)
+}
+
+export async function probeHealth(timeoutMs = RECONNECT_TIMEOUT_MS): Promise<boolean> {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    let res = await fetch('/api/health', {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    if (res.status === 405) {
+      res = await fetch('/api/health', {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      })
+    }
+    return res.ok
+  } catch {
+    return false
+  } finally {
+    window.clearTimeout(timer)
+  }
 }
 
 export async function retryReconnect(): Promise<boolean> {
@@ -255,7 +390,7 @@ export async function retryReconnect(): Promise<boolean> {
 
   try {
     const invoke = getTauriInvoke()
-    if (invoke) {
+    if (invoke && isLocalOfflineOrigin()) {
       const ok = await invoke<boolean>('reconnect_server')
       if (ok) {
         markOnline()
@@ -265,35 +400,13 @@ export async function retryReconnect(): Promise<boolean> {
       return false
     }
 
-    const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), RECONNECT_TIMEOUT_MS)
-    try {
-      let res = await fetch('/api/health', {
-        method: 'HEAD',
-        cache: 'no-store',
-        signal: controller.signal,
-      })
-      if (res.status === 405) {
-        res = await fetch('/api/health', {
-          method: 'GET',
-          cache: 'no-store',
-          signal: controller.signal,
-        })
-      }
-      if (!res.ok) {
-        offlineState.reconnectFailed = true
-        return false
-      }
-    } finally {
-      window.clearTimeout(timer)
+    const ok = await probeHealth(RECONNECT_TIMEOUT_MS)
+    if (!ok) {
+      offlineState.reconnectFailed = true
+      return false
     }
 
-    if (typeof location !== 'undefined' && hasOfflineQuery()) {
-      const params = new URLSearchParams(location.search)
-      params.delete('offline')
-      const qs = params.toString()
-      history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash)
-    }
+    stripOfflineQuery()
     markOnline()
     return true
   } catch {
@@ -325,18 +438,35 @@ export function runWarmOfflineSync(task: () => Promise<unknown>): void {
 
 function initOfflineState(): void {
   if (typeof window === 'undefined') return
-  const initialOffline = hasOfflineQuery() || (typeof navigator !== 'undefined' && !navigator.onLine)
+  const localOffline = isLocalOfflineOrigin()
+  const hasToken = Boolean(localStorage.getItem('flashhub.token'))
+  const initialOffline =
+    (localOffline && (isTauriEnv() || hasOfflineQuery() || hasOfflineSession())) ||
+    (hasToken && (hasOfflineQuery() || (typeof navigator !== 'undefined' && !navigator.onLine)))
   if (initialOffline) {
     markOffline()
   }
 
   window.addEventListener('offline', () => {
-    markOffline()
+    if (isLocalOfflineOrigin() || localStorage.getItem('flashhub.token')) {
+      markOffline()
+    }
   })
 
   window.addEventListener('online', () => {
-    if (isTauriEnv() && hasOfflineQuery()) return
-    markOnline()
+    if (!offlineState.active) return
+    if (isLocalOfflineOrigin()) {
+      if (isTauriEnv()) {
+        void retryReconnect()
+      }
+      return
+    }
+    void probeHealth(RECONNECT_TIMEOUT_MS).then((ok) => {
+      if (ok) {
+        stripOfflineQuery()
+        markOnline()
+      }
+    })
   })
 }
 

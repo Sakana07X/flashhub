@@ -209,7 +209,7 @@ body {
 }
 .btn-danger:hover {
   border-color: var(--danger);
-  background: color-mix(in oklab, var(--danger-bg) 160%, transparent);
+  background: color-mix(in oklab, var(--danger) 22%, transparent);
 }
 
 .tab-list {

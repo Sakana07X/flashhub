@@ -132,6 +132,7 @@ async function testPush() {
 const pairName = ref('')
 const pairBusy = ref(false)
 const pairInfo = ref<PairCodeResp | null>(null)
+const pairDeadlineMs = ref(0)
 const pairCopied = ref(false)
 const nowMs = ref(Date.now())
 let pairTimer: number | null = null
@@ -144,8 +145,8 @@ const deviceMsg = ref('')
 const revokingId = ref('')
 
 const pairRemainingSec = computed(() => {
-  if (!pairInfo.value) return 0
-  return Math.max(0, Math.ceil((pairInfo.value.expires_at - nowMs.value) / 1000))
+  if (!pairInfo.value || pairDeadlineMs.value <= 0) return 0
+  return Math.max(0, Math.ceil((pairDeadlineMs.value - nowMs.value) / 1000))
 })
 
 const pairCountdownText = computed(() => {
@@ -167,7 +168,7 @@ function startPairTimer() {
   nowMs.value = Date.now()
   pairTimer = window.setInterval(() => {
     nowMs.value = Date.now()
-    if (pairInfo.value && pairInfo.value.expires_at <= nowMs.value) {
+    if (pairDeadlineMs.value <= nowMs.value) {
       stopPairTimer()
     }
   }, 1000)
@@ -181,6 +182,7 @@ async function generatePairCode() {
   try {
     const res = await api.createPairCode(pairName.value.trim() || undefined)
     pairInfo.value = res
+    pairDeadlineMs.value = Date.now() + Math.max(0, res.ttl_sec) * 1000
     startPairTimer()
   } catch (e: any) {
     deviceErr.value = e?.message || '生成配对码失败'
@@ -400,7 +402,7 @@ onUnmounted(() => {
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="truncate text-[13px] font-medium">{{ d.name }}</span>
-                <span v-if="d.active" class="badge badge-ok">使用中</span>
+                <span v-if="d.active" class="badge badge-ok">有效</span>
                 <span v-else class="badge badge-danger">已吊销</span>
               </div>
               <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] muted">

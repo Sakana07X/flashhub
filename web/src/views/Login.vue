@@ -148,6 +148,7 @@ async function submitToken() {
           class="tab-btn"
           type="button"
           role="tab"
+          aria-controls="panel-pair"
           :aria-selected="mode === 'pair'"
           :tabindex="mode === 'pair' ? 0 : -1"
           @click="selectMode('pair')"
@@ -161,6 +162,7 @@ async function submitToken() {
           class="tab-btn"
           type="button"
           role="tab"
+          aria-controls="panel-token"
           :aria-selected="mode === 'token'"
           :tabindex="mode === 'token' ? 0 : -1"
           @click="selectMode('token')"
@@ -171,11 +173,12 @@ async function submitToken() {
       </div>
 
       <div
+        id="panel-pair"
         role="tabpanel"
         aria-labelledby="tab-pair"
         :hidden="mode !== 'pair'"
       >
-        <form class="space-y-3" @submit.prevent="submitPair">
+        <form class="space-y-3" novalidate @submit.prevent="submitPair">
           <div>
             <label class="block text-[12px] font-medium dim" for="pair-code">6 位配对码</label>
             <p id="pair-code-hint" class="mt-0.5 text-[11px] muted">
@@ -219,6 +222,7 @@ async function submitToken() {
       </div>
 
       <div
+        id="panel-token"
         role="tabpanel"
         aria-labelledby="tab-token"
         :hidden="mode !== 'token'"
