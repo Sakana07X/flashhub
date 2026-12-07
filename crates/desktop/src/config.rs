@@ -154,7 +154,7 @@ fn mask_secret(s: &str) -> String {
     if n == 0 {
         return String::new();
     }
-    if n <= 4 {
+    if n <= 6 {
         return "*".repeat(n);
     }
     let head: String = s.chars().take(2).collect();
@@ -371,6 +371,10 @@ mod tests {
         let public = reloaded.to_public();
         assert!(public.relay.has_collector_token);
         assert!(!public.relay.collector_token_masked.contains("123456"));
+        assert_eq!(mask_secret(""), "");
+        assert_eq!(mask_secret("abcde"), "*****");
+        assert_eq!(mask_secret("abcdef"), "******");
+        assert_eq!(mask_secret("abcdefg"), "ab***fg");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

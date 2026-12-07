@@ -76,10 +76,26 @@ jobs:
         run: cargo build --release --locked -p flash-hub-server -p flash-hub-cli -p flash-hub-relay
       - name: 打包桌面端（NSIS）
         working-directory: crates/desktop
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+            $tmpCfg = Join-Path ([System.IO.Path]::GetTempPath()) "tauri-no-updater-$PID.json"
+            '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $tmpCfg -Encoding utf8NoBOM
+            try {
+              npx --yes @tauri-apps/cli@2 build --bundles nsis --config $tmpCfg
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Remove-Item $tmpCfg -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            npx --yes @tauri-apps/cli@2 build --bundles nsis
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: 打包
         shell: pwsh
         run: |

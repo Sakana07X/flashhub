@@ -671,6 +671,10 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
                 telemetry.set_heartbeat_at(now_ms());
                 telemetry.clear_error();
             }
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                tracing::debug!("服务端尚未启用 /api/collector/heartbeat 接口 (HTTP 404)");
+                telemetry.push_log("心跳接口未启用 (HTTP 404)，已跳过本次上报");
+            }
             Ok(resp) => {
                 let code = resp.status();
                 tracing::warn!(%code, "采集器心跳返回非成功状态");
@@ -812,8 +816,17 @@ async fn bridge(
         if *shutdown_rx.borrow() {
             break;
         }
-        match tokio_tungstenite::connect_async(&url).await {
-            Ok((ws, _)) => {
+        let connect_fut = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(&url),
+        );
+        let connect_res = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            res = connect_fut => res,
+        };
+
+        match connect_res {
+            Ok(Ok((ws, _))) => {
                 tracing::info!(url = %clean_url, "上游已连接");
                 telemetry.push_log(format!("上游已连接: {clean_url}"));
                 let (mut sink, mut stream) = ws.split();
@@ -825,7 +838,8 @@ async fn bridge(
                         }
                         incoming = stream.next() => match incoming {
                             Some(Ok(WsMsg::Text(t))) => {
-                                if let Some(tx) = local.lock().await.as_ref() {
+                                let tx = local.lock().await.clone();
+                                if let Some(tx) = tx {
                                     let _ = tx.send(t.to_string()).await;
                                 }
                             }
@@ -848,9 +862,13 @@ async fn bridge(
                 tracing::warn!(url = %clean_url, "上游断开，准备重连");
                 telemetry.push_log(format!("上游断开，准备重连: {clean_url}"));
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(url = %clean_url, "上游连接失败: {e}");
                 telemetry.record_error(format!("上游连接失败 ({clean_url}): {e}"));
+            }
+            Err(_) => {
+                tracing::warn!(url = %clean_url, "上游连接超时");
+                telemetry.record_error(format!("上游连接超时 ({clean_url})"));
             }
         }
         tokio::select! {
@@ -995,6 +1013,50 @@ mod tests {
         let rebound = tokio::net::TcpListener::bind(addr).await;
         assert!(rebound.is_ok(), "port should be released after stop");
         drop(rebound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_exits_promptly_when_upstream_handshake_stalls() {
+        // 接受 TCP 连接但永不回复 WS 握手，模拟上游黑洞
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bh_addr = blackhole.local_addr().unwrap();
+        let _accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = blackhole.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "flashhub-relay-blackhole-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = RelayConfig {
+            listen: "127.0.0.1:0".into(),
+            db: dir.join("relay.sqlite"),
+            server: "http://127.0.0.1:9".into(),
+            token: Some("collector-secret".into()),
+            account: "small".into(),
+            batch: 20,
+            poll_secs: 60,
+            upstream: Some(format!("ws://{bh_addr}/onebot/small")),
+            heartbeat_name: None,
+        };
+
+        let handle = start_relay(cfg).await.expect("start_relay succeeds");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // stop() 应在 1 秒内返回，不等待 10 秒握手超时
+        tokio::time::timeout(Duration::from_secs(2), handle.stop())
+            .await
+            .expect("stop should abort stalled upstream handshake promptly");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
