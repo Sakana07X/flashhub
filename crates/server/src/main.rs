@@ -1,4 +1,5 @@
 mod api;
+mod collector_api;
 mod device_api;
 mod hotcfg;
 mod persona_api;
@@ -175,6 +176,8 @@ pub(crate) fn build_api_router(state: AppState) -> Router {
         .route("/api/sources/{id}", patch(patch_source))
         .route("/api/messages", get(api::list_messages))
         .route("/api/important", get(api::list_important))
+        .route("/api/important/{id}", patch(api::patch_important))
+        .route("/api/collectors", get(collector_api::get_collectors))
         .route("/api/pushes", get(api::list_pushes))
         .route("/api/outbound", get(api::list_outbound))
         .route("/api/push/test", post(api::push_test))
@@ -220,6 +223,7 @@ pub(crate) fn build_api_router(state: AppState) -> Router {
         ));
     let collector_api = Router::new()
         .route("/api/ingest", post(api::ingest))
+        .route("/api/collector/heartbeat", post(collector_api::heartbeat))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api::require_collector,
@@ -254,7 +258,8 @@ fn spawn_batch_flush(state: AppState) {
             };
             for batch in batches {
                 state.stats.lock().await.batches += 1;
-                let Some(llm) = state.snapshot().await.llm.clone() else {
+                let hot = state.snapshot().await;
+                let Some(llm) = hot.llm.clone() else {
                     tracing::info!(
                         group = %batch.group_id,
                         count = batch.messages.len(),
@@ -266,9 +271,12 @@ fn spawn_batch_flush(state: AppState) {
                 let pool = state.pool.clone();
                 let stats = state.stats.clone();
                 let push_for_judge = state.push.clone();
-                let threshold = state.snapshot().await.push.important_threshold;
+                let threshold = hot.push.important_threshold;
+                let categories = hot.categories.clone();
                 tokio::spawn(async move {
-                    match flash_hub_core::llm::judge(&llm, &batch).await {
+                    match flash_hub_core::llm::judge_with_categories(&llm, &batch, &categories)
+                        .await
+                    {
                         Ok(j) => {
                             let mut s = stats.lock().await;
                             s.judged += 1;
@@ -394,6 +402,9 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
     let st = s.stats.lock().await;
     let pending = s.agg.lock().await.pending();
     let rules = s.rules.read().await.len();
+    let collectors = collector_api::list_collectors(&s.pool, now_ms())
+        .await
+        .unwrap_or_default();
 
     Json(json!({
         "ok": true,
@@ -407,7 +418,7 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "llm": { "enabled": s.snapshot().await.llm.is_some(), "judged": st.judged, "important": st.important, "failed": st.judge_failed },
         "rules": rules,
         "onebot": {"small": "unknown", "big": "unknown"},
-        "collectors": [],
+        "collectors": collectors,
     }))
 }
 

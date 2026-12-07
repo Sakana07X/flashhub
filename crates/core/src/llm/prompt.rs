@@ -11,6 +11,27 @@ pub const SYSTEM: &str = "你是群消息筛选助手。给定一段时间内某
 只输出一个 JSON 对象，不要任何解释或代码块标记，字段如下：\n\
 {\"important\": bool, \"score\": 0到1的小数, \"category\": \"通知|作业|考试|活动|闲聊|其他\", \"summary\": \"不超过40字的中文摘要\", \"action\": \"需要执行的动作，没有则空字符串\", \"deadline\": \"ISO8601 时间或空字符串\"}";
 
+/// 根据自定义分类列表构造系统提示词；若未包含「闲聊」或「其他」，自动补充兜底枚举。
+pub fn system_prompt(categories: &[String]) -> String {
+    let mut cats = crate::runtime::normalize_categories(categories);
+    if !cats.iter().any(|c| c == "闲聊") {
+        cats.push("闲聊".to_string());
+    }
+    if !cats.iter().any(|c| c == "其他") {
+        cats.push("其他".to_string());
+    }
+    let enum_str = cats.join("|");
+    format!(
+        "你是群消息筛选助手。给定一段时间内某个群的聊天记录，判断是否值得提醒用户。\n\
+判断标准：\n\
+1. 含明确的时间、地点、截止日期、任务、考试、活动、报名、集合、缴费等信息 → 重要\n\
+2. 纯闲聊、表情、寒暄、无信息量的应答 → 不重要\n\
+3. 不确定时倾向判为不重要，避免打扰\n\
+只输出一个 JSON 对象，不要任何解释或代码块标记，字段如下：\n\
+{{\"important\": bool, \"score\": 0到1的小数, \"category\": \"{enum_str}\", \"summary\": \"不超过40字的中文摘要\", \"action\": \"需要执行的动作，没有则空字符串\", \"deadline\": \"ISO8601 时间或空字符串\"}}"
+    )
+}
+
 pub fn build_user(batch: &Batch) -> String {
     let mut s = String::new();
     s.push_str(&format!("群：{}\n", batch.group_id));
@@ -48,6 +69,8 @@ pub fn parse(raw: &str) -> Option<Judgement> {
     let category = v
         .get("category")
         .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("其他")
         .to_string();
     let summary = v
@@ -104,5 +127,19 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(parse("抱歉，我无法判断").is_none());
+    }
+
+    #[test]
+    fn system_prompt_includes_custom_categories_and_parse_accepts_them() {
+        let prompt = system_prompt(&["竞赛".into(), "科研".into()]);
+        assert!(prompt.contains("\"category\": \"竞赛|科研|闲聊|其他\""));
+
+        let prompt_with_fallback = system_prompt(&["闲聊".into(), "报销".into(), "其他".into()]);
+        assert!(prompt_with_fallback.contains("\"category\": \"闲聊|报销|其他\""));
+
+        let raw = r#"{"important":true,"score":0.88,"category":"竞赛","summary":"周五前提交竞赛报名表","action":"提交报名表","deadline":""}"#;
+        let j = parse(raw).unwrap();
+        assert!(j.important);
+        assert_eq!(j.category, "竞赛");
     }
 }

@@ -34,6 +34,7 @@ pub struct SettingsPatch {
     pub llm_text_model: Option<String>,
     pub llm_vision_model: Option<String>,
     pub llm_api_key: Option<String>,
+    pub llm_categories: Option<Vec<String>>,
     pub push_max_per_minute: Option<u32>,
     pub push_quiet_hours: Option<Vec<String>>,
     pub push_important_threshold: Option<f32>,
@@ -71,6 +72,27 @@ pub async fn put_settings(State(st): State<AppState>, Json(p): Json<SettingsPatc
 
     if let Some(v) = p.llm_api_key {
         kv.insert(rt::LLM_API_KEY.to_string(), v.trim().to_string());
+    }
+
+    if let Some(list) = p.llm_categories {
+        if list.len() > 20 {
+            return Err(bad("自定义分类最多只能配置 20 项"));
+        }
+        let mut cleaned: Vec<String> = Vec::new();
+        for item in list {
+            let trimmed = item.trim();
+            if trimmed.chars().any(char::is_control) {
+                return Err(bad("分类名不能包含控制字符"));
+            }
+            if trimmed.chars().count() > 16 {
+                return Err(bad("单个分类名不能超过 16 个字符"));
+            }
+            if trimmed.is_empty() || cleaned.iter().any(|existing| existing == trimmed) {
+                continue;
+            }
+            cleaned.push(trimmed.to_string());
+        }
+        kv.insert(rt::LLM_CATEGORIES.to_string(), cleaned.join(","));
     }
 
     if let Some(v) = p.push_max_per_minute {

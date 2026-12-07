@@ -1,15 +1,39 @@
 //! 面板 API：鉴权中间件与只读查询。
 use crate::state::AppState;
 use axum::Json;
-use axum::extract::{Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
+use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn internal_json(msg: impl Into<String>) -> Value {
+    json!({"ok": false, "error": {"code": "INTERNAL", "message": msg.into()}})
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
@@ -90,22 +114,26 @@ pub async fn list_messages(
             );
         }
     };
-    let items: Vec<Value> = rows
+    let items: Vec<Value> = match rows
         .iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "platform": r.get::<String, _>("platform"),
-                "group_id": r.get::<String, _>("group_id"),
-                "group_name": r.get::<Option<String>, _>("group_name"),
-                "sender_id": r.get::<String, _>("sender_id"),
-                "sender_name": r.get::<Option<String>, _>("sender_name"),
-                "message_id": r.get::<String, _>("message_id"),
-                "text": r.get::<String, _>("text"),
-                "ts": r.get::<i64, _>("ts"),
-            })
+        .map(|r| -> Result<Value, sqlx::Error> {
+            Ok(json!({
+                "id": r.try_get::<i64, _>("id")?,
+                "platform": r.try_get::<String, _>("platform")?,
+                "group_id": r.try_get::<String, _>("group_id")?,
+                "group_name": r.try_get::<Option<String>, _>("group_name")?,
+                "sender_id": r.try_get::<String, _>("sender_id")?,
+                "sender_name": r.try_get::<Option<String>, _>("sender_name")?,
+                "message_id": r.try_get::<String, _>("message_id")?,
+                "text": r.try_get::<String, _>("text")?,
+                "ts": r.try_get::<i64, _>("ts")?,
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(items) => items,
+        Err(e) => return Json(internal_json(e.to_string())),
+    };
     let next = items
         .last()
         .and_then(|v| v.get("id"))
@@ -118,50 +146,246 @@ pub struct LimitQuery {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ImportantQuery {
+    pub category: Option<String>,
+    pub source: Option<String>,
+    pub q: Option<String>,
+    pub handled: Option<String>,
+    pub has_deadline: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+}
+
 pub async fn list_important(
     State(st): State<AppState>,
-    Query(q): Query<LimitQuery>,
-) -> Json<Value> {
+    Query(q): Query<ImportantQuery>,
+) -> Response {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let rows = match sqlx::query(
-        "SELECT i.id, i.message_id, i.score, i.category, i.summary, i.action, i.deadline,
-                i.notified, i.created_at, m.text, m.group_id, m.group_name, m.sender_name, m.ts
-         FROM important i JOIN messages m ON m.id = i.message_id
-         ORDER BY i.created_at DESC LIMIT ?1",
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT i.id, i.message_id, i.score, i.category, i.summary, i.action, i.deadline, \
+                i.notified, i.handled, i.handled_at, i.created_at, \
+                m.text, m.group_id, m.group_name, m.sender_name, m.ts \
+         FROM important i JOIN messages m ON m.id = i.message_id WHERE 1=1",
+    );
+    if let Some(cat) = q
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        qb.push(" AND i.category = ");
+        qb.push_bind(cat);
+    }
+    if let Some(src) = q.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND m.group_id = ");
+        qb.push_bind(src);
+    }
+    if let Some(kw) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let pat = format!("%{}%", escape_like(kw));
+        qb.push(" AND (i.summary LIKE ");
+        qb.push_bind(pat.clone());
+        qb.push(" ESCAPE '\\' OR COALESCE(i.action, '') LIKE ");
+        qb.push_bind(pat.clone());
+        qb.push(" ESCAPE '\\' OR m.text LIKE ");
+        qb.push_bind(pat);
+        qb.push(" ESCAPE '\\')");
+    }
+    match q.handled.as_deref().map(str::trim) {
+        Some("0") => {
+            qb.push(" AND i.handled = 0");
+        }
+        Some("1") => {
+            qb.push(" AND i.handled = 1");
+        }
+        _ => {}
+    }
+    if matches!(q.has_deadline.as_deref().map(str::trim), Some("1" | "true")) {
+        qb.push(" AND i.deadline IS NOT NULL AND TRIM(i.deadline) != ''");
+    }
+    if let Some(before) = q.before {
+        qb.push(" AND i.id < ");
+        qb.push_bind(before);
+    }
+    qb.push(" ORDER BY i.created_at DESC, i.id DESC LIMIT ");
+    qb.push_bind(limit);
+
+    let rows = match qb.build().fetch_all(&st.pool).await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(internal_json(e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    let items: Vec<Value> = match rows
+        .iter()
+        .map(|r| -> Result<Value, sqlx::Error> {
+            Ok(json!({
+                "id": r.try_get::<i64, _>("id")?,
+                "message_id": r.try_get::<i64, _>("message_id")?,
+                "score": r.try_get::<f64, _>("score")?,
+                "category": r.try_get::<String, _>("category")?,
+                "summary": r.try_get::<String, _>("summary")?,
+                "action": r.try_get::<Option<String>, _>("action")?,
+                "deadline": r.try_get::<Option<String>, _>("deadline")?,
+                "notified": r.try_get::<i64, _>("notified")? != 0,
+                "handled": r.try_get::<i64, _>("handled")? != 0,
+                "handled_at": r.try_get::<Option<i64>, _>("handled_at")?,
+                "created_at": r.try_get::<i64, _>("created_at")?,
+                "text": r.try_get::<String, _>("text")?,
+                "group_id": r.try_get::<String, _>("group_id")?,
+                "group_name": r.try_get::<Option<String>, _>("group_name")?,
+                "sender_name": r.try_get::<Option<String>, _>("sender_name")?,
+                "ts": r.try_get::<i64, _>("ts")?,
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(items) => items,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(internal_json(e.to_string())),
+            )
+                .into_response();
+        }
+    };
+    let next_before = items
+        .last()
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_i64);
+
+    let mut categories = st.snapshot().await.categories.clone();
+    let hist_cats: Vec<String> = match sqlx::query_scalar(
+        "SELECT DISTINCT TRIM(category) AS cat FROM important WHERE TRIM(category) != '' ORDER BY cat ASC",
     )
-    .bind(limit)
     .fetch_all(&st.pool)
     .await
     {
-        Ok(r) => r,
+        Ok(v) => v,
         Err(e) => {
-            return Json(
-                json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}),
-            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(internal_json(e.to_string())))
+                .into_response();
         }
     };
-    let items: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "message_id": r.get::<i64, _>("message_id"),
-                "score": r.get::<f64, _>("score"),
-                "category": r.get::<String, _>("category"),
-                "summary": r.get::<String, _>("summary"),
-                "action": r.get::<Option<String>, _>("action"),
-                "deadline": r.get::<Option<String>, _>("deadline"),
-                "notified": r.get::<i64, _>("notified") != 0,
-                "created_at": r.get::<i64, _>("created_at"),
-                "text": r.get::<String, _>("text"),
-                "group_id": r.get::<String, _>("group_id"),
-                "group_name": r.get::<Option<String>, _>("group_name"),
-                "sender_name": r.get::<Option<String>, _>("sender_name"),
-                "ts": r.get::<i64, _>("ts"),
-            })
-        })
-        .collect();
-    Json(json!({"ok": true, "items": items}))
+    for cat in hist_cats {
+        if !categories.iter().any(|c| c == &cat) {
+            categories.push(cat);
+        }
+    }
+
+    let (total, unhandled, with_deadline): (i64, i64, i64) = match sqlx::query_as(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN handled = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN handled = 0 AND deadline IS NOT NULL AND TRIM(deadline) != '' THEN 1 ELSE 0 END), 0)
+         FROM important",
+    )
+    .fetch_one(&st.pool)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(internal_json(e.to_string())))
+                .into_response();
+        }
+    };
+
+    let cat_rows: Vec<(String, i64)> = match sqlx::query_as(
+        "SELECT TRIM(category) AS cat, COUNT(*)
+         FROM important
+         WHERE handled = 0 AND TRIM(category) != ''
+         GROUP BY TRIM(category)",
+    )
+    .fetch_all(&st.pool)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(internal_json(e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    let mut by_category = serde_json::Map::new();
+    for c in &categories {
+        by_category.insert(c.clone(), json!(0));
+    }
+    for (cat, cnt) in cat_rows {
+        by_category.insert(cat, json!(cnt));
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "items": items,
+            "next_before": next_before,
+            "categories": categories,
+            "counts": {
+                "total": total,
+                "unhandled": unhandled,
+                "with_deadline": with_deadline,
+                "by_category": by_category,
+            }
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportantPatch {
+    handled: bool,
+}
+
+pub async fn patch_important(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> Response {
+    let Ok(req) = serde_json::from_slice::<ImportantPatch>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"code": "VALIDATION", "message": "请求体 JSON 格式非法"}})),
+        )
+            .into_response();
+    };
+    let handled_i64 = if req.handled { 1i64 } else { 0i64 };
+    let handled_at = if req.handled { Some(now_ms()) } else { None };
+    match sqlx::query("UPDATE important SET handled = ?1, handled_at = ?2 WHERE id = ?3")
+        .bind(handled_i64)
+        .bind(handled_at)
+        .bind(id)
+        .execute(&st.pool)
+        .await
+    {
+        Ok(res) if res.rows_affected() == 0 => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": {"code": "NOT_FOUND", "message": "重要消息不存在"}})),
+        )
+            .into_response(),
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "id": id,
+                "handled": req.handled,
+                "handled_at": handled_at,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(internal_json(e.to_string())),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>) -> Json<Value> {
@@ -176,26 +400,28 @@ pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>
     {
         Ok(r) => r,
         Err(e) => {
-            return Json(
-                json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}),
-            );
+            return Json(internal_json(e.to_string()));
         }
     };
-    let items: Vec<Value> = rows
+    let items: Vec<Value> = match rows
         .iter()
-        .map(|r| {
-            let payload: String = r.get("payload");
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "kind": r.get::<String, _>("kind"),
+        .map(|r| -> Result<Value, sqlx::Error> {
+            let payload: String = r.try_get("payload")?;
+            Ok(json!({
+                "id": r.try_get::<i64, _>("id")?,
+                "kind": r.try_get::<String, _>("kind")?,
                 "payload": serde_json::from_str::<Value>(&payload).unwrap_or(Value::Null),
-                "status": r.get::<String, _>("status"),
-                "retry": r.get::<i64, _>("retry"),
-                "created_at": r.get::<i64, _>("created_at"),
-                "sent_at": r.get::<Option<i64>, _>("sent_at"),
-            })
+                "status": r.try_get::<String, _>("status")?,
+                "retry": r.try_get::<i64, _>("retry")?,
+                "created_at": r.try_get::<i64, _>("created_at")?,
+                "sent_at": r.try_get::<Option<i64>, _>("sent_at")?,
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(items) => items,
+        Err(e) => return Json(internal_json(e.to_string())),
+    };
     Json(json!({"ok": true, "items": items}))
 }
 
@@ -213,10 +439,7 @@ pub async fn push_test(State(st): State<AppState>, Json(p): Json<PushTestReq>) -
         "score": 1.0,
         "deadline": serde_json::Value::Null,
     });
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now = now_ms();
     match sqlx::query(
         "INSERT INTO pushes (kind, payload, status, created_at) VALUES ('push', ?1, 'pending', ?2)",
     )
@@ -252,6 +475,7 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
         "owner_qq": mask(&hot.owner_qq),
         "editable": hot.overrides,
         "api_key_set": hot.api_key_set,
+        "categories": hot.categories,
         "llm": {
             "base_url": hot.llm_base_url,
             "text_model": hot.llm_text_model,
@@ -411,5 +635,546 @@ pub async fn ingest(State(st): State<AppState>, Json(body): Json<IngestRequest>)
         Err(e) => {
             Json(json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotcfg;
+    use crate::state::{AppState, PairRateLimiter, Stats};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, header};
+    use flash_hub_core::aggregate::Aggregator;
+    use flash_hub_core::config::{
+        Config, FilterConfig, IngestConfig, LlmConfig, OneBotAccount, OneBotConfig, OwnerConfig,
+        PushConfig, QaConfig, ServerConfig, VisionConfig,
+    };
+    use flash_hub_core::devices;
+    use flash_hub_core::onebot::api::OneBotHttp;
+    use flash_hub_core::onebot::ws_sink::{Sender, WsSink};
+    use flash_hub_core::push::PushService;
+    use flash_hub_core::store;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, RwLock};
+    use tower::ServiceExt;
+
+    const MASTER_TOKEN: &str = "api-test-master-token";
+
+    async fn test_app() -> (Router, AppState) {
+        let dir =
+            std::env::temp_dir().join(format!("flashhub-api-{}", devices::generate_device_id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pool = store::open(&dir.join("t.sqlite")).await.expect("open");
+        store::migrate(&pool).await.expect("migrate");
+
+        let cfg = Config {
+            server: ServerConfig {
+                bind: "127.0.0.1:0".into(),
+                token: MASTER_TOKEN.into(),
+                data_dir: dir.clone(),
+                media_dir: dir.join("media"),
+            },
+            onebot: OneBotConfig {
+                ws_bind: "127.0.0.1:0".into(),
+                small: OneBotAccount {
+                    ws_path: "/onebot/small".into(),
+                    http: "http://127.0.0.1:1".into(),
+                    access_token: None,
+                    send: None,
+                    role: "interactive".into(),
+                },
+                big: OneBotAccount {
+                    ws_path: "/onebot/big".into(),
+                    http: "http://127.0.0.1:1".into(),
+                    access_token: None,
+                    send: None,
+                    role: "readonly".into(),
+                },
+            },
+            owner: OwnerConfig { qq: "10001".into() },
+            ingest: IngestConfig::default(),
+            filter: FilterConfig::default(),
+            llm: LlmConfig {
+                base_url: String::new(),
+                api_key_file: PathBuf::from("nonexistent"),
+                text_model: String::new(),
+                vision_model: None,
+                timeout_ms: 1000,
+            },
+            vision: VisionConfig::default(),
+            push: PushConfig::default(),
+            qa: QaConfig::default(),
+        };
+
+        let hot = hotcfg::build(&cfg, &BTreeMap::new()).cfg;
+        let ws_small = WsSink::new();
+        let onebot_http = OneBotHttp::new(&cfg.onebot.small.http, None).expect("onebot");
+        let sender = Sender::Http(onebot_http);
+        let pusher = PushService::new(
+            pool.clone(),
+            hot.push.clone(),
+            hot.owner_qq.clone(),
+            sender.clone(),
+        );
+
+        let state = AppState {
+            pool,
+            started_at: std::time::Instant::now(),
+            cfg: Arc::new(cfg),
+            rules: Arc::new(RwLock::new(Vec::new())),
+            agg: Arc::new(Mutex::new(Aggregator::new(30_000))),
+            stats: Arc::new(Mutex::new(Stats::default())),
+            hot: Arc::new(RwLock::new(Arc::new(hot))),
+            push: Arc::new(Mutex::new(pusher)),
+            collector_token: None,
+            pair_limiter: PairRateLimiter::default(),
+            ws_small,
+            sender,
+        };
+
+        let router = crate::build_api_router(state.clone());
+        (router, state)
+    }
+
+    async fn call_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .expect("req"),
+            None => builder.body(Body::empty()).expect("req"),
+        };
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    }
+
+    async fn call_raw(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        bearer: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = builder.body(Body::from(body.to_string())).expect("req");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn settings_custom_categories_roundtrip_and_validation() {
+        let (app, _st) = test_app().await;
+
+        let (s, initial) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            initial["categories"],
+            json!(["通知", "作业", "考试", "活动", "其他"])
+        );
+
+        let too_many: Vec<String> = (1..=21).map(|i| format!("分类{i}")).collect();
+        let (s, v) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_categories": too_many })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        let (s, v) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_categories": ["正常", "带\n换行"] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        let (s, v) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_categories": ["一二三四五六七八九十一二三四五六七"] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        let (s, saved) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_categories": ["  竞赛 ", "科研", "竞赛", ""] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["editable"]["llm.categories"], "竞赛,科研");
+
+        let (s, after_save) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(after_save["categories"], json!(["竞赛", "科研"]));
+
+        // 传空数组清除覆盖，恢复默认 5 类
+        let (s, cleared) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_categories": [] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(cleared["editable"].get("llm.categories").is_none());
+
+        let (s, after_clear) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            after_clear["categories"],
+            json!(["通知", "作业", "考试", "活动", "其他"])
+        );
+    }
+
+    #[tokio::test]
+    async fn important_filters_pagination_counts_and_patch() {
+        let (app, st) = test_app().await;
+
+        // 构造测试消息与重要条目
+        for (idx, (gid, mid, text, ts)) in [
+            ("g1", "m1", "周五前交高数作业", 1_000_i64),
+            ("g1", "m2", "明天开班会", 2_000_i64),
+            ("g2", "m3", "数学建模竞赛报名开始", 3_000_i64),
+            ("g2", "m4", "周末校园歌手大赛", 4_000_i64),
+        ]
+        .iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO messages (platform, self_id, group_id, group_name, sender_id, sender_name, message_id, text, ts)
+                 VALUES ('qq', '200', ?1, ?2, 'u1', '张三', ?3, ?4, ?5)",
+            )
+            .bind(gid)
+            .bind(format!("群{gid}"))
+            .bind(mid)
+            .bind(text)
+            .bind(ts)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+
+            let msg_db_id: i64 =
+                sqlx::query_scalar("SELECT id FROM messages WHERE message_id = ?1")
+                    .bind(mid)
+                    .fetch_one(&st.pool)
+                    .await
+                    .unwrap();
+
+            let (cat, summary, action, deadline, handled, handled_at, created_at) = match idx {
+                0 => (
+                    "作业",
+                    "提交高数作业",
+                    Some("上传 PDF"),
+                    Some("2026-12-12"),
+                    0,
+                    None,
+                    1_100_i64,
+                ),
+                1 => (
+                    "通知",
+                    "明天班会点名",
+                    None,
+                    Some("   "),
+                    1,
+                    Some(2_500_i64),
+                    2_100_i64,
+                ),
+                2 => (
+                    "竞赛",
+                    "数模竞赛报名",
+                    Some("填写团队报名表"),
+                    Some("2026-12-20"),
+                    0,
+                    None,
+                    3_100_i64,
+                ),
+                _ => (
+                    "活动",
+                    "校园歌手大赛",
+                    Some("抢票观看"),
+                    None,
+                    0,
+                    None,
+                    4_100_i64,
+                ),
+            };
+            sqlx::query(
+                "INSERT INTO important (message_id, score, category, summary, action, deadline, notified, handled, handled_at, created_at)
+                 VALUES (?1, 0.9, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+            )
+            .bind(msg_db_id)
+            .bind(cat)
+            .bind(summary)
+            .bind(action)
+            .bind(deadline)
+            .bind(handled)
+            .bind(handled_at)
+            .bind(created_at)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        }
+
+        // 全量查询：验证排序、字段、历史分类并集与 counts
+        let (s, all) = call_json(
+            &app,
+            Method::GET,
+            "/api/important",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let items = all["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["category"], "活动");
+        assert_eq!(items[0]["handled"], false);
+        assert_eq!(items[2]["category"], "通知");
+        assert_eq!(items[2]["handled"], true);
+        assert_eq!(items[2]["handled_at"], 2_500);
+        assert_eq!(all["next_before"], items[3]["id"]);
+        assert_eq!(
+            all["categories"],
+            json!(["通知", "作业", "考试", "活动", "其他", "竞赛"])
+        );
+        assert_eq!(all["counts"]["total"], 4);
+        assert_eq!(all["counts"]["unhandled"], 3);
+        assert_eq!(all["counts"]["with_deadline"], 2);
+        assert_eq!(all["counts"]["by_category"]["通知"], 0);
+        assert_eq!(all["counts"]["by_category"]["作业"], 1);
+        assert_eq!(all["counts"]["by_category"]["考试"], 0);
+        assert_eq!(all["counts"]["by_category"]["活动"], 1);
+        assert_eq!(all["counts"]["by_category"]["竞赛"], 1);
+
+        // category + source + handled + has_deadline 筛选
+        let (s, by_cat) = call_json(
+            &app,
+            Method::GET,
+            "/api/important?category=%E7%AB%9E%E8%B5%9B",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(by_cat["items"].as_array().unwrap().len(), 1);
+        assert_eq!(by_cat["items"][0]["summary"], "数模竞赛报名");
+
+        let (s, by_src) = call_json(
+            &app,
+            Method::GET,
+            "/api/important?source=g1&handled=0",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(by_src["items"].as_array().unwrap().len(), 1);
+        assert_eq!(by_src["items"][0]["category"], "作业");
+
+        let (s, by_done) = call_json(
+            &app,
+            Method::GET,
+            "/api/important?handled=1",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(by_done["items"].as_array().unwrap().len(), 1);
+        assert_eq!(by_done["items"][0]["category"], "通知");
+
+        let (s, with_dl) = call_json(
+            &app,
+            Method::GET,
+            "/api/important?has_deadline=true",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(with_dl["items"].as_array().unwrap().len(), 2);
+
+        // q 子串搜索覆盖 summary / action / m.text
+        let (s, q_action) = call_json(
+            &app,
+            Method::GET,
+            "/api/important?q=PDF",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(q_action["items"].as_array().unwrap().len(), 1);
+
+        let (s, q_text) = call_json(
+            &app,
+            Method::GET,
+            "/api/important?q=%E7%8F%AD%E4%BC%9A",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(q_text["items"].as_array().unwrap().len(), 1);
+
+        // 游标分页
+        let (s, p1) = call_json(
+            &app,
+            Method::GET,
+            "/api/important?limit=2",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+        let cursor = p1["next_before"].as_i64().unwrap();
+
+        let (s, p2) = call_json(
+            &app,
+            Method::GET,
+            &format!("/api/important?limit=2&before={cursor}"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p2["items"].as_array().unwrap().len(), 2);
+        let cursor2 = p2["next_before"].as_i64().unwrap();
+
+        let (s, p3) = call_json(
+            &app,
+            Method::GET,
+            &format!("/api/important?limit=2&before={cursor2}"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(p3["items"].as_array().unwrap().is_empty());
+        assert!(p3["next_before"].is_null());
+
+        // PATCH /api/important/{id}
+        let target_id = items[0]["id"].as_i64().unwrap();
+
+        let (s, bad_json) = call_raw(
+            &app,
+            Method::PATCH,
+            &format!("/api/important/{target_id}"),
+            Some(MASTER_TOKEN),
+            "{broken",
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_json["error"]["code"], "VALIDATION");
+
+        let (s, missing) = call_json(
+            &app,
+            Method::PATCH,
+            "/api/important/999999",
+            Some(MASTER_TOKEN),
+            Some(json!({ "handled": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(missing["error"]["code"], "NOT_FOUND");
+
+        let (s, marked) = call_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/important/{target_id}"),
+            Some(MASTER_TOKEN),
+            Some(json!({ "handled": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(marked["handled"], true);
+        assert!(marked["handled_at"].as_i64().is_some());
+
+        let (s, after_mark) = call_json(
+            &app,
+            Method::GET,
+            "/api/important",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(after_mark["counts"]["unhandled"], 2);
+        assert_eq!(after_mark["counts"]["by_category"]["活动"], 0);
+
+        let (s, unmarked) = call_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/important/{target_id}"),
+            Some(MASTER_TOKEN),
+            Some(json!({ "handled": false })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(unmarked["handled"], false);
+        assert!(unmarked["handled_at"].is_null());
+
+        let (s, after_unmark) = call_json(
+            &app,
+            Method::GET,
+            "/api/important",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(after_unmark["counts"]["unhandled"], 3);
+        assert_eq!(after_unmark["counts"]["by_category"]["活动"], 1);
     }
 }

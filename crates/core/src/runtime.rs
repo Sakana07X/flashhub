@@ -8,6 +8,7 @@ pub const LLM_BASE_URL: &str = "llm.base_url";
 pub const LLM_TEXT_MODEL: &str = "llm.text_model";
 pub const LLM_VISION_MODEL: &str = "llm.vision_model";
 pub const LLM_API_KEY: &str = "llm.api_key";
+pub const LLM_CATEGORIES: &str = "llm.categories";
 pub const PUSH_MAX_PER_MINUTE: &str = "push.max_per_minute";
 pub const PUSH_QUIET_HOURS: &str = "push.quiet_hours";
 pub const PUSH_THRESHOLD: &str = "push.important_threshold";
@@ -21,12 +22,49 @@ pub const WRITABLE: &[&str] = &[
     LLM_TEXT_MODEL,
     LLM_VISION_MODEL,
     LLM_API_KEY,
+    LLM_CATEGORIES,
     PUSH_MAX_PER_MINUTE,
     PUSH_QUIET_HOURS,
     PUSH_THRESHOLD,
     FILTER_MIN_LENGTH,
     FILTER_KEYWORDS,
 ];
+
+/// 默认重要消息分类维度。
+pub const DEFAULT_CATEGORIES: &[&str] = &["通知", "作业", "考试", "活动", "其他"];
+
+/// 返回默认分类列表。
+pub fn default_categories() -> Vec<String> {
+    DEFAULT_CATEGORIES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// 清洗分类列表：去首尾空白、过滤空项与含控制字符项、截断单项至 16 字符、去重保序、最多保留 20 项；
+/// 清洗后为空则回退为 `DEFAULT_CATEGORIES`。
+pub fn normalize_categories(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            continue;
+        }
+        let clipped: String = trimmed.chars().take(16).collect();
+        if clipped.is_empty() || out.iter().any(|existing| existing == &clipped) {
+            continue;
+        }
+        out.push(clipped);
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        default_categories()
+    } else {
+        out
+    }
+}
 
 pub async fn load(pool: &SqlitePool) -> anyhow::Result<BTreeMap<String, String>> {
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
@@ -92,5 +130,34 @@ mod tests {
     fn writable_rejects_unknown_key() {
         assert!(!WRITABLE.contains(&"server.token"));
         assert!(WRITABLE.contains(&OWNER_QQ));
+        assert!(WRITABLE.contains(&LLM_CATEGORIES));
+    }
+
+    #[test]
+    fn normalize_categories_dedups_clips_filters_and_falls_back() {
+        assert_eq!(normalize_categories(&[]), default_categories());
+        assert_eq!(
+            normalize_categories(&["".into(), "   ".into(), "bad\nline".into(), "x\x07y".into()]),
+            default_categories()
+        );
+
+        let long_item = "一二三四五六七八九十一二三四五六七八";
+        let got = normalize_categories(&[
+            "  科研  ".into(),
+            "竞赛".into(),
+            "科研".into(),
+            "含\t控制符".into(),
+            long_item.into(),
+        ]);
+        assert_eq!(
+            got,
+            vec!["科研", "竞赛", "一二三四五六七八九十一二三四五六"]
+        );
+
+        let many: Vec<String> = (1..=25).map(|i| format!("分类{i}")).collect();
+        let capped = normalize_categories(&many);
+        assert_eq!(capped.len(), 20);
+        assert_eq!(capped.first().map(String::as_str), Some("分类1"));
+        assert_eq!(capped.last().map(String::as_str), Some("分类20"));
     }
 }

@@ -2,7 +2,7 @@
 
 版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-07（里程碑 M8f）。
+最后同步：2026-12-08（v0.2.0 后端分类与采集心跳）。
 
 ---
 
@@ -18,10 +18,10 @@
 | 用途 | 请求头 | 中间件 |
 |---|---|---|
 | 面板（浏览器、CLI、脚本、已配对设备） | `Authorization: Bearer <panel-or-device-token>` | `api::require_token` |
-| 采集端（Windows 客户端、外部采集器） | `Authorization: Bearer <collector-token>` | `api::require_collector` |
+| 采集端（Windows 客户端、外部采集器） | `x-collector-token: <collector-token>` | `api::require_collector` |
 | 健康检查、配对码认领 | 无 | 无 |
 
-`panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。`collector-token` 是 `ingest.collector_token_file` 指向文件里的内容，拿面板或设备令牌调 `/api/ingest` 会被拒，反之亦然。
+`panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。`collector-token` 是 `ingest.collector_token_file` 指向文件里的内容，拿面板或设备令牌调 `/api/ingest` 或 `/api/collector/heartbeat` 会被拒，反之亦然。
 
 ### 0.2 响应形状（写前端必须注意）
 
@@ -32,7 +32,7 @@
 
 | 接口 | 是否带 ok |
 |---|---|
-| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}` | 带 |
+| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/collectors` `/api/collector/heartbeat` `/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}` | 带 |
 | `/api/personas` `/api/persona-folders` `/api/persona-bindings` `/api/settings` | **不带** |
 
 `web/src/api.ts` 的统一判断是 `if (!res.ok || data?.ok === false)`，新增接口请统一带 ok。
@@ -142,6 +142,35 @@
 | `pending_source` | 来源未确认，本条只更新预览未入库 |
 | `ignored` | 来源被标记 ignored，直接丢弃 |
 
+### 2.3 POST /api/collector/heartbeat（采集端心跳）
+
+上报采集端存活心跳与元信息（按 `name` 幂等 UPSERT），用于面板实时感知各采集端在线状态。
+
+请求：
+
+    x-collector-token: <collector-token>
+    Content-Type: application/json
+
+    {
+      "name": "win-wechat-01",
+      "platform": "wechat",
+      "version": "0.2.0",
+      "status": "online",
+      "meta": { "queue": 0 }
+    }
+
+- `name`：必填，trim 后非空、≤ 64 字符、不含控制字符
+- `platform`：必填，trim 后非空、≤ 32 字符、不含控制字符
+- `version`：可选，trim 后 ≤ 32 字符、不含控制字符
+- `status`：可选，默认 `"online"`，仅允许 `"online"` / `"degraded"` / `"offline"`
+- `meta`：可选 JSON 值，序列化后 ≤ 16384 字节
+
+响应：
+
+    200 {"ok":true,"name":"win-wechat-01","last_seen":1764899999000}
+
+校验失败或非法 JSON 返回 `400 VALIDATION`。
+
 ---
 
 ## 3. 面板读接口
@@ -158,7 +187,7 @@
          "onebot":{"small":"unknown","big":"unknown"},
          "collectors":[]}
 
-`onebot` 取值 `unknown` / `online` / `offline`，由 WS 连接状态维护。
+`onebot` 取值 `unknown` / `online` / `offline`，由 WS 连接状态维护；`collectors` 与 `GET /api/collectors` 返回格式一致。
 
 ### GET /api/sources
 
@@ -185,10 +214,33 @@
 
 ### GET /api/important
 
-    {"ok":true,"items":[{"id":1,"message_id":"-123","score":0.86,"category":"通知",
-      "summary":"明天10点实验室集合，需带报名表","action":"带报名表","deadline":"2026-12-05T10:00",
-      "notified":0,"created_at":1764899999000,"text":"...","group_id":"555001",
-      "group_name":"实验室群","sender_name":"李四","ts":1764899999000}]}
+查询参数（全部可选）：
+
+- `category`：按精确分类筛选
+- `source`：按 `group_id` 筛选
+- `q`：子串搜索（匹配 `summary`、`action`、`text`）
+- `handled`：`"0"` 仅未处理、`"1"` 仅已处理、`"all"` 或省略表示全部
+- `has_deadline`：`"1"` 或 `"true"` 时仅返回非空 `deadline` 记录
+- `before`：游标（返回 `id < before` 的记录）
+- `limit`：默认 50，范围 1–200
+
+按 `created_at DESC, id DESC` 排序。`categories` 为当前配置的分类与历史已入库非空分类的去重并集；`counts.with_deadline` 与 `counts.by_category` 统计未处理（`handled = 0`）记录，`by_category` 保证包含 `categories` 中的每个键。
+
+    {"ok":true,
+     "items":[{"id":1,"message_id":9,"score":0.86,"category":"通知",
+       "summary":"明天10点实验室集合，需带报名表","action":"带报名表","deadline":"2026-12-05T10:00",
+       "notified":false,"handled":false,"handled_at":null,"created_at":1764899999000,
+       "text":"...","group_id":"555001","group_name":"实验室群","sender_name":"李四","ts":1764899999000}],
+     "next_before":1,
+     "categories":["通知","作业","考试","活动","其他"],
+     "counts":{"total":1,"unhandled":1,"with_deadline":1,"by_category":{"通知":1,"作业":0,"考试":0,"活动":0,"其他":0}}}
+
+### GET /api/collectors
+
+返回已注册采集端列表及在线态（按 `last_seen DESC, name ASC` 排序）。`online` 在 `status != "offline"` 且距今 `<= 90000` 毫秒时为 `true`，超时自动判为 `false`。
+
+    {"ok":true,"items":[{"id":1,"name":"win-wechat-01","platform":"wechat","version":"0.2.0",
+      "status":"online","online":true,"last_seen":1764899999000,"meta":{"queue":0}}]}
 
 ### GET /api/pushes
 
@@ -227,7 +279,8 @@
 
 ### GET /api/settings
 
-    {"owner_qq":"10******00","api_key_set":true,
+    {"ok":true,"owner_qq":"10******00","api_key_set":true,
+     "categories":["通知","作业","考试","活动","其他"],
      "editable":{"filter.min_length":"8","push.max_per_minute":"6"},
      "llm":{"base_url":"","text_model":"","vision_model":null,"enabled":false},
      "push":{"max_per_minute":6,"quiet_hours":["23:00-07:00"],"important_threshold":0.6},
@@ -237,6 +290,7 @@
 - `owner_qq` 脱敏显示（前 2 后 2）
 - `api_key_set` 只表示有没有 key，**从不回传明文**
 - `editable` 是当前生效的面板覆盖项（存 `settings` 表），值为脱敏后的字符串
+- `categories` 是当前生效的重要消息分类维度列表（未覆盖时为默认 5 类）
 - `push.quiet_hours` 是区间字符串数组，每项 `HH:MM-HH:MM`
 
 ---
@@ -253,6 +307,7 @@
       "llm_text_model": "gpt-4o-mini",
       "llm_vision_model": "gpt-4o-mini",
       "llm_api_key": "sk-...",
+      "llm_categories": ["通知", "作业", "考试", "活动", "其他"],
       "push_max_per_minute": 6,
       "push_quiet_hours": ["23:00-07:00"],
       "push_important_threshold": 0.6,
@@ -266,6 +321,7 @@
 |---|---|
 | `owner_qq` | 空=清除；否则 5-12 位纯数字 |
 | `llm_base_url` | 空=清除；否则必须以 `http://` 或 `https://` 开头（自动去尾部斜杠） |
+| `llm_categories` | 最多 20 项；单项 trim 后 ≤ 16 字符且不含控制字符；去空去重后逗号拼接写入；空数组 `[]` 表示清除覆盖、恢复默认 5 类 |
 | `push_max_per_minute` | 1-60 |
 | `push_quiet_hours` | 每项必须是 `HH:MM-HH:MM`，可多项；空数组=清除 |
 | `push_important_threshold` | 0-1 |
@@ -280,6 +336,22 @@
 - 空字符串表示**删除覆盖项、回落到 config.toml**
 - 写库后立即重建热配置并热替换推送服务，**不需要重启进程**
 - `warning` 非空表示配置已存但构造 LLM 客户端失败（例如 key 无效），此时 `llm.enabled` 仍为 false
+
+### PATCH /api/important/{id}
+
+更新单条重要消息的处理状态。
+
+请求：
+
+    {"handled": true}
+
+响应：
+
+    200 {"ok":true,"id":1,"handled":true,"handled_at":1764899999000}
+
+- `handled=false` 时服务端将 `handled_at` 置为 `null`
+- 非法 JSON 或缺少 `handled` 字段返回 `400 VALIDATION`
+- 记录不存在返回 `404 NOT_FOUND`
 
 ### 规则 CRUD
 
@@ -374,6 +446,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-08 | 新增自定义分类配置（`GET/PUT /api/settings`）、`GET /api/important` 筛选与统计计数、`PATCH /api/important/{id}` 已处理标记、`POST /api/collector/heartbeat` 与 `GET /api/collectors`（并回填 `GET /api/status`） |
 | 2026-12-07 | 加固：`POST /api/pair/claim` 请求体非法统一返回 `400 VALIDATION` 且不计入限频；设备令牌格式预筛、`last_seen_at` 60 秒写节流；设备名清洗控制字符；`collector-token` 说明更正为 `ingest.collector_token_file` |
 | 2026-12-07 | 新增配对码登录与设备管理接口（`/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}`）；`require_token` 支持主令牌与设备令牌并存 |
 | 2026-12-04 | 新增 `/api/outbound`（Q2 出站审计）；`/api/settings` 支持 PUT 热生效；静默时段改为区间语义 |

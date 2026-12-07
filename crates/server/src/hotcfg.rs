@@ -18,6 +18,7 @@ pub struct HotCfg {
     pub llm_text_model: String,
     pub llm_vision_model: Option<String>,
     pub api_key_set: bool,
+    pub categories: Vec<String>,
     /// 面板覆盖项，api_key 已脱敏，可直接回给前端。
     pub overrides: BTreeMap<String, String>,
 }
@@ -101,6 +102,10 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
         .and_then(|v| clean(v))
         .or_else(|| cfg.read_api_key().ok().and_then(|s| clean(&s)));
     let api_key_set = api_key.is_some();
+    let categories = ov
+        .get(rt::LLM_CATEGORIES)
+        .map(|v| rt::normalize_categories(&rt::split_list(v)))
+        .unwrap_or_else(rt::default_categories);
 
     let mut error = None;
     let mut llm = None;
@@ -132,6 +137,7 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
             llm_text_model,
             llm_vision_model,
             api_key_set,
+            categories,
             overrides: masked,
         },
         error,
