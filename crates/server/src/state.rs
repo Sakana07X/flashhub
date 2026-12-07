@@ -5,8 +5,58 @@ use flash_hub_core::aggregate::Aggregator;
 use flash_hub_core::push::PushService;
 use flash_hub_core::rules::Rule;
 use sqlx::SqlitePool;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
+
+/// 全局配对认领失败滑动窗口限频器（默认 5 分钟最多 15 次失败尝试）。
+#[derive(Clone)]
+pub struct PairRateLimiter {
+    inner: Arc<Mutex<VecDeque<Instant>>>,
+    window: Duration,
+    max_failures: usize,
+}
+
+impl Default for PairRateLimiter {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(300), 15)
+    }
+}
+
+impl PairRateLimiter {
+    pub fn new(window: Duration, max_failures: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::new())),
+            window,
+            max_failures,
+        }
+    }
+
+    pub async fn is_limited(&self) -> bool {
+        let now = Instant::now();
+        let mut q = self.inner.lock().await;
+        Self::prune(&mut q, now, self.window);
+        q.len() >= self.max_failures
+    }
+
+    pub async fn record_failure(&self) {
+        let now = Instant::now();
+        let mut q = self.inner.lock().await;
+        Self::prune(&mut q, now, self.window);
+        q.push_back(now);
+    }
+
+    fn prune(q: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,6 +69,7 @@ pub struct AppState {
     pub hot: Arc<RwLock<Arc<HotCfg>>>,
     pub push: Arc<Mutex<PushService>>,
     pub collector_token: Option<String>,
+    pub pair_limiter: PairRateLimiter,
     /// small 账号的反向 WS 发送槽（协议端连上后由 socket 任务挂载）。
     pub ws_small: flash_hub_core::onebot::ws_sink::WsSink,
     /// 出站发送通道（small 账号，默认走反向 WS）。

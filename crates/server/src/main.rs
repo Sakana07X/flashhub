@@ -1,15 +1,16 @@
 mod api;
+mod device_api;
 mod hotcfg;
 mod persona_api;
 mod rule_api;
 mod settings_api;
 mod state;
 
-use crate::state::{AppState, Stats};
+use crate::state::{AppState, PairRateLimiter, Stats};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use axum::routing::{get, patch};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use flash_hub_core::aggregate::Aggregator;
 use flash_hub_core::filter::{Decision, evaluate};
@@ -134,6 +135,7 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        pair_limiter: PairRateLimiter::default(),
         ws_small: ws_small.clone(),
         sender: sender.clone(),
     };
@@ -142,7 +144,31 @@ async fn main() -> anyhow::Result<()> {
     spawn_batch_flush(state.clone());
     spawn_push_loop(state.clone());
 
-    let public_api = Router::new().route("/api/health", get(health));
+    let api_app = build_api_router(state.clone());
+
+    let ws_app = Router::new()
+        .route("/onebot/{account}", get(onebot_ws))
+        .with_state(state);
+
+    let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
+    let ws_listener = tokio::net::TcpListener::bind(ws_addr).await?;
+    tracing::info!(api = %api_addr, ws = %ws_addr, "监听中");
+
+    let ws_task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(ws_listener, ws_app).await {
+            tracing::error!(error = %e, "OneBot WS 服务退出");
+        }
+    });
+
+    axum::serve(api_listener, api_app).await?;
+    ws_task.abort();
+    Ok(())
+}
+
+pub(crate) fn build_api_router(state: AppState) -> Router {
+    let public_api = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/pair/claim", post(device_api::claim_pair));
     let panel_api = Router::new()
         .route("/api/status", get(status))
         .route("/api/sources", get(list_sources))
@@ -151,7 +177,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/important", get(api::list_important))
         .route("/api/pushes", get(api::list_pushes))
         .route("/api/outbound", get(api::list_outbound))
-        .route("/api/push/test", axum::routing::post(api::push_test))
+        .route("/api/push/test", post(api::push_test))
         .route(
             "/api/settings",
             get(api::get_settings).put(settings_api::put_settings),
@@ -175,7 +201,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/api/persona-folders/{id}",
-            axum::routing::delete(persona_api::delete_folder),
+            delete(persona_api::delete_folder),
         )
         .route(
             "/api/persona-bindings",
@@ -183,40 +209,25 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/api/persona-bindings/{id}",
-            axum::routing::delete(persona_api::delete_binding),
+            delete(persona_api::delete_binding),
         )
+        .route("/api/pair/code", post(device_api::create_pair_code))
+        .route("/api/devices", get(device_api::list_devices))
+        .route("/api/devices/{id}", delete(device_api::revoke_device))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api::require_token,
         ));
     let collector_api = Router::new()
-        .route("/api/ingest", axum::routing::post(api::ingest))
+        .route("/api/ingest", post(api::ingest))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api::require_collector,
         ));
-    let api_app = public_api
+    public_api
         .merge(panel_api)
         .merge(collector_api)
-        .with_state(state.clone());
-
-    let ws_app = Router::new()
-        .route("/onebot/{account}", get(onebot_ws))
-        .with_state(state);
-
-    let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
-    let ws_listener = tokio::net::TcpListener::bind(ws_addr).await?;
-    tracing::info!(api = %api_addr, ws = %ws_addr, "监听中");
-
-    let ws_task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(ws_listener, ws_app).await {
-            tracing::error!(error = %e, "OneBot WS 服务退出");
-        }
-    });
-
-    axum::serve(api_listener, api_app).await?;
-    ws_task.abort();
-    Ok(())
+        .with_state(state)
 }
 
 fn spawn_rule_refresh(state: AppState) {

@@ -2,7 +2,7 @@
 
 版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-04（里程碑 M7）。
+最后同步：2026-12-07（里程碑 M8f）。
 
 ---
 
@@ -17,11 +17,11 @@
 
 | 用途 | 请求头 | 中间件 |
 |---|---|---|
-| 面板（浏览器、CLI、脚本） | `Authorization: Bearer <panel-token>` | `api::require_token` |
+| 面板（浏览器、CLI、脚本、已配对设备） | `Authorization: Bearer <panel-or-device-token>` | `api::require_token` |
 | 采集端（Windows 客户端、外部采集器） | `Authorization: Bearer <collector-token>` | `api::require_collector` |
-| 健康检查 | 无 | 无 |
+| 健康检查、配对码认领 | 无 | 无 |
 
-panel-token 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；collector-token 是 `server.collector_token`。拿面板 token 调 `/api/ingest` 会被拒，反之亦然。
+`panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。`collector-token` 是 `server.collector_token`，拿面板或设备令牌调 `/api/ingest` 会被拒，反之亦然。
 
 ### 0.2 响应形状（写前端必须注意）
 
@@ -32,7 +32,7 @@ panel-token 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 r
 
 | 接口 | 是否带 ok |
 |---|---|
-| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` | 带 |
+| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/pair/code` `/api/pair/claim` `/api/devices` | 带 |
 | `/api/personas` `/api/persona-folders` `/api/persona-bindings` `/api/settings` | **不带** |
 
 `web/src/api.ts` 的统一判断是 `if (!res.ok || data?.ok === false)`，新增接口请统一带 ok。
@@ -41,9 +41,11 @@ panel-token 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 r
 
 | code | HTTP | 含义 |
 |---|---|---|
-| `UNAUTHORIZED` | 401 | 未带 token、token 错误或不匹配该接口的 token 类型 |
+| `UNAUTHORIZED` | 401 | 未带 token、token 错误、设备令牌已吊销或不匹配该接口的 token 类型 |
 | `VALIDATION` | 400 | 字段校验失败，`message` 是可展示的中文原因 |
-| `NOT_FOUND` | 404 | 资源不存在（如删除不存在的角色卡） |
+| `INVALID_CODE` | 400 | 配对码格式非法、不存在、已使用或已过期 |
+| `NOT_FOUND` | 404 | 资源不存在（如删除不存在的角色卡或设备） |
+| `RATE_LIMITED` | 429 | 请求过于频繁（如配对码认领失败次数触发全局限频） |
 | `INTERNAL` | 500 | 数据库或上游（LLM / OneBot）失败 |
 
 ---
@@ -55,6 +57,31 @@ panel-token 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 r
     200 {"ok":true,"version":"0.1.0","llm_enabled":false,"owner_configured":true,"uptime_s":2}
 
 `llm_enabled` 反映**热配置**：`llm.base_url` 与 `llm.api_key` 都非空且能构造客户端才为 true。部署占位符（以 `__` 开头）一律视为未配置。
+
+### POST /api/pair/claim
+
+免认证接口：使用 6 位一次性配对码换取设备令牌，受全局滑动窗口限频保护（5 分钟内最多允许 15 次失败尝试）。
+
+请求：
+
+    Content-Type: application/json
+
+    {"code":"123456","name":"My Phone"}
+
+- `code`：必填，6 位数字配对码（服务端会做 `trim()`）
+- `name`：可选，设备名称；缺省或为空时回退为创建配对码时指定的预设名，再否则为 `"未命名设备"`（截断至 ≤ 64 字符）
+
+响应：
+
+    200 {"ok":true,"id":"dev_0123456789abcdef","name":"My Phone","token":"fh_dev_<64位十六进制>","created_at":1764899999000}
+
+- `token` 为 `fh_dev_` 前缀加 32 字节（64 字符）小写十六进制随机令牌，**明文仅此一次返回**；服务端数据库只存 SHA-256 hex 哈希（`token_hash`）
+- 配对码为单次消费，事务内原子核销并立即失效
+
+错误响应：
+
+- `400 INVALID_CODE`：`{"ok":false,"error":{"code":"INVALID_CODE","message":"配对码无效或已过期"}}`
+- `429 RATE_LIMITED`：`{"ok":false,"error":{"code":"RATE_LIMITED","message":"尝试过于频繁，请稍后再试"}}`
 
 ---
 
@@ -290,6 +317,41 @@ panel-token 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 r
 `scope` ∈ `global` / `platform` / `account` / `conversation`；`global` 时 `target` 固定 `*`。
 选择优先级：`conversation` > `account` > `platform` > `global` > 内置 default；同 scope 内 `priority` 大者优先。
 
+### 配对码与设备管理
+
+全部需要 `Authorization: Bearer <panel-or-device-token>`（主令牌与已配对设备令牌均可调用；未认证或令牌已吊销返回 `401 UNAUTHORIZED`）。
+
+#### POST /api/pair/code
+
+生成一次性 6 位数字配对码（默认有效期 5 分钟，每次调用会清理过期未使用的旧配对码）。
+
+请求体可选（可不传请求体、传 `{}` 或指定默认设备名）：
+
+    {"name":"iPad"}
+
+响应：
+
+    200 {"ok":true,"code":"123456","expires_at":1764900299000,"ttl_sec":300}
+
+- `code` 明文仅此一次返回，服务端数据库只存 SHA-256 hex 哈希（`code_hash`）
+- 若请求体传入非空非法 JSON，返回 `400 VALIDATION`
+
+#### GET /api/devices
+
+按 `created_at` 倒序返回已配对设备列表（绝不返回 `token_hash`）。
+
+    200 {"ok":true,"items":[{"id":"dev_0123456789abcdef","name":"iPad","created_at":1764899999000,"last_seen_at":1764900010000,"revoked_at":null,"active":true}]}
+
+#### DELETE /api/devices/{id}
+
+吊销指定设备令牌（幂等设置 `revoked_at`），吊销后该设备令牌下次请求立即返回 `401 UNAUTHORIZED`。
+
+    200 {"ok":true,"revoked":true}
+
+设备不存在时返回 `404`：
+
+    404 {"ok":false,"error":{"code":"NOT_FOUND","message":"设备不存在"}}
+
 ---
 
 ## 5. 内部契约（非 HTTP，但影响排障）
@@ -308,5 +370,6 @@ panel-token 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 r
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-07 | 新增配对码登录与设备管理接口（`/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}`）；`require_token` 支持主令牌与设备令牌并存 |
 | 2026-12-04 | 新增 `/api/outbound`（Q2 出站审计）；`/api/settings` 支持 PUT 热生效；静默时段改为区间语义 |
 | 2026-12-03 | 新增 `/api/rules` CRUD、`/api/personas` 系列、`/api/settings` GET |

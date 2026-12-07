@@ -2,6 +2,7 @@
 
 pub mod aggregate;
 pub mod config;
+pub mod devices;
 pub mod filter;
 pub mod ingest;
 pub mod llm;

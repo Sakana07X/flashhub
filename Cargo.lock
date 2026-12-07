@@ -1178,10 +1178,13 @@ name = "flash-hub-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
+ "rand 0.9.5",
  "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -1230,8 +1233,11 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
+ "subtle",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

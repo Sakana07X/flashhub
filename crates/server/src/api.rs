@@ -7,27 +7,47 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
+use subtle::ConstantTimeEq;
 
-/// Bearer token 鉴权；健康检查走独立路由，不经过这里。
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    ha.as_slice().ct_eq(hb.as_slice()).into()
+}
+
+fn unauthorized_resp() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "访问令牌无效"}})),
+    )
+        .into_response()
+}
+
+/// Bearer token 鉴权；支持主令牌与已配对设备令牌。
 pub async fn require_token(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    let ok = req
+    let Some(token) = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| t == st.cfg.server.token)
-        .unwrap_or(false);
-    if !ok {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(
-                json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "访问令牌无效"}}),
-            ),
-        )
-            .into_response();
+    else {
+        return unauthorized_resp();
+    };
+
+    if !st.cfg.server.token.is_empty() && constant_time_eq(token, &st.cfg.server.token) {
+        return next.run(req).await;
     }
-    next.run(req).await
+
+    match flash_hub_core::devices::authenticate_device(&st.pool, token).await {
+        Ok(Some(_)) => next.run(req).await,
+        Ok(None) => unauthorized_resp(),
+        Err(e) => {
+            tracing::warn!(error = %e, "设备令牌校验失败");
+            unauthorized_resp()
+        }
+    }
 }
 
 #[derive(Deserialize)]
