@@ -1,51 +1,56 @@
-//! FlashHub 桌面端：Tauri 2 壳。启动探测健康状态，在线直连远程面板、离线回落内置离线页，常驻托盘，关窗不退出。
+//! FlashHub 桌面端：Tauri 2 壳。
+//! 支持首次服务器引导、精确源动态授权、离线回落、内嵌 QQ Relay 托管、自动更新与常驻托盘。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod collectors;
+mod config;
 mod offline;
+mod updater;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use offline::OfflineSnapshot;
+use collectors::CollectorManager;
+use config::DesktopPublicConfig;
+use offline::{OfflineSnapshot, ServerProbeResult};
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_window_state::StateFlags;
 
-const DEFAULT_SERVER: &str = "https://flashhub.example.com:8443/";
+const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const GITHUB_RELEASES_PREFIX: &str = "https://github.com/Sakana07X/flashhub/";
+
+/// 仅授权经 Rust 封装的桌面能力与事件监听，绝不向远程页裸露原始 updater/process/fs/shell 插件权限。
+const REMOTE_DESKTOP_PERMISSIONS: &[&str] = &[
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-save-offline-cache",
+    "allow-load-offline-cache",
+    "allow-reconnect-server",
+    "allow-get-server-url",
+    "allow-get-desktop-config",
+    "allow-test-server-url",
+    "allow-save-server-url",
+    "allow-open-server-setup",
+    "allow-open-external-url",
+    "allow-get-app-version",
+    "allow-check-update",
+    "allow-install-update",
+    "allow-get-collectors-status",
+    "allow-save-collector-config",
+    "allow-start-qq-relay",
+    "allow-stop-qq-relay",
+    "allow-probe-wx-bridge",
+    "allow-get-collector-logs",
+];
 
 #[derive(Default)]
 struct RegisteredOrigins(Mutex<HashSet<String>>);
-
-fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))?;
-    Some(base.join("flashhub").join("desktop.json"))
-}
-
-/// 优先读配置文件里的 server，读不到就用打包时的默认地址。
-fn server_url() -> String {
-    let fallback = DEFAULT_SERVER.trim_end_matches('/').to_string();
-    let Some(path) = config_path() else {
-        return fallback;
-    };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return fallback;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return fallback;
-    };
-    value
-        .get("server")
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .unwrap_or(fallback)
-}
 
 fn remote_origin_pattern(url: &tauri::Url) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
@@ -55,7 +60,7 @@ fn remote_origin_pattern(url: &tauri::Url) -> Option<String> {
     if origin == "null" { None } else { Some(origin) }
 }
 
-/// 仅对配置的精确 `server_url` 源开放 `save_offline_cache`，避免静态通配远程权限。
+/// 仅对已配置的精确 `server` origin 动态授权受控桌面命令，不使用 `https://*` 等通配权限。
 fn ensure_remote_capability(app: &tauri::AppHandle, url: &tauri::Url) -> tauri::Result<()> {
     let Some(origin) = remote_origin_pattern(url) else {
         return Ok(());
@@ -68,34 +73,79 @@ fn ensure_remote_capability(app: &tauri::AppHandle, url: &tauri::Url) -> tauri::
     if !guard.insert(origin.clone()) {
         return Ok(());
     }
-    let cap_id = format!("remote-offline-cache-{}", guard.len());
+    let cap_id = format!("remote-desktop-cap-{}", guard.len());
     drop(guard);
-    app.add_capability(
-        CapabilityBuilder::new(cap_id)
-            .local(false)
-            .remote(origin)
-            .window("main")
-            .permission("allow-save-offline-cache"),
-    )
+
+    let mut builder = CapabilityBuilder::new(cap_id)
+        .local(false)
+        .remote(origin)
+        .window("main");
+    for perm in REMOTE_DESKTOP_PERMISSIONS {
+        builder = builder.permission(*perm);
+    }
+    app.add_capability(builder)
 }
 
-fn offline_app_url(app: &tauri::AppHandle) -> Option<tauri::Url> {
+fn local_app_url(app: &tauri::AppHandle, relative: &str) -> Option<tauri::Url> {
     if tauri::is_dev()
         && let Some(dev_url) = app.config().build.dev_url.as_ref()
     {
-        return dev_url.join("index.html?offline=1").ok();
+        return dev_url.join(relative).ok();
     }
     if let Some(tauri::utils::config::FrontendDist::Url(dist_url)) =
         app.config().build.frontend_dist.as_ref()
     {
-        return dist_url.join("index.html?offline=1").ok();
+        return dist_url.join(relative).ok();
     }
     let base = if cfg!(target_os = "windows") {
-        "http://tauri.localhost/index.html?offline=1"
+        format!("http://tauri.localhost/{relative}")
     } else {
-        "tauri://localhost/index.html?offline=1"
+        format!("tauri://localhost/{relative}")
     };
-    tauri::Url::parse(base).ok()
+    tauri::Url::parse(&base).ok()
+}
+
+fn offline_app_url(app: &tauri::AppHandle) -> Option<tauri::Url> {
+    local_app_url(app, "index.html?offline=1")
+}
+
+fn setup_app_url(app: &tauri::AppHandle) -> Option<tauri::Url> {
+    local_app_url(app, "index.html?setup=1")
+}
+
+/// 严格白名单校验外部链接：仅允许 `https://github.com/Sakana07X/flashhub/` 前缀或已配置的精确 `server` origin。
+pub(crate) fn is_allowed_external_url(raw: &str, configured_server: Option<&str>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(target) = tauri::Url::parse(trimmed) else {
+        return false;
+    };
+    if !target.username().is_empty() || target.password().is_some() {
+        return false;
+    }
+
+    if target.scheme() == "https"
+        && target.host_str() == Some("github.com")
+        && target.as_str().starts_with(GITHUB_RELEASES_PREFIX)
+    {
+        return true;
+    }
+
+    let Some(server) = configured_server else {
+        return false;
+    };
+    let Ok(server_url) = tauri::Url::parse(server) else {
+        return false;
+    };
+    match (
+        remote_origin_pattern(&target),
+        remote_origin_pattern(&server_url),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[tauri::command]
@@ -113,13 +163,59 @@ fn load_offline_cache() -> Result<Option<OfflineSnapshot>, String> {
 }
 
 #[tauri::command]
+fn get_desktop_config() -> DesktopPublicConfig {
+    config::load_current_config().to_public()
+}
+
+#[tauri::command]
+async fn test_server_url(url: String) -> ServerProbeResult {
+    offline::probe_server_detail(&url, offline::PROBE_DETAIL_TIMEOUT).await
+}
+
+#[tauri::command]
+async fn save_server_url(app: tauri::AppHandle, url: String) -> Result<String, String> {
+    let normalized = config::normalize_server_url(&url)?;
+    let mut cfg = config::load_current_config();
+    cfg.server = Some(normalized.clone());
+    if !cfg.is_server_configured() {
+        return Err("不能使用示例占位地址，请填写实际 FlashHub 服务器地址".to_string());
+    }
+    config::save_current_config(&cfg)?;
+
+    let login_target = format!("{normalized}/login");
+    let parsed = tauri::Url::parse(&login_target).map_err(|e| format!("无效的服务器地址: {e}"))?;
+    ensure_remote_capability(&app, &parsed).map_err(|e| format!("注册远程权限失败: {e}"))?;
+
+    if let Some(win) = app.get_webview_window("main") {
+        win.navigate(parsed)
+            .map_err(|e| format!("导航到登录页失败: {e}"))?;
+    }
+    Ok(normalized)
+}
+
+#[tauri::command]
+fn open_server_setup(app: tauri::AppHandle) -> Result<(), String> {
+    let target = setup_app_url(&app).ok_or_else(|| "无法构造引导页地址".to_string())?;
+    if let Some(win) = app.get_webview_window("main") {
+        win.navigate(target)
+            .map_err(|e| format!("打开引导页失败: {e}"))?;
+    }
+    show_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
 async fn reconnect_server(app: tauri::AppHandle) -> Result<bool, String> {
-    let url = server_url();
+    let cfg = config::load_current_config();
+    let Some(url) = cfg.effective_server() else {
+        return Ok(false);
+    };
     if !offline::probe_health(&url, offline::HEALTH_TIMEOUT).await {
         return Ok(false);
     }
 
-    let parsed = tauri::Url::parse(&url).map_err(|e| format!("无效的服务器地址: {e}"))?;
+    let target = format!("{url}/app/feed");
+    let parsed = tauri::Url::parse(&target).map_err(|e| format!("无效的服务器地址: {e}"))?;
     ensure_remote_capability(&app, &parsed).map_err(|e| format!("注册远程权限失败: {e}"))?;
 
     if let Some(win) = app.get_webview_window("main") {
@@ -131,16 +227,36 @@ async fn reconnect_server(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 fn get_server_url() -> String {
-    server_url()
+    config::load_current_config()
+        .effective_server()
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let cfg = config::load_current_config();
+    let server = cfg.effective_server();
+    if !is_allowed_external_url(&url, server.as_deref()) {
+        return Err("该链接不在桌面端允许打开的外部地址白名单内".to_string());
+    }
+    let parsed = tauri::Url::parse(url.trim()).map_err(|e| format!("外部链接格式无效: {e}"))?;
+    open_in_browser(parsed.as_str())
 }
 
 async fn reload_panel(app: tauri::AppHandle) {
-    let url = server_url();
-    let online = offline::probe_health(&url, offline::HEALTH_TIMEOUT).await;
+    let cfg = config::load_current_config();
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
 
+    let Some(url) = cfg.effective_server() else {
+        if let Some(target) = setup_app_url(&app) {
+            let _ = win.navigate(target);
+        }
+        return;
+    };
+
+    let online = offline::probe_health(&url, offline::HEALTH_TIMEOUT).await;
     if online && let Ok(parsed) = tauri::Url::parse(&url) {
         let _ = ensure_remote_capability(&app, &parsed);
         let same_origin = win
@@ -177,19 +293,21 @@ fn show_window(app: &tauri::AppHandle) {
     }
 }
 
-fn open_in_browser(url: &str) {
+fn open_in_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    let spawned = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+    let res = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
         .spawn();
     #[cfg(target_os = "macos")]
-    let spawned = std::process::Command::new("open").arg(url).spawn();
+    let res = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
-    let _ = spawned;
+    let res = std::process::Command::new("xdg-open").arg(url).spawn();
+    res.map(|_| ()).map_err(|e| format!("拉起浏览器失败: {e}"))
 }
 
 fn main() {
+    let minimized = std::env::args().any(|a| a == "--minimized");
+
     let mut builder = tauri::Builder::default();
 
     // 单实例：重复双击只把已有窗口提到前台，不会开出第二个进程抢 localStorage / 会话
@@ -198,32 +316,61 @@ fn main() {
     }));
 
     builder = builder
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all().difference(StateFlags::VISIBLE))
+                .build(),
+        )
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(RegisteredOrigins::default())
+        .manage(CollectorManager::default())
         .invoke_handler(tauri::generate_handler![
             save_offline_cache,
             load_offline_cache,
             reconnect_server,
             get_server_url,
+            get_desktop_config,
+            test_server_url,
+            save_server_url,
+            open_server_setup,
+            open_external_url,
+            updater::get_app_version,
+            updater::check_update,
+            updater::install_update,
+            collectors::get_collectors_status,
+            collectors::save_collector_config,
+            collectors::start_qq_relay,
+            collectors::stop_qq_relay,
+            collectors::probe_wx_bridge,
+            collectors::get_collector_logs,
         ]);
 
-    builder = builder.setup(|app| {
-        let url = server_url();
-        let parsed = tauri::Url::parse(&url).ok();
-        if let Some(ref server) = parsed {
-            ensure_remote_capability(app.handle(), server)?;
+    builder = builder.setup(move |app| {
+        let cfg = config::load_current_config();
+        let configured_server = cfg.effective_server();
+
+        if let Some(ref server) = configured_server
+            && let Ok(parsed) = tauri::Url::parse(server)
+        {
+            ensure_remote_capability(app.handle(), &parsed)?;
         }
 
-        let online = parsed.is_some()
-            && tauri::async_runtime::block_on(offline::probe_health(&url, offline::HEALTH_TIMEOUT));
-
-        let initial_url = match (online, parsed) {
-            (true, Some(server)) => WebviewUrl::External(server),
-            _ => WebviewUrl::App(PathBuf::from("index.html?offline=1")),
+        // 未配置时 0ms 直开引导页；已配置时先建隐藏窗口异步探活再导航展示，避免启动卡顿或白屏
+        let (initial_url, initial_visible) = if configured_server.is_some() {
+            (
+                WebviewUrl::App(PathBuf::from("index.html?offline=1")),
+                false,
+            )
+        } else {
+            (
+                WebviewUrl::App(PathBuf::from("index.html?setup=1")),
+                !minimized,
+            )
         };
 
         let win = WebviewWindowBuilder::new(app, "main", initial_url)
@@ -231,22 +378,25 @@ fn main() {
             .inner_size(1120.0, 760.0)
             .min_inner_size(900.0, 600.0)
             .center()
+            .visible(initial_visible)
             .theme(Some(tauri::Theme::Dark))
             .build()?;
 
         // 点关闭按钮收进托盘：消息中枢要常驻，关窗不等于退出
-        let handle = win.clone();
+        let close_handle = win.clone();
         win.on_window_event(move |event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = handle.hide();
+                let _ = close_handle.hide();
             }
         });
 
         let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
         let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+        let switch_item = MenuItem::with_id(app, "setup", "切换服务器…", true, None::<&str>)?;
         let reload_item = MenuItem::with_id(app, "reload", "重新加载面板", true, None::<&str>)?;
         let browser_item = MenuItem::with_id(app, "browser", "在浏览器中打开", true, None::<&str>)?;
+        let update_item = MenuItem::with_id(app, "update", "检查更新…", true, None::<&str>)?;
         let autostart_item = CheckMenuItem::with_id(
             app,
             "autostart",
@@ -260,8 +410,10 @@ fn main() {
             app,
             &[
                 &show_item,
+                &switch_item,
                 &reload_item,
                 &browser_item,
+                &update_item,
                 &PredefinedMenuItem::separator(app)?,
                 &autostart_item,
                 &PredefinedMenuItem::separator(app)?,
@@ -276,12 +428,48 @@ fn main() {
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "show" => show_window(app),
+                "setup" => {
+                    let _ = open_server_setup(app.clone());
+                }
                 "reload" => {
                     show_window(app);
                     let handle = app.clone();
                     tauri::async_runtime::spawn(reload_panel(handle));
                 }
-                "browser" => open_in_browser(&server_url()),
+                "browser" => {
+                    let cfg = config::load_current_config();
+                    if let Some(server) = cfg.effective_server() {
+                        let _ = open_in_browser(&server);
+                    } else {
+                        let _ = open_server_setup(app.clone());
+                    }
+                }
+                "update" => {
+                    show_window(app);
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let cfg = config::load_current_config();
+                        if let Some(server) = cfg.effective_server()
+                            && let Ok(parsed) = tauri::Url::parse(&format!("{server}/app/me"))
+                        {
+                            let _ = ensure_remote_capability(&handle, &parsed);
+                            if let Some(win) = handle.get_webview_window("main") {
+                                let _ = win.navigate(parsed);
+                            }
+                        } else {
+                            let _ = open_server_setup(handle.clone());
+                        }
+                        let res = updater::check_update_inner(&handle).await;
+                        if res.available
+                            && let Some(ver) = res.version
+                            && let Some(tray) = handle.tray_by_id("main")
+                        {
+                            let _ = tray.set_tooltip(Some(&format!(
+                                "FlashHub 消息中枢（有新版本 v{ver}）"
+                            )));
+                        }
+                    });
+                }
                 "autostart" => {
                     let manager = app.autolaunch();
                     let enabled = manager.is_enabled().unwrap_or(false);
@@ -291,7 +479,13 @@ fn main() {
                         manager.enable()
                     };
                 }
-                "quit" => app.exit(0),
+                "quit" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        handle.state::<CollectorManager>().stop_qq_relay().await;
+                        handle.exit(0);
+                    });
+                }
                 _ => {}
             })
             .on_tray_icon_event(|tray, event| {
@@ -306,18 +500,76 @@ fn main() {
             })
             .build(app)?;
 
+        if let Some(server) = configured_server {
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let online = offline::probe_health(&server, STARTUP_PROBE_TIMEOUT).await;
+                if online
+                    && let Ok(parsed) = tauri::Url::parse(&server)
+                    && ensure_remote_capability(&app_handle, &parsed).is_ok()
+                    && let Some(w) = app_handle.get_webview_window("main")
+                {
+                    let _ = w.navigate(parsed);
+                }
+                if !minimized {
+                    show_window(&app_handle);
+                }
+            });
+        }
+
+        if cfg.is_server_configured()
+            && cfg.relay.enabled
+            && cfg.relay.auto_start
+            && !cfg.relay.collector_token.trim().is_empty()
+        {
+            let app_handle = app.handle().clone();
+            let cfg_clone = cfg.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = app_handle
+                    .state::<CollectorManager>()
+                    .start_qq_relay(&cfg_clone)
+                    .await
+                {
+                    eprintln!("自动启动内嵌 QQ Relay 失败: {err}");
+                }
+            });
+        }
+
+        let update_handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let res = updater::check_update_inner(&update_handle).await;
+            if res.available
+                && let Some(ver) = res.version
+                && let Some(tray) = update_handle.tray_by_id("main")
+            {
+                let _ = tray.set_tooltip(Some(&format!("FlashHub 消息中枢（有新版本 v{ver}）")));
+            }
+        });
+
         Ok(())
     });
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("FlashHub desktop 启动失败: {err}");
-        std::process::exit(1);
-    }
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("FlashHub desktop 构建失败: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            tauri::async_runtime::block_on(async {
+                app_handle.state::<CollectorManager>().stop_qq_relay().await;
+            });
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::remote_origin_pattern;
+    use super::{is_allowed_external_url, remote_origin_pattern};
 
     #[test]
     fn remote_origin_pattern_keeps_exact_http_origin_and_rejects_other_schemes() {
@@ -335,5 +587,45 @@ mod tests {
 
         let file_url = tauri::Url::parse("file:///tmp/index.html").unwrap();
         assert_eq!(remote_origin_pattern(&file_url), None);
+    }
+
+    #[test]
+    fn external_url_whitelist_allows_only_repo_prefix_or_configured_server_origin() {
+        let server = Some("https://hub.example.org:8443");
+
+        assert!(is_allowed_external_url(
+            "https://github.com/Sakana07X/flashhub/releases/latest",
+            server
+        ));
+        assert!(is_allowed_external_url(
+            "https://hub.example.org:8443/app/feed",
+            server
+        ));
+
+        assert!(!is_allowed_external_url(
+            "https://github.com/other/repo",
+            server
+        ));
+        assert!(!is_allowed_external_url(
+            "https://github.com/Sakana07X/flashhub.evil.com/",
+            server
+        ));
+        assert!(!is_allowed_external_url(
+            "https://hub.example.org:9443/app/feed",
+            server
+        ));
+        assert!(!is_allowed_external_url(
+            "http://hub.example.org:8443/app/feed",
+            server
+        ));
+        assert!(!is_allowed_external_url("javascript:alert(1)", server));
+        assert!(!is_allowed_external_url(
+            "https://user:pass@hub.example.org:8443/",
+            server
+        ));
+        assert!(!is_allowed_external_url(
+            "https://hub.example.org:8443/",
+            None
+        ));
     }
 }

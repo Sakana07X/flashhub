@@ -2,91 +2,123 @@
 
 ## 定位
 
-桌面端不是第二个前端，而是一个**常驻壳**：窗口里跑的就是服务器上的同一份面板（同源、同 token、同缓存语义），额外承担本机才能做的事——托盘、开机自启、离线健康探测与本地快照桥接，以及后续的采集进程编排。
+桌面端不是第二个前端，而是一个**常驻壳**：窗口里跑的就是服务器上的同一份面板（同源、同 token、同缓存语义），额外承担本机才能做的事——首次服务器引导、系统托盘、开机自启、离线健康探测与本地快照桥接、内嵌采集中心托管，以及原生自动更新。
 
-当前阶段（M9b 离线兜底壳能力已实现，见 `crates/desktop/src/main.rs` 与 `crates/desktop/src/offline.rs`）：
+当前已实现的核心能力（见 `crates/desktop/src/` 与 `crates/relay/src/lib.rs`）：
 
-- Tauri 2 + WebView2，窗口 1120×760（最小 900×600），深色主题；
-- 已实现单实例（`tauri-plugin-single-instance`）、窗口位置与尺寸记忆（`tauri-plugin-window-state`）、系统托盘（显示窗口 / 重载 / 浏览器打开 / 开机启动 / 退出，关窗默认收进托盘）与开机自启（`tauri-plugin-autostart`）；
-- **启动健康探测**：启动时先对 `{server_url}/api/health` 发起 `HEAD` 请求（3 秒超时；若后端返回 `405` 则在剩余超时内回落一次 `GET`）：
-  - **在线**：窗口通过 `WebviewUrl::External(server_url)` 直连远程面板，**不依赖本地静态拷贝**；
-  - **离线**：窗口回落加载内置 `web/dist` 的 `WebviewUrl::App("index.html?offline=1")`，避免白屏；
-- **托盘「重新加载面板」**：点击后不再无条件刷新当前页，而是先异步探测 `/api/health`（3 秒超时）——服务器恢复可达时自动导航回 `server_url`（或原地刷新）；仍不可达时切至/刷新 `index.html?offline=1`；
-- 面板地址可由 `%APPDATA%\flashhub\desktop.json` 覆盖，字段 `server`：
+- **Tauri 2 + WebView2**：窗口 1120×760（最小 900×600），深色主题；
+- **常驻与系统能力**：单实例（`tauri-plugin-single-instance`）、窗口位置与尺寸记忆（`tauri-plugin-window-state`，剥离 `VISIBLE` 位以保证 `--minimized` 静默进托盘）、开机自启（`tauri-plugin-autostart`，默认携带 `--minimized`）与系统托盘；
+- **系统托盘菜单**：`显示主窗口`、`切换服务器…`、`重新加载面板`、`在浏览器中打开`、`检查更新…`、`开机启动`、`退出 FlashHub`（关窗默认收进托盘；退出时先优雅停掉内嵌 Relay 以释放端口与 SQLite WAL）。
+
+## 首次引导与启动三态
+
+桌面端配置文件位于 `%APPDATA%\flashhub\desktop.json`（Linux / macOS 回落 `$XDG_CONFIG_HOME/flashhub/desktop.json` 或 `$HOME/.config/flashhub/desktop.json`），结构向后兼容旧版 `{"server": "..."}`：
 
 ```json
-{ "server": "https://flashhub.example.com:8443" }
+{
+  "server": "https://hub.example.org:8443",
+  "relay": {
+    "enabled": true,
+    "auto_start": true,
+    "listen": "127.0.0.1:6198",
+    "account": "small",
+    "collector_token": "",
+    "upstream": ""
+  },
+  "wechat": {
+    "enabled": false,
+    "bridge_url": "http://127.0.0.1:9000"
+  }
+}
 ```
 
-未配置时回落到编译期默认地址（`crates/desktop/src/main.rs` 的 `DEFAULT_SERVER`）。
+启动按配置状态分三态决策：
+
+1. **未配置状态**：`server` 为空、非法或仍为示例占位域名 `flashhub.example.com` 时，**不做网络阻塞等待**，直接打开内置 `index.html?setup=1` 引导页（携带 `--minimized` 时保持隐藏在托盘）；
+2. **已配置且服务器可达**：先以隐藏窗口构建并异步探测 `GET / HEAD {server}/api/health`（1.5 秒超时），可达时注册精确源远程权限并导航至远程面板，非 `--minimized` 启动时随即显示主窗口；
+3. **已配置但服务器离线**：回落内置 `index.html?offline=1` 离线页，支持读取本地最近快照并在服务端恢复后一键重连至 `{server}/app/feed`。
+
+用户可通过引导页 `test_server_url` 校验服务端健康检查 JSON（返回 `version`、`llm_enabled`、`owner_configured` 与中文错误提示），通过 `save_server_url` 规范化并原子写入 `desktop.json` 后直接进入 `{server}/login`；也可随时从托盘菜单「切换服务器…」返回 `index.html?setup=1`。
+
+## 本机采集中心（内嵌 QQ Relay + 微信预留槽）
+
+桌面端通过 `flash-hub-relay` 内嵌 QQ Relay 运行态（`crates/desktop/src/collectors.rs`），与独立 CLI 共用 `crates/relay/src/lib.rs`，无需额外启动子进程：
+
+- **本地队列库**：`%LOCALAPPDATA%\flashhub\relay.sqlite`（Linux / macOS 为 `$XDG_DATA_HOME/flashhub/relay.sqlite`）；
+- **安全约束**：`listen` 仅允许本机回环 `SocketAddr`（默认 `127.0.0.1:6198`），`account` 仅允许 `small` / `big`；`collector_token` 仅在服务端配置的桌面端本地保存，对外配置视图仅返回脱敏摘要；最近 80 条运行日志自动脱敏 URL 中的 `access_token=...`；
+- **心跳上报**：配置 `server` 与非空 `collector_token` 启动时，以 `heartbeat_name = "win-qq-relay"` 每 30 秒向 `{server}/api/collector/heartbeat` 上报 `pending`、`dead`、`forwarded`、`failed` 等状态；
+- **自动拉起**：满足 `is_server_configured() && relay.enabled && relay.auto_start` 且令牌非空时，桌面端启动后自动拉起内嵌 Relay；
+- **微信采集插槽**：当前支持配置并探测本机 `wx-bridge`（`GET {bridge_url}/health`，404 时回落 `GET {bridge_url}/`，3 秒超时），未启用时标记为 `native-planned` 预留槽。
+
+> **许可边界**：桌面端与发行包绝不打包任何第三方 QQ / 微信专有协议端二进制。
+
+## 原生自动更新（Tauri Updater + Minisign）
+
+- `crates/desktop/tauri.conf.json` 已开启 `bundle.createUpdaterArtifacts = true`，并配置 `plugins.updater` 的 Minisign 公钥与更新端点 `https://github.com/Sakana07X/flashhub/releases/latest/download/latest.json`（Windows 安装模式 `passive`）；
+- 启动后延迟 5 秒后台静默检查一次更新，若发现新版本仅更新托盘 tooltip 提示，不强制弹窗打断；
+- 前端通过受控命令 `get_app_version`、`check_update`、`install_update` 触发检查与安装，安装期间向前端推送 `updater-progress`（`{ downloaded, total }`）事件，完成后重启应用；
+- `.github/workflows/release.yml` 在 `windows` 构建中传入 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secrets：配置密钥时自动生成 `.sig` 与 `dist/latest.json` 并上传至 GitHub Release；未配置密钥的普通测试构建仍可正常产出 zip 与 NSIS 安装包。
 
 ## 为什么加载远程地址而不是只打包 dist
 
-1. **证书与同源**：面板走既有域名与 Let's Encrypt 证书，WebView2 直接信任，不需要为桌面端单独开 CORS 或做本地代理；
+1. **证书与同源**：面板走既有域名与 HTTPS 证书，WebView2 直接信任，不需要为桌面端单独开 CORS 或做本地代理；
 2. **免更新**：前端改动部署即生效，桌面端只在壳能力变化时才需要重新发版；
 3. **token 复用**：登录态存在 WebView2 的 origin 存储里，和浏览器一致的「一次输入、长期有效」。
 
-## M9b 离线快照桥接与 Tauri IPC 契约
+## 精确源动态权限与安全边界
 
-由于 WebView2 对远程源（`https://<domain>:8443`）与内置离线页源（Windows 下为 `http://tauri.localhost`）执行跨源存储隔离，离线页无法直接读取在线页的 IndexedDB。桌面壳为此提供本地只读快照文件桥接，路径固定由壳侧决定（禁止前端传参指定路径）：
+- **精确源动态授权**：`crates/desktop/capabilities/default.json` 仅对 `local: true` 的 `main` 窗口开放权限；远程页面在 `ensure_remote_capability` 中通过 `CapabilityBuilder` **仅对已配置的精确 `server` origin** 动态授予受控桌面命令与 `core:event:allow-listen` / `allow-unlisten`，绝不使用 `https://*` 静态通配符；
+- **零裸露底层插件**：`tauri-plugin-updater` 与 `tauri-plugin-process` 不向前端开放原始插件权限，所有更新检查、下载安装与重启均经过 Rust 封装命令；
+- **外部链接白名单**：`open_external_url` 仅放行 `https://github.com/Sakana07X/flashhub/` 前缀或已配置的精确 `server` origin，并拒绝内嵌凭据 URL；
+- **原子落盘**：`desktop.json` 与 `offline-cache.json` 均采用 `.tmp` + `sync_all` + `rename` 原子写入；离线缓存上限为每类 200 条、总大小 ≤ 2 MiB。
 
-- Windows：`%LOCALAPPDATA%\flashhub\offline-cache.json`
-- Linux / macOS：`$XDG_DATA_HOME/flashhub/offline-cache.json`（回落 `$HOME/.local/share/flashhub/offline-cache.json`）
+## IPC 命令清单
 
-### 约束与安全边界
+`tauri.conf.json` 已开启 `"withGlobalTauri": true`，所有命令均在 `crates/desktop/permissions/offline.toml` 与 `crates/desktop/permissions/desktop.toml` 中声明。
 
-- **写入限制**：`important` 与 `pushes` 各自截断保留最多 **200** 条；序列化后总大小严格限制 **≤ 2 MiB**（超出直接拒绝写入）；写入时先落 `.tmp` 临时文件并 `sync_all`，再原子 `rename` 替换。
-- **读取容错**：缓存文件不存在或 JSON 损坏时返回 `Ok(None)`，不崩溃。
-- **最小权限模型**：
-  - `crates/desktop/capabilities/default.json` 仅对 `local: true` 的 `main` 窗口开放 `core:default` 与 4 个离线桥接命令；
-  - 远程面板（`local: false`）在启动时由 Rust 端通过 `app.add_capability(CapabilityBuilder::...)` 动态注册，**仅对配置出的精确 `server_url` origin** 开放 `allow-save-offline-cache`（不使用 `https://*` 等静态通配权限）。
-- `crates/desktop/tauri.conf.json` 已开启 `"withGlobalTauri": true`，前端可通过 `window.__TAURI__.core.invoke(...)` 或 `window.__TAURI_INTERNALS__.invoke(...)` 调用下列命令。
+### 引导与配置
 
-### IPC 命令清单
+| 命令 | 入参 | 返回值 | 说明 |
+| --- | --- | --- | --- |
+| `get_desktop_config` | 无 | `DesktopPublicConfig` | 读取服务器与采集器公开配置（`collector_token` 仅返回是否已配置与脱敏掩码） |
+| `test_server_url` | `{ url }` | `ServerProbeResult` | 规范化 URL 并请求 `GET /api/health`（5s 超时），返回服务端元数据或中文错误 |
+| `save_server_url` | `{ url }` | `Promise<string>` | 校验、原子保存 `desktop.json`、注册精确源权限并导航至 `{server}/login` |
+| `open_server_setup` | 无 | `Promise<void>` | 切回 `index.html?setup=1` 并显示主窗口 |
+| `get_server_url` | 无 | `Promise<string>` | 返回已配置的有效服务器根地址（未配置返回空串） |
+| `open_external_url` | `{ url }` | `Promise<void>` | 白名单校验后用系统默认浏览器打开链接 |
 
-#### 1. `save_offline_cache`
+### 离线缓存与重连
 
-- **调用方**：在线远程面板（或本地页）
-- **入参**：`{ snapshot: OfflineSnapshot }`
-  ```json
-  {
-    "snapshot": {
-      "synced_at": 1760000000,
-      "important": [ ... ],
-      "pushes": [ ... ]
-    }
-  }
-  ```
-  - `synced_at`: `number`（Unix 秒或毫秒时间戳，由前端约定并回显）
-  - `important`: `Array<object>`（最多保留 200 条）
-  - `pushes`: `Array<object>`（最多保留 200 条）
-- **返回**：`Promise<void>`（失败时 reject 错误字符串）
+| 命令 | 入参 | 返回值 | 说明 |
+| --- | --- | --- | --- |
+| `save_offline_cache` | `{ snapshot }` | `Promise<void>` | 写入本机离线快照（`important` / `pushes` 各 ≤ 200 条、总大小 ≤ 2 MiB） |
+| `load_offline_cache` | 无 | `Promise<OfflineSnapshot \| null>` | 读取本地离线快照；不存在或损坏返回 `null` |
+| `reconnect_server` | 无 | `Promise<boolean>` | 探测 `/api/health`（3s 超时），可达时导航至 `{server}/app/feed` |
 
-#### 2. `load_offline_cache`
+### 自动更新
 
-- **调用方**：内置离线页（`index.html?offline=1`）
-- **入参**：无
-- **返回**：`Promise<OfflineSnapshot | null>`（无缓存或缓存损坏时返回 `null`）
+| 命令 | 入参 | 返回值 | 说明 |
+| --- | --- | --- | --- |
+| `get_app_version` | 无 | `Promise<string>` | 返回当前桌面端版本号 |
+| `check_update` | 无 | `Promise<UpdateCheckResult>` | 检查 GitHub Release 更新，异常转为 `error` 字段而不崩溃 |
+| `install_update` | 无 | `Promise<void>` | 下载校验并安装更新，推送 `updater-progress` 事件后重启 |
 
-#### 3. `reconnect_server`
+### 本机采集中心
 
-- **调用方**：内置离线页「重试连接」按钮
-- **入参**：无
-- **行为**：立即探测 `HEAD {server_url}/api/health`（3 秒超时）；若可达则将 `main` 窗口导航回 `server_url` 并返回 `true`，否则返回 `false`
-- **返回**：`Promise<boolean>`
-
-#### 4. `get_server_url`
-
-- **调用方**：内置离线页
-- **入参**：无
-- **返回**：`Promise<string>`（当前生效的服务器根地址，已去除末尾 `/`）
+| 命令 | 入参 | 返回值 | 说明 |
+| --- | --- | --- | --- |
+| `get_collectors_status` | 无 | `Promise<DesktopCollectorsStatus>` | 返回 `qq_relay` 队列/心跳/错误状态与 `wechat` 探测状态 |
+| `save_collector_config` | `{ relay, wechat }` | `Promise<DesktopPublicConfig>` | 校验回环地址、`small`/`big`、`http`/`https` 并保存；Relay 运行中自动重启生效 |
+| `start_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 启动内嵌 QQ Relay（要求已配置服务器与非空 `collector_token`） |
+| `stop_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 优雅停止内嵌 QQ Relay 并释放端口与 SQLite WAL |
+| `probe_wx_bridge` | 无 | `Promise<DesktopCollectorsStatus>` | 探测微信 `wx-bridge`（3s 超时）并更新可达性 |
+| `get_collector_logs` | 无 | `Promise<string[]>` | 返回最近 80 条已脱敏的 Relay 运行日志 |
 
 ## 构建与分发
 
-`tauri.conf.json` 中的 `frontendDist` 指向 `../../web/dist`（`devUrl` 为 `http://localhost:5173`）。发布构建或启用 `custom-protocol` 特性前，需先构建前端产物以便嵌入离线回落页：
+`tauri.conf.json` 中的 `frontendDist` 指向 `../../web/dist`（`devUrl` 为 `http://localhost:5173`）。编译或打包桌面端前，需先构建前端产物以便嵌入内置引导与离线页：
 
 ```bash
-# 先生成前端静态资源（离线页载体）
 cd web && npm run build && cd ..
 
 # 开发运行（debug）
@@ -94,17 +126,6 @@ cargo run -p flash-hub-desktop
 
 # 发布版可执行文件
 cargo build --release -p flash-hub-desktop
-# 产物：target/release/flash-hub-desktop.exe
 ```
 
-打 NSIS 安装包需要 Tauri CLI（`npm i -D @tauri-apps/cli` 或 `cargo install tauri-cli --version "^2"`），`.github/workflows/release.yml` 已配置 Windows NSIS 安装包构建（`@tauri-apps/cli@2 build --bundles nsis`）。
-
-## 后续（按依赖顺序）
-
-1. **NSIS 安装包实测**：基于 Release 流水线产出的安装程序做本机安装与升级验证（含真机 WebView2 离线启动与恢复重连复测）；
-2. **采集 supervisor（Q3）**：桌面端按配置拉起 QQ 采集后端（OneBot 客户端）与微信采集器，监控健康、失败重启，状态通过 `POST /api/ingest` 与 `/api/status` 的 `collectors` 字段回传；
-3. **通知**：面板的 Web Push 之外，桌面端可用系统 toast（`tauri-plugin-notification`），把「重要消息」推到 Windows 通知中心。
-
-## 许可边界（复述）
-
-桌面端**只做进程编排**：不打包、不修改任何第三方采集二进制。SnowLuma 的 native 组件是独立专有组件（其 LICENSE v1.0 第 5 条），发行包内一律不含；用户自备目录时，桌面端只负责启动与传参。
+打 NSIS 安装包需要 Tauri CLI（`@tauri-apps/cli@2 build --bundles nsis`），详见 `.github/workflows/release.yml`。

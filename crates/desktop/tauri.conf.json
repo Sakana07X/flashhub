@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "flashhub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.example.flashhub",
   "build": {
     "frontendDist": "../../web/dist",
@@ -17,6 +17,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": [
       "nsis"
     ],
@@ -39,5 +40,16 @@
       "icons/icon.ico",
       "icons/icon.png"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4NjAwM0ZBQjNFMDcwOEEKUldTS2NPQ3orZ05nR0VjSTFjbnJndVcxa2JMQ3I1SmdIM1AvTE9LNzNsSVU1cU9aUkh4V3RibGwK",
+      "endpoints": [
+        "https://github.com/Sakana07X/flashhub/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

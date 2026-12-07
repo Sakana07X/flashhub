@@ -10,6 +10,20 @@
     "allow-save-offline-cache",
     "allow-load-offline-cache",
     "allow-reconnect-server",
-    "allow-get-server-url"
+    "allow-get-server-url",
+    "allow-get-desktop-config",
+    "allow-test-server-url",
+    "allow-save-server-url",
+    "allow-open-server-setup",
+    "allow-open-external-url",
+    "allow-get-app-version",
+    "allow-check-update",
+    "allow-install-update",
+    "allow-get-collectors-status",
+    "allow-save-collector-config",
+    "allow-start-qq-relay",
+    "allow-stop-qq-relay",
+    "allow-probe-wx-bridge",
+    "allow-get-collector-logs"
   ]
 }

@@ -177,10 +177,46 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "允许检查桌面端应用更新",
+          "type": "string",
+          "const": "allow-check-update",
+          "markdownDescription": "允许检查桌面端应用更新"
+        },
+        {
+          "description": "允许读取桌面端当前版本号",
+          "type": "string",
+          "const": "allow-get-app-version",
+          "markdownDescription": "允许读取桌面端当前版本号"
+        },
+        {
+          "description": "允许读取已脱敏的采集运行日志",
+          "type": "string",
+          "const": "allow-get-collector-logs",
+          "markdownDescription": "允许读取已脱敏的采集运行日志"
+        },
+        {
+          "description": "允许查询本机采集中心运行状态",
+          "type": "string",
+          "const": "allow-get-collectors-status",
+          "markdownDescription": "允许查询本机采集中心运行状态"
+        },
+        {
+          "description": "允许读取脱敏后的桌面端配置",
+          "type": "string",
+          "const": "allow-get-desktop-config",
+          "markdownDescription": "允许读取脱敏后的桌面端配置"
+        },
+        {
           "description": "允许读取当前配置的服务器地址",
           "type": "string",
           "const": "allow-get-server-url",
           "markdownDescription": "允许读取当前配置的服务器地址"
+        },
+        {
+          "description": "允许下载并安装桌面端更新",
+          "type": "string",
+          "const": "allow-install-update",
+          "markdownDescription": "允许下载并安装桌面端更新"
         },
         {
           "description": "允许读取本机离线缓存快照",
@@ -189,16 +225,64 @@
           "markdownDescription": "允许读取本机离线缓存快照"
         },
         {
+          "description": "允许在白名单内用系统浏览器打开外部链接",
+          "type": "string",
+          "const": "allow-open-external-url",
+          "markdownDescription": "允许在白名单内用系统浏览器打开外部链接"
+        },
+        {
+          "description": "允许切回首次服务器配置引导页",
+          "type": "string",
+          "const": "allow-open-server-setup",
+          "markdownDescription": "允许切回首次服务器配置引导页"
+        },
+        {
+          "description": "允许探测本机微信 bridge 健康状态",
+          "type": "string",
+          "const": "allow-probe-wx-bridge",
+          "markdownDescription": "允许探测本机微信 bridge 健康状态"
+        },
+        {
           "description": "允许探测服务器并重连切换主窗口",
           "type": "string",
           "const": "allow-reconnect-server",
           "markdownDescription": "允许探测服务器并重连切换主窗口"
         },
         {
+          "description": "允许保存本机采集器配置",
+          "type": "string",
+          "const": "allow-save-collector-config",
+          "markdownDescription": "允许保存本机采集器配置"
+        },
+        {
           "description": "允许写入本机离线缓存快照",
           "type": "string",
           "const": "allow-save-offline-cache",
           "markdownDescription": "允许写入本机离线缓存快照"
+        },
+        {
+          "description": "允许保存并切换 FlashHub 服务器地址",
+          "type": "string",
+          "const": "allow-save-server-url",
+          "markdownDescription": "允许保存并切换 FlashHub 服务器地址"
+        },
+        {
+          "description": "允许启动内嵌 QQ Relay",
+          "type": "string",
+          "const": "allow-start-qq-relay",
+          "markdownDescription": "允许启动内嵌 QQ Relay"
+        },
+        {
+          "description": "允许停止内嵌 QQ Relay",
+          "type": "string",
+          "const": "allow-stop-qq-relay",
+          "markdownDescription": "允许停止内嵌 QQ Relay"
+        },
+        {
+          "description": "允许探测目标 FlashHub 服务器健康状态",
+          "type": "string",
+          "const": "allow-test-server-url",
+          "markdownDescription": "允许探测目标 FlashHub 服务器健康状态"
         },
         {
           "description": "This permission set configures if your\napplication can enable or disable auto\nstarting the application on boot.\n\n#### Granted Permissions\n\nIt allows all to check, enable and\ndisable the automatic start on boot.\n\n\n#### This default permission set includes:\n\n- `allow-enable`\n- `allow-disable`\n- `allow-is-enabled`",
@@ -2365,6 +2449,90 @@
           "type": "string",
           "const": "core:window:deny-unminimize",
           "markdownDescription": "Denies the unminimize command without any pre-configured scope."
+        },
+        {
+          "description": "This permission set configures which\nprocess features are by default exposed.\n\n#### Granted Permissions\n\nThis enables to quit via `allow-exit` and restart via `allow-restart`\nthe application.\n\n#### This default permission set includes:\n\n- `allow-exit`\n- `allow-restart`",
+          "type": "string",
+          "const": "process:default",
+          "markdownDescription": "This permission set configures which\nprocess features are by default exposed.\n\n#### Granted Permissions\n\nThis enables to quit via `allow-exit` and restart via `allow-restart`\nthe application.\n\n#### This default permission set includes:\n\n- `allow-exit`\n- `allow-restart`"
+        },
+        {
+          "description": "Enables the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "process:allow-exit",
+          "markdownDescription": "Enables the exit command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the restart command without any pre-configured scope.",
+          "type": "string",
+          "const": "process:allow-restart",
+          "markdownDescription": "Enables the restart command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "process:deny-exit",
+          "markdownDescription": "Denies the exit command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the restart command without any pre-configured scope.",
+          "type": "string",
+          "const": "process:deny-restart",
+          "markdownDescription": "Denies the restart command without any pre-configured scope."
+        },
+        {
+          "description": "This permission set configures which kind of\nupdater functions are exposed to the frontend.\n\n#### Granted Permissions\n\nThe full workflow from checking for updates to installing them\nis enabled.\n\n\n#### This default permission set includes:\n\n- `allow-check`\n- `allow-download`\n- `allow-install`\n- `allow-download-and-install`",
+          "type": "string",
+          "const": "updater:default",
+          "markdownDescription": "This permission set configures which kind of\nupdater functions are exposed to the frontend.\n\n#### Granted Permissions\n\nThe full workflow from checking for updates to installing them\nis enabled.\n\n\n#### This default permission set includes:\n\n- `allow-check`\n- `allow-download`\n- `allow-install`\n- `allow-download-and-install`"
+        },
+        {
+          "description": "Enables the check command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:allow-check",
+          "markdownDescription": "Enables the check command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:allow-download",
+          "markdownDescription": "Enables the download command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_and_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:allow-download-and-install",
+          "markdownDescription": "Enables the download_and_install command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the install command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:allow-install",
+          "markdownDescription": "Enables the install command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the check command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:deny-check",
+          "markdownDescription": "Denies the check command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:deny-download",
+          "markdownDescription": "Denies the download command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_and_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:deny-download-and-install",
+          "markdownDescription": "Denies the download_and_install command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the install command without any pre-configured scope.",
+          "type": "string",
+          "const": "updater:deny-install",
+          "markdownDescription": "Denies the install command without any pre-configured scope."
         },
         {
           "description": "This permission set configures what kind of\noperations are available from the window state plugin.\n\n#### Granted Permissions\n\nAll operations are enabled by default.\n\n\n#### This default permission set includes:\n\n- `allow-filename`\n- `allow-restore-state`\n- `allow-save-window-state`",

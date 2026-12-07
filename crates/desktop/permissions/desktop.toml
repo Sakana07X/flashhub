@@ -1,0 +1,69 @@
+[[permission]]
+identifier = "allow-get-desktop-config"
+description = "允许读取脱敏后的桌面端配置"
+commands.allow = ["get_desktop_config"]
+
+[[permission]]
+identifier = "allow-test-server-url"
+description = "允许探测目标 FlashHub 服务器健康状态"
+commands.allow = ["test_server_url"]
+
+[[permission]]
+identifier = "allow-save-server-url"
+description = "允许保存并切换 FlashHub 服务器地址"
+commands.allow = ["save_server_url"]
+
+[[permission]]
+identifier = "allow-open-server-setup"
+description = "允许切回首次服务器配置引导页"
+commands.allow = ["open_server_setup"]
+
+[[permission]]
+identifier = "allow-open-external-url"
+description = "允许在白名单内用系统浏览器打开外部链接"
+commands.allow = ["open_external_url"]
+
+[[permission]]
+identifier = "allow-get-app-version"
+description = "允许读取桌面端当前版本号"
+commands.allow = ["get_app_version"]
+
+[[permission]]
+identifier = "allow-check-update"
+description = "允许检查桌面端应用更新"
+commands.allow = ["check_update"]
+
+[[permission]]
+identifier = "allow-install-update"
+description = "允许下载并安装桌面端更新"
+commands.allow = ["install_update"]
+
+[[permission]]
+identifier = "allow-get-collectors-status"
+description = "允许查询本机采集中心运行状态"
+commands.allow = ["get_collectors_status"]
+
+[[permission]]
+identifier = "allow-save-collector-config"
+description = "允许保存本机采集器配置"
+commands.allow = ["save_collector_config"]
+
+[[permission]]
+identifier = "allow-start-qq-relay"
+description = "允许启动内嵌 QQ Relay"
+commands.allow = ["start_qq_relay"]
+
+[[permission]]
+identifier = "allow-stop-qq-relay"
+description = "允许停止内嵌 QQ Relay"
+commands.allow = ["stop_qq_relay"]
+
+[[permission]]
+identifier = "allow-probe-wx-bridge"
+description = "允许探测本机微信 bridge 健康状态"
+commands.allow = ["probe_wx_bridge"]
+
+[[permission]]
+identifier = "allow-get-collector-logs"
+description = "允许读取已脱敏的采集运行日志"
+commands.allow = ["get_collector_logs"]

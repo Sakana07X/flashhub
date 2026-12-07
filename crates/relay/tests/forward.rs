@@ -58,6 +58,7 @@ fn cfg(server: String, db: std::path::PathBuf) -> RelayConfig {
         batch: 50,
         poll_secs: 1,
         upstream: None,
+        heartbeat_name: None,
     }
 }
 
