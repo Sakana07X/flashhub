@@ -29,10 +29,11 @@ cd web && npm ci && npm run build
 1. `cargo fmt --all` 与上面的 clippy（`-D warnings`）零告警。
 2. 新增/修改逻辑带测试；数据库改动同时给迁移与回滚说明。
 3. 改了 HTTP 形状同步 `docs/api.md`；改了部署同步 `docs/deployment.md`。
+4. 前端改动沿用现有设计令牌（`design/tokens.json`、`web/src/theme.ts`、`web/src/glass.css`），保持移动端触控与响应式布局，提交前确认 `cd web && npm run build` 通过。
 
 ## 分支与 PR
 
-- 分支名 `<类型>/<主题>`：`feat/relay-outbox`、`fix/ws-reconnect-race`、`chore/ci-release`。不要带工具名、模型名、会话 id。
+- 分支名 `<类型>/<主题>`：`feat/relay-outbox`、`fix/ws-reconnect-race`、`chore/ci-release`，主题简明描述改动本身。
 - 一个 PR 一件事；描述里给动机、行为变化、验证方式（命令 + 结果）。
 - `main` 受保护：必须走 PR 且 CI 全绿（rustfmt / clippy 双平台 / test 双平台 / web build）。
 - 合并用 squash；commit 与 diff 里不要带密钥、内网 IP、个人绝对路径。

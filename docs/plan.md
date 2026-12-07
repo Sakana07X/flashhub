@@ -126,7 +126,7 @@ pub trait Collector: Send + Sync {
 - **Q2** ✅ 出站审计：`outbound` 表 + `GET /api/outbound` + 推送页「最近发送」区块
 - **Q2b** ✅ 发送回执：`outbound.msg_id`（迁移 0008）+ OneBot 返回的 message_id 落库并在面板展示
 - **Q2c** ✅ `POST /api/push/test` 测试推送；真机演练验证「入队 → tick → 发送 → 失败 → 回执 → 重试上限 → failed」全链路
-- **Q4（文档）** ✅ `docs/wechat-collector.md`：三条路线对比、`WxSource` trait、C1–C3 分期、许可边界
+- **Q4（文档）** ✅ `docs/wechat-collector.md`：微信 4.x 本地只读解密组合方案（三条路线对比、`WxSource` trait、C0–C5 分期、许可边界）
 - **M8b** ✅ 规则页 + rules CRUD，`/api/rules` 已完成
 - **M8d** ✅ PWA：三档图标 + `manifest.webmanifest`（Web Install API 语义，稳定 `id`）+ `sw.js`（外壳离线，`/api/` 永不缓存）；nginx 为 `sw.js`/`manifest` 单设 no-store 与正确 MIME，配置文件见 `deploy/nginx-flashhub.conf`
 
@@ -156,10 +156,10 @@ pub trait Collector: Send + Sync {
 | **Q3** | 客户端 supervisor + 安装引导 | Q2 |
 | ~~M7~~ | 接口文档对齐（✅ 210c031） | — |
 | ~~M8h~~ | 面板视觉收尾：lucide 图标库、自有品牌标识、移动端排版与滚动修复（✅ 64afff6） | — |
-| **M8a** | 面板：看板 + 角色卡 + 反代缓存调优（✅ 已完成） | M6 |
-| **M8b** | 面板：规则页 + rules CRUD API（✅ 已完成） | M8a |
-| **M8c** | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏 | M8b |
-| **Q4** | 微信群采集实现（方案文档 ✅ 3f7cd41，见 `docs/wechat-collector.md`；WCF 路线，用户自备微信 3.9.x + SDK） | Q3 |
+| ~~M8a~~ | 面板：看板 + 角色卡 + 反代缓存调优（✅ 已完成） | — |
+| ~~M8b~~ | 面板：规则页 + rules CRUD API（✅ 已完成） | — |
+| ~~M8c~~ | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏（✅ 已上线，7a080b9 / 2283bc9） | — |
+| **Q4** | 微信 4.x 群采集实现（见 `docs/wechat-collector.md`：4.x 本地只读解密组合方案，C0 DB 链路已验证，C1–C5 待实施） | Q3 |
 | **M9** | 桌面端（壳+托盘+单实例+窗口记忆+开机自启 ✅；Windows CI 产物 ✅；待 NSIS 安装包、采集 supervisor，见 `docs/desktop.md`） | Q3 + M8 |
 | **Q5** | 采集端本地队列（✅ 代码完成：`crates/core/src/outbox.rs` 队列 + `crates/relay` 转存进程，8 测试通过；待部署验收，见 `docs/relay.md`） | Q1 |
 | **M9b** | 桌面端离线兜底（健康探测 + 内置 dist 离线页 + IndexedDB 缓存） | M9 |
@@ -212,9 +212,8 @@ systemd: flashhub.service       (8080 api / 6199 ws，均 127.0.0.1)
 nginx:   conf.d/flashhub-panel.conf  listen 8443 ssl，静态 + /api/ 反代
 
 构建与发布：本机与服务器都不编译，一律走 GitHub Actions
-  .github/workflows/build-linux.yml（ubuntu-22.04 + musl-tools，3m30s）
-  cargo build --release --target x86_64-unknown-linux-musl -p flash-hub-server -p flash-hub-cli
-  bash .tmp/deploy-linux.sh   # gh run download → scp → 解包 → 重启 → health
+  .github/workflows/release.yml（ubuntu-22.04 + musl-tools 静态构建服务端/CLI/relay；windows-latest 构建桌面端与 NSIS 安装包）
+  发布步骤：从 GitHub Actions / Release 下载产物 → 上传服务器解包至 /opt/flashhub/releases/<ver> → 备份数据并切 current 软链 → 重启 flashhub.service → 校验 /api/health
 ```
 
 客户端：
@@ -254,7 +253,7 @@ README 必须写清：FlashHub 只实现 OneBot v11 协议，不捆绑也不适�
 1. **补齐运行配置**：将小号 QQ 号与 LLM 的 base_url/model/api_key 填入 `/etc/flashhub/config.toml` 后重启
 2. ~~**P1 角色卡**~~ ✅ 迁移 0006 + store + CRUD API 已完成，default 角色启动自建
 3. **Q1b 协议端实测**：任一 OneBot v11 实现 → 反向 WS 连 `wss://flashhub.example.com:8443/onebot/small?access_token=…` → 群里发一句看是否入库
-4. **修 `docs/api.md`**：ingest 契约按现实现改写
+4. ~~**修 `docs/api.md`**~~ ✅ 已按现实现全量重写（见 M7）
 
 ## 12. 不做的事
 

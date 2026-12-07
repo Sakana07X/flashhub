@@ -22,5 +22,6 @@ data/
 *.sqlite-shm
 
 # 密钥
+.secrets/
 *.key
 *.token
