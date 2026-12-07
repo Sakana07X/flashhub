@@ -100,7 +100,7 @@ flowchart LR
 
 | 层 | 选型 |
 |---|---|
-| 服务端 | Rust · axum 0.8 · tokio · sqlx 0.8（SQLite，WAL + FTS5 trigram） |
+| 服务端 | Rust · axum 0.8 · tokio · sqlx 0.9（SQLite，WAL + FTS5 trigram） |
 | 桌面 | Tauri 2（tray / single-instance / window-state / autostart） |
 | 前端 | Vue 3.5 · Vite 6 · Tailwind 4 · vue-router |
 | 视觉 | Liquid Glass 材质（移植 glisse 模型）+ WebGL2 极光背景，深浅双主题 |

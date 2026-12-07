@@ -47,7 +47,7 @@ relay 的两条腿：事件 `协议端 → relay → HTTPS /api/ingest → 服�
 
 | 层 | 选型 |
 |---|---|
-| 服务端 | Rust · axum 0.8 · tokio · sqlx 0.8(sqlite) |
+| 服务端 | Rust · axum 0.8 · tokio · sqlx 0.9(sqlite) |
 | 协议 | tokio-tungstenite 0.24 · reqwest 0.12(rustls) |
 | 桌面 | Tauri 2 · tray-icon · autostart · notification |
 | 前端 | Vue 3.5 · Vite 6 · TypeScript · Tailwind 4 · shadcn-vue |
@@ -355,7 +355,7 @@ score ≥ 0.6（可配）入 important 表并进入推送队列；解析失败�
 | 媒体 | /var/lib/flashhub/media/<hash>.jpg |
 | 配置 | /etc/flashhub/{config.toml, llm.key, collector.token}（0600） |
 | 内部端口 | 8080（API+前端）、6199（OneBot WS） |
-| 对外 | nginx → hub.example.com:18445 |
+| 对外 | nginx → hub.example.com:8443 |
 | 系统服务 | flashhub.service（独立用户 flashhub） |
 | 现有业务 | 零影响（不碰 15555/15556/18443/7000/18790） |
 

@@ -84,11 +84,12 @@
 ### 1.6 反向代理（nginx 片段）
 
     server {
-        listen 18445 ssl http2;
+        listen 8443 ssl http2;
         server_name hub.example.org;
 
-        ssl_certificate     /etc/nginx/ssl/hub.crt;
-        ssl_certificate_key /etc/nginx/ssl/hub.key;
+        # 证书路径按本机实际证书替换，示例复用既有证书
+        ssl_certificate     /etc/nginx/ssl/flashhub.crt;
+        ssl_certificate_key /etc/nginx/ssl/flashhub.key;
 
         client_max_body_size 20m;
         proxy_buffering off;
@@ -129,7 +130,7 @@
 
 3. 各实例配置 HTTP API 端口（5700 / 5701），对应 config.toml 的 http 字段
 4. 扫码登录，小号加入需要监控的群
-5. 面板「状态」页确认两个实例均 online
+5. 面板看板（Dashboard）确认消息入库与推送计数；`/api/status` 的 `onebot` 字段当前固定返回 `unknown`，实时在线态展示待实现
 
 注意：大号实例 role=readonly，代码层会拒绝其所有发送调用。
 
@@ -173,12 +174,12 @@
     V=0.1.1
     # 解包到新版本目录 → 停止服务 → 备份 → 切换软链 → 启动
     sudo systemctl stop FlashHub
-    sudo -u flashhub /opt/flashhub/current/flash-hub-server backup \
-      --data /var/lib/flashhub/data --out /var/lib/flashhub/backups
+    sudo mkdir -p /var/lib/flashhub/backups
+    sudo tar -czf /var/lib/flashhub/backups/data-$(date +%F-%H%M%S).tar.gz -C /var/lib/flashhub data
     sudo ln -sfn /opt/flashhub/releases/$V /opt/flashhub/current
     sudo systemctl start FlashHub
 
-备份内容：SQLite 全量 + media 索引（不含媒体原图时可加 `--no-media`）。
+备份内容：`/var/lib/flashhub/data` 整目录（SQLite 主库 + 媒体文件），停服后打包即为一致快照；需要逐份留档时也可用 `cp -a` 复制目录。命令行 `backup` 子命令尚未实现，待后续补齐。
 
 恢复：使用全新数据目录，不要直接覆盖运行库。
 
@@ -186,7 +187,7 @@
 
 | 项 | 本服务 | 说明 |
 |---|---|---|
-| 端口 | 8080 / 6199 / 18445 | 不与其他服务冲突 |
+| 端口 | 8080 / 6199 / 8443 | 不与其他服务冲突 |
 | 目录 | /opt/flashhub、/var/lib/flashhub | 独立 |
 | 用户 | FlashHub | 无登录 shell |
 | nginx | 只新增一个 conf.d 文件 | 不修改现有 vhost |
