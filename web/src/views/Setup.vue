@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { CheckCircle2, PlugZap, Server, XCircle } from 'lucide-vue-next'
 import ThemeIcon from '../components/ThemeIcon.vue'
 import {
+  getAppVersion,
   getDesktopConfig,
   isTauriEnv,
   saveServerUrl,
@@ -24,14 +25,12 @@ const err = ref('')
 
 onMounted(async () => {
   if (!tauriDesktop) return
-  try {
-    const cfg = await getDesktopConfig()
-    if (cfg) {
-      if (cfg.server) serverUrl.value = cfg.server
-      if (cfg.version) appVersion.value = cfg.version
-    }
-  } catch {
-    /* 首次启动配置可能为空，忽略 */
+  const [cfgRes, verRes] = await Promise.allSettled([getDesktopConfig(), getAppVersion()])
+  if (cfgRes.status === 'fulfilled' && cfgRes.value) {
+    serverUrl.value = cfgRes.value.server ?? ''
+  }
+  if (verRes.status === 'fulfilled' && verRes.value) {
+    appVersion.value = verRes.value
   }
 })
 

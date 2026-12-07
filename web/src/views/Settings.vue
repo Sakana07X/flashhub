@@ -29,29 +29,77 @@ const form = ref({
 
 const categories = ref<string[]>([...DEFAULT_CATEGORIES])
 const newCategory = ref('')
+const categoryErr = ref('')
 const savingCategories = ref(false)
 
+const MAX_CATEGORY_COUNT = 20
+const MAX_CATEGORY_LENGTH = 16
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
 function addCategories() {
+  categoryErr.value = ''
   const parts = newCategory.value
     .split(/[,，\n]/)
     .map((s) => s.trim())
     .filter(Boolean)
   if (!parts.length) return
+
+  for (const p of parts) {
+    if (CONTROL_CHAR_RE.test(p)) {
+      categoryErr.value = `分类「${p}」包含非法控制字符`
+      return
+    }
+    if (Array.from(p).length > MAX_CATEGORY_LENGTH) {
+      categoryErr.value = `分类「${p}」超过 ${MAX_CATEGORY_LENGTH} 个字符上限`
+      return
+    }
+  }
+
   const next = [...categories.value]
   for (const p of parts) {
-    if (!next.includes(p)) next.push(p)
+    if (!next.includes(p)) {
+      if (next.length >= MAX_CATEGORY_COUNT) {
+        categoryErr.value = `分类总数不能超过 ${MAX_CATEGORY_COUNT} 项`
+        return
+      }
+      next.push(p)
+    }
   }
   categories.value = next
   newCategory.value = ''
 }
 
 function removeCategory(cat: string) {
+  categoryErr.value = ''
   if (categories.value.length <= 1) return
   categories.value = categories.value.filter((c) => c !== cat)
 }
 
-function resetDefaultCategories() {
-  categories.value = [...DEFAULT_CATEGORIES]
+async function resetDefaultCategories() {
+  savingCategories.value = true
+  categoryErr.value = ''
+  err.value = ''
+  msg.value = ''
+  warn.value = ''
+  try {
+    const r: any = await api.saveSettings({ llm_categories: [] })
+    editable.value = r.editable || editable.value
+    const d: any = await api.settings()
+    info.value = d
+    editable.value = d.editable || editable.value
+    if (Array.isArray(d.categories) && d.categories.length > 0) {
+      categories.value = d.categories.filter(
+        (c: unknown): c is string => typeof c === 'string' && c.trim().length > 0,
+      )
+    } else {
+      categories.value = [...DEFAULT_CATEGORIES]
+    }
+    msg.value = '已恢复默认 5 类并即时生效'
+  } catch (e: any) {
+    err.value = e?.message || '恢复默认分类失败'
+  } finally {
+    savingCategories.value = false
+  }
 }
 
 async function saveCategoriesOnly() {
@@ -499,6 +547,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="btn min-h-[38px]"
+              :disabled="savingCategories"
               @click="resetDefaultCategories"
             >
               <RotateCcw class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -540,14 +589,18 @@ onUnmounted(() => {
             v-model="newCategory"
             type="text"
             class="field min-h-[44px] flex-1"
-            placeholder="输入新分类名称（支持逗号分隔一次添加多个）"
+            placeholder="输入新分类名称（单个 ≤16 字，最多 20 项，支持逗号分隔）"
             aria-label="新增分类名称"
+            @input="categoryErr = ''"
           />
           <button type="submit" class="btn min-h-[44px] shrink-0">
             <Plus class="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>添加分类</span>
           </button>
         </form>
+        <p v-if="categoryErr" role="alert" class="text-[12px]" style="color: var(--danger)">
+          {{ categoryErr }}
+        </p>
       </section>
 
       <section class="glass space-y-3 px-4 py-4">

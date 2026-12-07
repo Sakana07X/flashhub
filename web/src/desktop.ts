@@ -1,3 +1,13 @@
+export interface RelayPublicConfig {
+  enabled: boolean
+  auto_start: boolean
+  listen: string
+  account: string
+  has_collector_token: boolean
+  collector_token_masked: string
+  upstream: string
+}
+
 export interface RelayUserConfig {
   enabled: boolean
   auto_start: boolean
@@ -14,9 +24,8 @@ export interface WechatUserConfig {
 
 export interface DesktopPublicConfig {
   configured: boolean
-  server: string
-  version: string
-  relay: RelayUserConfig
+  server: string | null
+  relay: RelayPublicConfig
   wechat: WechatUserConfig
 }
 

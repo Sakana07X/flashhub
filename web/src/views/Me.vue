@@ -63,7 +63,6 @@ onMounted(async () => {
   const [cfg, ver] = await Promise.allSettled([getDesktopConfig(), getAppVersion()])
   if (cfg.status === 'fulfilled' && cfg.value) {
     if (cfg.value.server) serverUrl.value = cfg.value.server
-    if (cfg.value.version) appVersion.value = cfg.value.version
   }
   if (ver.status === 'fulfilled' && ver.value) {
     appVersion.value = ver.value

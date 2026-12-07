@@ -27,6 +27,7 @@ import {
   startQqRelay,
   stopQqRelay,
   type DesktopCollectorsStatus,
+  type DesktopPublicConfig,
   type RelayUserConfig,
   type WechatUserConfig,
 } from '../desktop'
@@ -58,10 +59,30 @@ const relayForm = ref<RelayUserConfig>({
   upstream: '',
 })
 
+const hasCollectorToken = ref(false)
+const collectorTokenMasked = ref('')
+
 const wechatForm = ref<WechatUserConfig>({
   enabled: false,
   bridge_url: 'http://127.0.0.1:9000',
 })
+
+function applyPublicConfig(cfg: DesktopPublicConfig) {
+  relayForm.value = {
+    enabled: cfg.relay.enabled,
+    auto_start: cfg.relay.auto_start,
+    listen: cfg.relay.listen ?? '127.0.0.1:6198',
+    account: cfg.relay.account ?? 'small',
+    collector_token: '',
+    upstream: cfg.relay.upstream ?? '',
+  }
+  hasCollectorToken.value = Boolean(cfg.relay.has_collector_token)
+  collectorTokenMasked.value = cfg.relay.collector_token_masked || ''
+  wechatForm.value = {
+    enabled: cfg.wechat.enabled,
+    bridge_url: cfg.wechat.bridge_url ?? 'http://127.0.0.1:9000',
+  }
+}
 
 async function loadAll() {
   if (!tauriDesktop) {
@@ -73,8 +94,7 @@ async function loadAll() {
   try {
     const [cfg, st] = await Promise.all([getDesktopConfig(), getCollectorsStatus()])
     if (cfg) {
-      relayForm.value = { ...cfg.relay }
-      wechatForm.value = { ...cfg.wechat }
+      applyPublicConfig(cfg)
     }
     if (st) {
       status.value = st
@@ -129,18 +149,17 @@ async function onSaveConfig() {
     const cfg = await saveCollectorConfig({
       relay: {
         ...relayForm.value,
-        listen: relayForm.value.listen.trim() || '127.0.0.1:6198',
-        account: relayForm.value.account.trim() || 'small',
-        collector_token: relayForm.value.collector_token.trim(),
-        upstream: relayForm.value.upstream.trim(),
+        listen: (relayForm.value.listen ?? '').trim() || '127.0.0.1:6198',
+        account: (relayForm.value.account ?? '').trim() || 'small',
+        collector_token: (relayForm.value.collector_token ?? '').trim(),
+        upstream: (relayForm.value.upstream ?? '').trim(),
       },
       wechat: {
         ...wechatForm.value,
-        bridge_url: wechatForm.value.bridge_url.trim() || 'http://127.0.0.1:9000',
+        bridge_url: (wechatForm.value.bridge_url ?? '').trim() || 'http://127.0.0.1:9000',
       },
     })
-    relayForm.value = { ...cfg.relay }
-    wechatForm.value = { ...cfg.wechat }
+    applyPublicConfig(cfg)
     const st = await getCollectorsStatus()
     if (st) status.value = st
     msg.value = '采集配置已保存'
@@ -157,13 +176,20 @@ async function onProbeWechat() {
   msg.value = ''
   try {
     // 先保存当前的桥地址再探测
-    await saveCollectorConfig({
-      relay: relayForm.value,
+    const cfg = await saveCollectorConfig({
+      relay: {
+        ...relayForm.value,
+        listen: (relayForm.value.listen ?? '').trim() || '127.0.0.1:6198',
+        account: (relayForm.value.account ?? '').trim() || 'small',
+        collector_token: (relayForm.value.collector_token ?? '').trim(),
+        upstream: (relayForm.value.upstream ?? '').trim(),
+      },
       wechat: {
         ...wechatForm.value,
-        bridge_url: wechatForm.value.bridge_url.trim() || 'http://127.0.0.1:9000',
+        bridge_url: (wechatForm.value.bridge_url ?? '').trim() || 'http://127.0.0.1:9000',
       },
     })
+    applyPublicConfig(cfg)
     status.value = await probeWxBridge()
     msg.value = status.value.wechat.reachable
       ? 'wx-bridge 连通正常'
@@ -393,7 +419,11 @@ onMounted(loadAll)
                     v-model="relayForm.collector_token"
                     :type="showToken ? 'text' : 'password'"
                     class="field min-h-[44px] flex-1 font-mono text-[13px]"
-                    placeholder="与服务端配置的 collector_token 一致"
+                    :placeholder="
+                      hasCollectorToken
+                        ? '留空保留原令牌，输入新值将覆盖'
+                        : '与服务端配置的 collector_token 一致'
+                    "
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck="false"
@@ -408,6 +438,9 @@ onMounted(loadAll)
                     <Eye v-else class="h-4 w-4" aria-hidden="true" />
                   </button>
                 </div>
+                <p v-if="hasCollectorToken" class="mt-1 text-[11.5px] muted">
+                  已配置令牌（<code class="font-mono">{{ collectorTokenMasked || '****' }}</code>），留空保存将保留原令牌，填写新值将覆盖。
+                </p>
               </label>
 
               <label class="block">
