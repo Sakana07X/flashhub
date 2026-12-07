@@ -1,0 +1,19 @@
+[[permission]]
+identifier = "allow-save-offline-cache"
+description = "允许写入本机离线缓存快照"
+commands.allow = ["save_offline_cache"]
+
+[[permission]]
+identifier = "allow-load-offline-cache"
+description = "允许读取本机离线缓存快照"
+commands.allow = ["load_offline_cache"]
+
+[[permission]]
+identifier = "allow-reconnect-server"
+description = "允许探测服务器并重连切换主窗口"
+commands.allow = ["reconnect_server"]
+
+[[permission]]
+identifier = "allow-get-server-url"
+description = "允许读取当前配置的服务器地址"
+commands.allow = ["get_server_url"]

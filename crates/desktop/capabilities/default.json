@@ -6,6 +6,10 @@
     "main"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-save-offline-cache",
+    "allow-load-offline-cache",
+    "allow-reconnect-server",
+    "allow-get-server-url"
   ]
 }

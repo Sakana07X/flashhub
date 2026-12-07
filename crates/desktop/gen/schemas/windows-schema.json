@@ -177,6 +177,30 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "允许读取当前配置的服务器地址",
+          "type": "string",
+          "const": "allow-get-server-url",
+          "markdownDescription": "允许读取当前配置的服务器地址"
+        },
+        {
+          "description": "允许读取本机离线缓存快照",
+          "type": "string",
+          "const": "allow-load-offline-cache",
+          "markdownDescription": "允许读取本机离线缓存快照"
+        },
+        {
+          "description": "允许探测服务器并重连切换主窗口",
+          "type": "string",
+          "const": "allow-reconnect-server",
+          "markdownDescription": "允许探测服务器并重连切换主窗口"
+        },
+        {
+          "description": "允许写入本机离线缓存快照",
+          "type": "string",
+          "const": "allow-save-offline-cache",
+          "markdownDescription": "允许写入本机离线缓存快照"
+        },
+        {
           "description": "This permission set configures if your\napplication can enable or disable auto\nstarting the application on boot.\n\n#### Granted Permissions\n\nIt allows all to check, enable and\ndisable the automatic start on boot.\n\n\n#### This default permission set includes:\n\n- `allow-enable`\n- `allow-disable`\n- `allow-is-enabled`",
           "type": "string",
           "const": "autostart:default",

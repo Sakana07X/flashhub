@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"FlashHub 桌面端默认权限","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"FlashHub 桌面端默认权限","local":true,"windows":["main"],"permissions":["core:default","allow-save-offline-cache","allow-load-offline-cache","allow-reconnect-server","allow-get-server-url"]}}
