@@ -387,10 +387,11 @@ mod tests {
 
     #[tokio::test]
     async fn probe_server_detail_parses_valid_flashhub_health() {
+        let expected_version = env!("CARGO_PKG_VERSION");
         let url = spawn_json_stub(
             json!({
                 "ok": true,
-                "version": "0.2.0",
+                "version": expected_version,
                 "llm_enabled": true,
                 "owner_configured": false
             })
@@ -401,7 +402,7 @@ mod tests {
         let res = probe_server_detail(&format!("{url}/"), Duration::from_secs(2)).await;
         assert!(res.ok);
         assert_eq!(res.normalized_url, url);
-        assert_eq!(res.version.as_deref(), Some("0.2.0"));
+        assert_eq!(res.version.as_deref(), Some(expected_version));
         assert_eq!(res.llm_enabled, Some(true));
         assert_eq!(res.owner_configured, Some(false));
         assert!(res.error.is_none());

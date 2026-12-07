@@ -2,6 +2,8 @@
 //!
 //! 不向前端裸露原始 updater/process 插件权限，仅通过受控 IPC 命令触发配置、检查与安装。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use flash_hub_relay::now_ms;
@@ -42,6 +44,17 @@ pub struct DesktopUpdateManager {
     status: Mutex<DesktopUpdateStatus>,
     notify: Notify,
     auto_attempted_version: Mutex<Option<String>>,
+    install_in_progress: Arc<AtomicBool>,
+}
+
+struct InstallGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl Default for DesktopUpdateManager {
@@ -70,6 +83,7 @@ impl DesktopUpdateManager {
             }),
             notify: Notify::new(),
             auto_attempted_version: Mutex::new(None),
+            install_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -95,9 +109,17 @@ impl DesktopUpdateManager {
         Duration::from_secs(u64::from(hours) * 3600)
     }
 
-    async fn is_busy_installing(&self) -> bool {
-        let st = self.status.lock().await;
-        matches!(st.state.as_str(), "downloading" | "installing")
+    fn try_begin_install(&self) -> Option<InstallGuard> {
+        self.install_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| InstallGuard {
+                flag: Arc::clone(&self.install_in_progress),
+            })
+    }
+
+    fn is_install_in_progress(&self) -> bool {
+        self.install_in_progress.load(Ordering::Acquire)
     }
 
     async fn set_state(&self, state: &str, error: Option<String>) -> DesktopUpdateStatus {
@@ -169,6 +191,9 @@ async fn perform_check_raw(
 
     match updater.check().await {
         Ok(Some(update)) => {
+            if manager.is_install_in_progress() {
+                return (manager.status_snapshot().await, None);
+            }
             let pub_date = update
                 .raw_json
                 .get("pub_date")
@@ -188,6 +213,9 @@ async fn perform_check_raw(
             (st.clone(), Some(update))
         }
         Ok(None) => {
+            if manager.is_install_in_progress() {
+                return (manager.status_snapshot().await, None);
+            }
             let mut st = manager.status.lock().await;
             st.current_version = current_version_string();
             st.available = false;
@@ -201,6 +229,9 @@ async fn perform_check_raw(
             (st.clone(), None)
         }
         Err(e) => {
+            if manager.is_install_in_progress() {
+                return (manager.status_snapshot().await, None);
+            }
             let mut st = manager.status.lock().await;
             st.available = false;
             st.version = None;
@@ -264,11 +295,14 @@ pub async fn run_manual_check(
     app: &tauri::AppHandle,
     manager: &DesktopUpdateManager,
 ) -> DesktopUpdateStatus {
-    if manager.is_busy_installing().await {
+    if manager.is_install_in_progress() {
         return manager.status_snapshot().await;
     }
 
     let (status, _) = perform_check_raw(app, manager).await;
+    if manager.is_install_in_progress() {
+        return status;
+    }
     if status.available {
         update_tray_tooltip(app, true, status.version.as_deref());
         if status.mode == "manual" {
@@ -281,11 +315,14 @@ pub async fn run_manual_check(
 }
 
 async fn run_scheduled_check(app: &tauri::AppHandle, manager: &DesktopUpdateManager) {
-    if manager.is_busy_installing().await {
+    if manager.is_install_in_progress() {
         return;
     }
 
     let (status, found_update) = perform_check_raw(app, manager).await;
+    if manager.is_install_in_progress() {
+        return;
+    }
     if !status.available {
         if status.error.is_none() {
             update_tray_tooltip(app, false, None);
@@ -305,6 +342,9 @@ async fn run_scheduled_check(app: &tauri::AppHandle, manager: &DesktopUpdateMana
         && let Some(ver) = status.version.as_deref()
         && manager.should_attempt_auto_install(ver).await
     {
+        let Some(_guard) = manager.try_begin_install() else {
+            return;
+        };
         manager.mark_auto_attempted(ver.to_string()).await;
         if download_and_install_update(app, manager, update)
             .await
@@ -387,9 +427,9 @@ pub async fn install_update(
     app: tauri::AppHandle,
     manager: State<'_, DesktopUpdateManager>,
 ) -> Result<(), String> {
-    if manager.is_busy_installing().await {
-        return Err("正在下载或安装更新，请稍候".to_string());
-    }
+    let _install_guard = manager
+        .try_begin_install()
+        .ok_or_else(|| "正在检查或安装更新，请稍候".to_string())?;
 
     manager.set_state("checking", None).await;
     let updater = match app.updater() {
@@ -521,5 +561,33 @@ mod tests {
         ] {
             assert!(val.get(key).is_some(), "missing field {key}");
         }
+    }
+
+    #[tokio::test]
+    async fn install_guard_prevents_concurrent_reentry_and_releases_on_drop() {
+        let mgr = DesktopUpdateManager::from_update_config(&UpdateUserConfig::default());
+        assert!(!mgr.is_install_in_progress());
+
+        let guard1 = mgr.try_begin_install();
+        assert!(guard1.is_some());
+        assert!(mgr.is_install_in_progress());
+
+        // 模拟 checking 阶段并发重入：第二路必须立即被原子拒绝
+        assert!(mgr.try_begin_install().is_none());
+
+        drop(guard1);
+        assert!(!mgr.is_install_in_progress());
+
+        // 模拟早退/失败路径结束后可正常再次发起
+        async fn simulated_failing_install(mgr: &DesktopUpdateManager) -> Result<(), &'static str> {
+            let _guard = mgr.try_begin_install().ok_or("busy")?;
+            mgr.set_state("checking", None).await;
+            mgr.set_state("failed", Some("network error".into())).await;
+            Err("network error")
+        }
+
+        assert_eq!(simulated_failing_install(&mgr).await, Err("network error"));
+        assert!(!mgr.is_install_in_progress());
+        assert!(mgr.try_begin_install().is_some());
     }
 }
