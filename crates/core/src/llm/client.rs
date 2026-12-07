@@ -1,6 +1,7 @@
 //! OpenAI 兼容的对话客户端（只用到 chat/completions）。
 
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 /// 一条对话消息，对应 OpenAI chat/completions 的 messages 元素。
@@ -29,6 +30,170 @@ impl ChatTurn {
             content: content.into(),
         }
     }
+}
+
+/// OpenAI `tools` 数组中单个 function 工具定义。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDef {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunctionDef,
+}
+
+/// OpenAI `tools[].function` 元数据。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolFunctionDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolDef {
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+    ) -> Self {
+        Self {
+            kind: "function".to_string(),
+            function: ToolFunctionDef {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
+        }
+    }
+}
+
+/// 模型返回的单次工具调用请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// 支持工具调用循环的完整对话消息（system / user / assistant / tool）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant_tool_calls(content: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content,
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        if self.role == "tool" {
+            return json!({
+                "role": "tool",
+                "tool_call_id": self.tool_call_id.as_deref().unwrap_or(""),
+                "content": self.content.as_deref().unwrap_or(""),
+            });
+        }
+        if self.role == "assistant" && !self.tool_calls.is_empty() {
+            let calls: Vec<Value> = self
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        }
+                    })
+                })
+                .collect();
+            return json!({
+                "role": "assistant",
+                "content": self.content,
+                "tool_calls": calls,
+            });
+        }
+        json!({
+            "role": self.role,
+            "content": self.content.as_deref().unwrap_or(""),
+        })
+    }
+}
+
+impl From<&ChatTurn> for ChatMessage {
+    fn from(turn: &ChatTurn) -> Self {
+        Self {
+            role: turn.role.clone(),
+            content: Some(turn.content.clone()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+impl From<ChatTurn> for ChatMessage {
+    fn from(turn: ChatTurn) -> Self {
+        Self {
+            role: turn.role,
+            content: Some(turn.content),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+/// 带工具支持的 chat/completions 响应。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatReply {
+    Text(String),
+    ToolCalls {
+        content: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    },
 }
 
 #[derive(Clone)]
@@ -60,7 +225,7 @@ impl LlmClient {
 
     /// 多轮对话：按 turns 顺序发送，返回 content 原文。
     pub async fn chat_turns(&self, turns: &[ChatTurn]) -> anyhow::Result<String> {
-        let messages: Vec<serde_json::Value> = turns
+        let messages: Vec<Value> = turns
             .iter()
             .map(|t| json!({ "role": t.role, "content": t.content }))
             .collect();
@@ -69,24 +234,32 @@ impl LlmClient {
             "temperature": 0.7,
             "messages": messages,
         });
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
-            .http
-            .post(url)
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            anyhow::bail!("LLM 返回 {}: {}", status, truncate(&text, 300));
-        }
-        let v: serde_json::Value = serde_json::from_str(&text)?;
+        let text = self.post_completions(&body).await?;
+        let v: Value = serde_json::from_str(&text)?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("响应缺少 choices[0].message.content"))?;
         Ok(content.to_string())
+    }
+
+    /// 带可选 tools 定义的多轮对话：支持返回文本或结构化 tool_calls。
+    pub async fn chat_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+    ) -> anyhow::Result<ChatReply> {
+        let msg_json: Vec<Value> = messages.iter().map(ChatMessage::to_json).collect();
+        let mut body = json!({
+            "model": self.model,
+            "temperature": 0.7,
+            "messages": msg_json,
+        });
+        if !tools.is_empty() {
+            body["tools"] = serde_json::to_value(tools)?;
+            body["tool_choice"] = json!("auto");
+        }
+        let text = self.post_completions(&body).await?;
+        parse_chat_reply(&text)
     }
 
     pub fn model(&self) -> &str {
@@ -95,7 +268,6 @@ impl LlmClient {
 
     /// 返回 choices[0].message.content 原文。
     pub async fn chat(&self, system: &str, user: &str) -> anyhow::Result<String> {
-        let url = format!("{}/chat/completions", self.base_url);
         let body = json!({
             "model": self.model,
             "temperature": 0,
@@ -105,11 +277,21 @@ impl LlmClient {
             ]
         });
 
+        let text = self.post_completions(&body).await?;
+        let v: Value = serde_json::from_str(&text)?;
+        let content = v["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("响应缺少 choices[0].message.content"))?;
+        Ok(content.to_string())
+    }
+
+    async fn post_completions(&self, body: &Value) -> anyhow::Result<String> {
+        let url = format!("{}/chat/completions", self.base_url);
         let resp = self
             .http
             .post(url)
             .bearer_auth(&self.api_key)
-            .json(&body)
+            .json(body)
             .send()
             .await?;
 
@@ -118,15 +300,153 @@ impl LlmClient {
         if !status.is_success() {
             anyhow::bail!("LLM 返回 {}: {}", status, truncate(&text, 300));
         }
-
-        let v: serde_json::Value = serde_json::from_str(&text)?;
-        let content = v["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("响应缺少 choices[0].message.content"))?;
-        Ok(content.to_string())
+        Ok(text)
     }
+}
+
+fn parse_chat_reply(raw: &str) -> anyhow::Result<ChatReply> {
+    let v: Value = serde_json::from_str(raw)?;
+    let msg = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .ok_or_else(|| anyhow::anyhow!("响应缺少 choices[0].message"))?;
+
+    if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array)
+        && !calls.is_empty()
+    {
+        let mut parsed = Vec::with_capacity(calls.len());
+        for call in calls {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("tool_calls 缺少有效 id"))?
+                .to_string();
+            let func = call
+                .get("function")
+                .ok_or_else(|| anyhow::anyhow!("tool_calls 缺少 function"))?;
+            let name = func
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("tool_calls 缺少有效 function.name"))?
+                .to_string();
+            let arguments = match func.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Null) | None => "{}".to_string(),
+                Some(other) => serde_json::to_string(other)?,
+            };
+            parsed.push(ToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+        let content = msg
+            .get("content")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        return Ok(ChatReply::ToolCalls {
+            content,
+            tool_calls: parsed,
+        });
+    }
+
+    let content = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("响应缺少有效 choices[0].message.content"))?;
+    Ok(ChatReply::Text(content.to_string()))
 }
 
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_text_and_tool_calls_with_object_or_string_args() {
+        let text_json = r#"{"choices":[{"message":{"role":"assistant","content":"你好"}}]}"#;
+        assert_eq!(
+            parse_chat_reply(text_json).expect("文本应解析"),
+            ChatReply::Text("你好".to_string())
+        );
+
+        let tool_json = r#"{
+            "choices":[{
+                "message":{
+                    "role":"assistant",
+                    "content":null,
+                    "tool_calls":[
+                        {"id":"c1","type":"function","function":{"name":"list_sources","arguments":"{}"}},
+                        {"id":"c2","type":"function","function":{"name":"search_messages","arguments":{"query":"开会","limit":5}}}
+                    ]
+                }
+            }]
+        }"#;
+        let reply = parse_chat_reply(tool_json).expect("tool_calls 应解析");
+        match reply {
+            ChatReply::ToolCalls {
+                content,
+                tool_calls,
+            } => {
+                assert!(content.is_none());
+                assert_eq!(tool_calls.len(), 2);
+                assert_eq!(tool_calls[0].id, "c1");
+                assert_eq!(tool_calls[0].name, "list_sources");
+                assert_eq!(tool_calls[0].arguments, "{}");
+                assert_eq!(tool_calls[1].id, "c2");
+                assert_eq!(tool_calls[1].name, "search_messages");
+                let parsed: Value = serde_json::from_str(&tool_calls[1].arguments).unwrap();
+                assert_eq!(parsed["query"], "开会");
+                assert_eq!(parsed["limit"], 5);
+            }
+            other => panic!("意外响应类型: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_content_without_tool_calls_returns_error() {
+        let empty = r#"{"choices":[{"message":{"role":"assistant","content":"  "}}]}"#;
+        assert!(parse_chat_reply(empty).is_err());
+
+        let null_content =
+            r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[]}}]}"#;
+        assert!(parse_chat_reply(null_content).is_err());
+    }
+
+    #[test]
+    fn chat_message_serializes_openai_shapes() {
+        let turn = ChatTurn::user("hi");
+        let msg = ChatMessage::from(&turn);
+        assert_eq!(msg.to_json(), json!({"role": "user", "content": "hi"}));
+
+        let asst = ChatMessage::assistant_tool_calls(
+            None,
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "list_sources".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let j = asst.to_json();
+        assert_eq!(j["role"], "assistant");
+        assert!(j["content"].is_null());
+        assert_eq!(j["tool_calls"][0]["id"], "call_1");
+        assert_eq!(j["tool_calls"][0]["type"], "function");
+        assert_eq!(j["tool_calls"][0]["function"]["name"], "list_sources");
+
+        let tool = ChatMessage::tool("call_1", "[]");
+        assert_eq!(
+            tool.to_json(),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "[]"})
+        );
+    }
 }
