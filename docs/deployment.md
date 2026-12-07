@@ -79,7 +79,7 @@
     WantedBy=multi-user.target
 
     sudo systemctl daemon-reload
-    sudo systemctl enable --now FlashHub
+    sudo systemctl enable --now flashhub
 
 ### 1.6 反向代理（nginx 片段）
 
@@ -165,7 +165,7 @@
 
 - 本地队列：`%LOCALAPPDATA%\flashhub\queue.sqlite`，保留 3 天
 - 上报失败：1s / 4s / 16s / 60s 退避
-- 心跳：每 60s，面板显示在线/离线
+- 心跳：采集端心跳上报与面板在线/离线展示均为待实现项（`/api/status` 的 `collectors` 目前为空数组占位）
 
 ## 四、升级与备份
 
@@ -173,13 +173,13 @@
 
     V=0.1.1
     # 解包到新版本目录 → 停止服务 → 备份 → 切换软链 → 启动
-    sudo systemctl stop FlashHub
+    sudo systemctl stop flashhub
     sudo mkdir -p /var/lib/flashhub/backups
-    sudo tar -czf /var/lib/flashhub/backups/data-$(date +%F-%H%M%S).tar.gz -C /var/lib/flashhub data
+    sudo tar -czf /var/lib/flashhub/backups/flashhub-$(date +%F-%H%M%S).tar.gz -C /var/lib/flashhub data media
     sudo ln -sfn /opt/flashhub/releases/$V /opt/flashhub/current
-    sudo systemctl start FlashHub
+    sudo systemctl start flashhub
 
-备份内容：`/var/lib/flashhub/data` 整目录（SQLite 主库 + 媒体文件），停服后打包即为一致快照；需要逐份留档时也可用 `cp -a` 复制目录。命令行 `backup` 子命令尚未实现，待后续补齐。
+备份内容：`data`（SQLite 主库）与 `media`（媒体文件）两个目录，停服后打包即为一致快照；需要逐份留档时也可用 `cp -a` 复制目录。命令行 `backup` 子命令尚未实现，待后续补齐。
 
 恢复：使用全新数据目录，不要直接覆盖运行库。
 
@@ -189,7 +189,7 @@
 |---|---|---|
 | 端口 | 8080 / 6199 / 8443 | 不与其他服务冲突 |
 | 目录 | /opt/flashhub、/var/lib/flashhub | 独立 |
-| 用户 | FlashHub | 无登录 shell |
+| 用户 | flashhub | 无登录 shell |
 | nginx | 只新增一个 conf.d 文件 | 不修改现有 vhost |
 
 卸载：停服务 → 删 unit → 删 /opt/flashhub 与 /var/lib/flashhub → 删 nginx 片段，零残留。
