@@ -1,10 +1,19 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { setTheme, themeState as theme, type Theme } from '../theme'
+import { KeyRound, Smartphone } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { api, setToken } from '../api'
+import { setTheme, themeState as theme, type Theme } from '../theme'
+
+type LoginMode = 'pair' | 'token'
 
 const router = useRouter()
+const mode = ref<LoginMode>('pair')
+const pairTabEl = ref<HTMLButtonElement | null>(null)
+const tokenTabEl = ref<HTMLButtonElement | null>(null)
+
+const pairCode = ref('')
+const deviceName = ref('')
 const token = ref('')
 const err = ref('')
 const busy = ref(false)
@@ -19,7 +28,60 @@ function cycleTheme() {
   setTheme(THEMES[(THEMES.indexOf(theme.value) + 1) % THEMES.length])
 }
 
-async function submit() {
+function selectMode(next: LoginMode, focusTab = false) {
+  if (mode.value !== next) {
+    mode.value = next
+    err.value = ''
+  }
+  if (focusTab) {
+    const el = next === 'pair' ? pairTabEl.value : tokenTabEl.value
+    el?.focus()
+  }
+}
+
+function onTabKeydown(e: KeyboardEvent) {
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    e.preventDefault()
+    selectMode(mode.value === 'pair' ? 'token' : 'pair', true)
+  } else if (e.key === 'Home') {
+    e.preventDefault()
+    selectMode('pair', true)
+  } else if (e.key === 'End') {
+    e.preventDefault()
+    selectMode('token', true)
+  }
+}
+
+function onPairCodeInput(e: Event) {
+  const input = e.target as HTMLInputElement
+  const digits = input.value.replace(/\D+/g, '').slice(0, 6)
+  pairCode.value = digits
+  if (input.value !== digits) {
+    input.value = digits
+  }
+}
+
+async function submitPair() {
+  const code = pairCode.value.replace(/\D+/g, '').slice(0, 6)
+  pairCode.value = code
+  if (code.length !== 6) {
+    err.value = '请输入 6 位数字配对码'
+    return
+  }
+  busy.value = true
+  err.value = ''
+  try {
+    const res = await api.claimPairCode(code, deviceName.value.trim() || undefined)
+    setToken(res.token)
+    router.push('/dashboard')
+  } catch (e: any) {
+    err.value = e?.message || '配对失败，请检查配对码'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitToken() {
   const t = token.value.trim()
   if (!t) {
     err.value = '请填写访问令牌'
@@ -48,52 +110,146 @@ async function submit() {
       @click="cycleTheme"
     >
       <svg v-if="theme === 'light'" class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4L17 7M7 17l-1.6 1.6" />
-            </svg>
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4L17 7M7 17l-1.6 1.6" />
+      </svg>
       <svg v-else-if="theme === 'dark'" class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M20.4 14.6A8.6 8.6 0 1 1 9.4 3.6a6.9 6.9 0 0 0 11 11Z" />
-            </svg>
+        <path d="M20.4 14.6A8.6 8.6 0 1 1 9.4 3.6a6.9 6.9 0 0 0 11 11Z" />
+      </svg>
       <svg v-else class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="4.4" width="18" height="12" rx="2.2" />
-              <path d="M9 20.2h6M12 16.6v3.6" />
-            </svg>
+        <rect x="3" y="4.4" width="18" height="12" rx="2.2" />
+        <path d="M9 20.2h6M12 16.6v3.6" />
+      </svg>
       <span class="sr-only">外观：{{ themeLabel }}</span>
     </button>
+
     <div class="glass w-full max-w-sm p-6">
-      <div class="mb-6 flex items-center gap-3">
-        <div
-          class="grid h-11 w-11 place-items-center rounded-2xl text-base font-bold text-[var(--accent-ink)]"
-          style="background: linear-gradient(135deg, var(--accent), var(--accent-alt))"
-        >
-          ih
-        </div>
-        <div>
+      <div class="mb-5 flex items-center gap-3">
+        <img
+          src="/icon-192.png?v=4"
+          alt=""
+          class="h-11 w-11 shrink-0 rounded-2xl"
+        />
+        <div class="min-w-0">
           <h1 class="text-lg font-semibold tracking-tight">FlashHub</h1>
           <p class="text-[12px] muted">QQ / 微信消息中枢</p>
         </div>
       </div>
 
-      <form class="space-y-3" @submit.prevent="submit">
-        <label class="block text-[12px] muted" for="token">访问令牌</label>
-        <input
-          id="token"
-          v-model="token"
-          class="field font-mono"
-          type="password"
-          autocomplete="current-password"
-          placeholder="粘贴服务器面板令牌"
-        />
-        <p v-if="err" class="text-[12px]" style="color: var(--danger)">{{ err }}</p>
-        <button class="btn btn-primary w-full" :disabled="busy" type="submit">
-          {{ busy ? '验证中…' : '进入' }}
+      <div
+        class="tab-list mb-5"
+        role="tablist"
+        aria-label="登录方式"
+        @keydown="onTabKeydown"
+      >
+        <button
+          id="tab-pair"
+          ref="pairTabEl"
+          class="tab-btn"
+          type="button"
+          role="tab"
+          :aria-selected="mode === 'pair'"
+          :tabindex="mode === 'pair' ? 0 : -1"
+          @click="selectMode('pair')"
+        >
+          <Smartphone class="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>配对码登录</span>
         </button>
-      </form>
+        <button
+          id="tab-token"
+          ref="tokenTabEl"
+          class="tab-btn"
+          type="button"
+          role="tab"
+          :aria-selected="mode === 'token'"
+          :tabindex="mode === 'token' ? 0 : -1"
+          @click="selectMode('token')"
+        >
+          <KeyRound class="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>访问令牌</span>
+        </button>
+      </div>
 
-      <p class="mt-5 text-[11px] leading-5 muted">
-        令牌位于服务器 <code class="font-mono">/etc/flashhub/config.toml</code> 的
-        <code class="font-mono">server.token</code>。
-      </p>
+      <div
+        role="tabpanel"
+        aria-labelledby="tab-pair"
+        :hidden="mode !== 'pair'"
+      >
+        <form class="space-y-3" @submit.prevent="submitPair">
+          <div>
+            <label class="block text-[12px] font-medium dim" for="pair-code">6 位配对码</label>
+            <p id="pair-code-hint" class="mt-0.5 text-[11px] muted">
+              在已登录设备的「设置 → 设备与配对」生成一次性配对码
+            </p>
+            <input
+              id="pair-code"
+              :value="pairCode"
+              class="field mt-2 min-h-[48px] text-center font-mono text-2xl font-semibold tracking-[0.35em] tabular-nums"
+              type="text"
+              inputmode="numeric"
+              autocomplete="one-time-code"
+              maxlength="6"
+              pattern="\d{6}"
+              aria-describedby="pair-code-hint"
+              placeholder="000000"
+              @input="onPairCodeInput"
+            />
+          </div>
+
+          <div>
+            <label class="block text-[12px] muted" for="device-name">设备名称（可选）</label>
+            <input
+              id="device-name"
+              v-model="deviceName"
+              class="field mt-1 min-h-[44px]"
+              type="text"
+              maxlength="48"
+              placeholder="例如：我的手机 / 笔记本"
+            />
+          </div>
+
+          <p v-if="err" role="alert" class="text-[12px]" style="color: var(--danger)">
+            {{ err }}
+          </p>
+
+          <button class="btn btn-primary min-h-[44px] w-full" :disabled="busy" type="submit">
+            {{ busy ? '配对中…' : '配对并进入' }}
+          </button>
+        </form>
+      </div>
+
+      <div
+        role="tabpanel"
+        aria-labelledby="tab-token"
+        :hidden="mode !== 'token'"
+      >
+        <form class="space-y-3" @submit.prevent="submitToken">
+          <div>
+            <label class="block text-[12px] muted" for="token">访问令牌</label>
+            <input
+              id="token"
+              v-model="token"
+              class="field mt-1 min-h-[44px] font-mono"
+              type="password"
+              autocomplete="current-password"
+              placeholder="粘贴服务器面板令牌"
+            />
+          </div>
+
+          <p v-if="err" role="alert" class="text-[12px]" style="color: var(--danger)">
+            {{ err }}
+          </p>
+
+          <button class="btn btn-primary min-h-[44px] w-full" :disabled="busy" type="submit">
+            {{ busy ? '验证中…' : '进入' }}
+          </button>
+        </form>
+
+        <p class="mt-4 text-[11px] leading-5 muted">
+          令牌位于服务器 <code class="font-mono">/etc/flashhub/config.toml</code> 的
+          <code class="font-mono">server.token</code>。
+        </p>
+      </div>
     </div>
   </div>
 </template>

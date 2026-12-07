@@ -1,7 +1,7 @@
 import { createApp } from 'vue'
 import App from './App.vue'
 import router from './router'
-import { setToken } from './api'
+import { setToken, UNAUTHORIZED_EVENT } from './api'
 import './style.css'
 import { installBackdrop } from './gpu/backdrop'
 import { installTheme } from './theme'
@@ -20,6 +20,12 @@ if (injected) {
 installTheme()
 
 createApp(App).use(router).mount('#app')
+
+window.addEventListener(UNAUTHORIZED_EVENT, () => {
+  if (router.currentRoute.value.path !== '/login') {
+    void router.replace('/login')
+  }
+})
 
 /* 首屏遮罩：样式表与模块脚本都在路上时先盖一层纯背景色，
    等应用挂载完成再淡出——避免闪出未排版好的裸 DOM */

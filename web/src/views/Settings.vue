@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref, type Component } from 'vue'
-import { Monitor, Moon, Sun } from 'lucide-vue-next'
-import { api, type SettingsPatch } from '../api'
+import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
+import { Check, Copy, Monitor, Moon, RefreshCw, Smartphone, Sun, Trash2 } from 'lucide-vue-next'
+import { api, fmtTime, type DeviceRow, type PairCodeResp, type SettingsPatch } from '../api'
 import { setTheme, themeState as theme, type Theme } from '../theme'
 
 const loading = ref(true)
@@ -128,7 +128,141 @@ async function testPush() {
   }
 }
 
-onMounted(load)
+// ── 设备与配对 ────────────────────────────────────────────────────────────────
+const pairName = ref('')
+const pairBusy = ref(false)
+const pairInfo = ref<PairCodeResp | null>(null)
+const pairCopied = ref(false)
+const nowMs = ref(Date.now())
+let pairTimer: number | null = null
+let copyResetTimer: number | null = null
+
+const devices = ref<DeviceRow[]>([])
+const devicesLoading = ref(true)
+const deviceErr = ref('')
+const deviceMsg = ref('')
+const revokingId = ref('')
+
+const pairRemainingSec = computed(() => {
+  if (!pairInfo.value) return 0
+  return Math.max(0, Math.ceil((pairInfo.value.expires_at - nowMs.value) / 1000))
+})
+
+const pairCountdownText = computed(() => {
+  const sec = pairRemainingSec.value
+  const mm = String(Math.floor(sec / 60)).padStart(2, '0')
+  const ss = String(sec % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+})
+
+function stopPairTimer() {
+  if (pairTimer !== null) {
+    window.clearInterval(pairTimer)
+    pairTimer = null
+  }
+}
+
+function startPairTimer() {
+  stopPairTimer()
+  nowMs.value = Date.now()
+  pairTimer = window.setInterval(() => {
+    nowMs.value = Date.now()
+    if (pairInfo.value && pairInfo.value.expires_at <= nowMs.value) {
+      stopPairTimer()
+    }
+  }, 1000)
+}
+
+async function generatePairCode() {
+  pairBusy.value = true
+  deviceErr.value = ''
+  deviceMsg.value = ''
+  pairCopied.value = false
+  try {
+    const res = await api.createPairCode(pairName.value.trim() || undefined)
+    pairInfo.value = res
+    startPairTimer()
+  } catch (e: any) {
+    deviceErr.value = e?.message || '生成配对码失败'
+  } finally {
+    pairBusy.value = false
+  }
+}
+
+async function copyPairCode() {
+  const code = pairInfo.value?.code
+  if (!code) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(code)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = code
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      ta.remove()
+    }
+    pairCopied.value = true
+    if (copyResetTimer !== null) window.clearTimeout(copyResetTimer)
+    copyResetTimer = window.setTimeout(() => {
+      pairCopied.value = false
+      copyResetTimer = null
+    }, 2000)
+  } catch {
+    deviceErr.value = '复制失败，请手动输入配对码'
+  }
+}
+
+async function loadDevices() {
+  devicesLoading.value = true
+  deviceErr.value = ''
+  try {
+    const r = await api.devices()
+    devices.value = r.items || []
+  } catch (e: any) {
+    deviceErr.value = e?.message || '加载设备列表失败'
+  } finally {
+    devicesLoading.value = false
+  }
+}
+
+async function revokeDevice(d: DeviceRow) {
+  if (
+    !window.confirm(
+      `确定吊销设备「${d.name}」？吊销后该设备令牌将立即失效；如为当前设备也会立刻退出登录。`,
+    )
+  ) {
+    return
+  }
+  revokingId.value = d.id
+  deviceErr.value = ''
+  deviceMsg.value = ''
+  try {
+    await api.revokeDevice(d.id)
+    deviceMsg.value = `已吊销设备「${d.name}」`
+    await loadDevices()
+  } catch (e: any) {
+    deviceErr.value = e?.message || '吊销失败'
+  } finally {
+    revokingId.value = ''
+  }
+}
+
+onMounted(() => {
+  void load()
+  void loadDevices()
+})
+
+onUnmounted(() => {
+  stopPairTimer()
+  if (copyResetTimer !== null) {
+    window.clearTimeout(copyResetTimer)
+    copyResetTimer = null
+  }
+})
 </script>
 
 <template>
@@ -161,6 +295,132 @@ onMounted(load)
           <component :is="o.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{{ o.label }}</span>
         </button>
+      </div>
+    </section>
+
+    <section class="glass space-y-4 px-4 py-4">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex min-w-0 items-center gap-2">
+          <Smartphone class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+          <h2 class="truncate text-[13px] font-medium">设备与配对</h2>
+        </div>
+        <button
+          class="btn min-h-[44px] shrink-0"
+          type="button"
+          :disabled="devicesLoading"
+          @click="loadDevices"
+        >
+          <RefreshCw
+            class="h-3.5 w-3.5 shrink-0"
+            :class="{ 'animate-spin': devicesLoading }"
+            aria-hidden="true"
+          />
+          <span>刷新</span>
+        </button>
+      </div>
+
+      <div class="space-y-2">
+        <p class="text-[11px] muted">
+          生成一次性 6 位配对码供新设备免主令牌登录，有效期 5 分钟，使用后立即失效。
+        </p>
+        <div class="flex flex-col gap-2 sm:flex-row">
+          <input
+            v-model="pairName"
+            class="field min-h-[44px] flex-1"
+            type="text"
+            maxlength="48"
+            placeholder="建议设备名（可选，如：我的手机）"
+          />
+          <button
+            class="btn btn-primary min-h-[44px] shrink-0"
+            type="button"
+            :disabled="pairBusy"
+            @click="generatePairCode"
+          >
+            {{ pairBusy ? '生成中…' : '生成 6 位配对码' }}
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="pairInfo"
+        class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5"
+        aria-live="polite"
+      >
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0">
+            <div class="text-[11px] muted">一次性配对码</div>
+            <div
+              class="mt-1 font-mono text-2xl font-semibold tracking-[0.28em] tabular-nums sm:text-3xl"
+              :class="{ 'opacity-45 line-through': pairRemainingSec === 0 }"
+            >
+              {{ pairInfo.code }}
+            </div>
+            <div class="mt-1 text-[12px]">
+              <span v-if="pairRemainingSec > 0" class="muted">
+                剩余 <span class="font-mono tabular-nums dim">{{ pairCountdownText }}</span>
+              </span>
+              <span v-else style="color: var(--danger)">配对码已过期，请重新生成</span>
+            </div>
+          </div>
+          <button
+            class="btn min-h-[44px] shrink-0"
+            type="button"
+            :disabled="pairRemainingSec === 0"
+            @click="copyPairCode"
+          >
+            <Check v-if="pairCopied" class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <Copy v-else class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{{ pairCopied ? '已复制' : '复制配对码' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <p v-if="deviceErr" role="alert" class="text-[12px]" style="color: var(--danger)">
+        {{ deviceErr }}
+      </p>
+      <p v-if="deviceMsg" aria-live="polite" class="text-[12px]" style="color: var(--ok)">
+        {{ deviceMsg }}
+      </p>
+
+      <div class="space-y-2">
+        <div class="text-[12px] font-medium dim">已配对设备</div>
+        <div v-if="devicesLoading && !devices.length" class="py-4 text-center text-[12px] muted">
+          加载设备中…
+        </div>
+        <div v-else-if="!devices.length" class="rounded-xl border border-[var(--line)] px-3 py-4 text-center text-[12px] muted">
+          暂无已配对设备，可点击上方按钮生成配对码在新设备登录
+        </div>
+        <ul v-else class="space-y-2">
+          <li
+            v-for="d in devices"
+            :key="d.id"
+            class="flex flex-col gap-2 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="truncate text-[13px] font-medium">{{ d.name }}</span>
+                <span v-if="d.active" class="badge badge-ok">使用中</span>
+                <span v-else class="badge badge-danger">已吊销</span>
+              </div>
+              <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] muted">
+                <span>创建：{{ fmtTime(d.created_at) }}</span>
+                <span>最近活跃：{{ d.last_seen_at ? fmtTime(d.last_seen_at) : '尚未活跃' }}</span>
+                <span v-if="d.revoked_at">吊销：{{ fmtTime(d.revoked_at) }}</span>
+              </div>
+            </div>
+            <button
+              v-if="d.active"
+              class="btn btn-danger min-h-[44px] shrink-0"
+              type="button"
+              :disabled="revokingId === d.id"
+              @click="revokeDevice(d)"
+            >
+              <Trash2 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{{ revokingId === d.id ? '吊销中…' : '吊销' }}</span>
+            </button>
+          </li>
+        </ul>
       </div>
     </section>
 

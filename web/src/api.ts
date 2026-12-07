@@ -1,4 +1,5 @@
 const TOKEN_KEY = 'flashhub.token'
+export const UNAUTHORIZED_EVENT = 'flashhub:unauthorized'
 
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''
@@ -17,20 +18,7 @@ export class ApiError extends Error {
   }
 }
 
-async function req<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = getToken()
-  const res = await fetch(path, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init.headers || {}),
-    },
-  })
-  if (res.status === 401) {
-    setToken('')
-    throw new ApiError('UNAUTHORIZED', '访问令牌无效')
-  }
+async function parseJsonOrThrow<T = any>(res: Response): Promise<T> {
   let data: any
   try {
     data = await res.json()
@@ -44,6 +32,37 @@ async function req<T = any>(path: string, init: RequestInit = {}): Promise<T> {
     throw new ApiError(code, msg)
   }
   return data as T
+}
+
+async function req<T = any>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getToken()
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init.headers || {}),
+    },
+  })
+  if (res.status === 401) {
+    setToken('')
+    if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+      window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT))
+    }
+    throw new ApiError('UNAUTHORIZED', '访问令牌无效')
+  }
+  return parseJsonOrThrow<T>(res)
+}
+
+async function reqPublic<T = any>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init.headers || {}),
+    },
+  })
+  return parseJsonOrThrow<T>(res)
 }
 
 export interface StatusResp {
@@ -186,8 +205,45 @@ export interface PushRow {
   sent_at: number | null
 }
 
+export interface PairCodeResp {
+  ok: boolean
+  code: string
+  expires_at: number
+  ttl_sec: number
+}
+
+export interface ClaimPairResp {
+  ok: boolean
+  id: string
+  name: string
+  token: string
+  created_at: number
+}
+
+export interface DeviceRow {
+  id: string
+  name: string
+  created_at: number
+  last_seen_at: number | null
+  revoked_at: number | null
+  active: boolean
+}
+
 export const api = {
   status: () => req('/api/status'),
+  createPairCode: (name?: string) =>
+    req<PairCodeResp>('/api/pair/code', {
+      method: 'POST',
+      body: JSON.stringify(name?.trim() ? { name: name.trim() } : {}),
+    }),
+  claimPairCode: (code: string, name?: string) =>
+    reqPublic<ClaimPairResp>('/api/pair/claim', {
+      method: 'POST',
+      body: JSON.stringify(name?.trim() ? { code, name: name.trim() } : { code }),
+    }),
+  devices: () => req<{ items: DeviceRow[] }>('/api/devices'),
+  revokeDevice: (id: string) =>
+    req<{ revoked: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   sources: (status = '') => req<{ items: SourceRow[] }>(`/api/sources${status ? `?status=${status}` : ''}`),
   setSource: (id: number, status: string) =>
     req(`/api/sources/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
