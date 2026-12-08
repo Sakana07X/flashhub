@@ -2,7 +2,7 @@
 
 版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-08（通用多实例 OneBot v11 与服务端机器人策略热开关）。
+最后同步：2026-12-08（采集接口与 OneBot WS 双轨鉴权）。
 
 ---
 
@@ -13,15 +13,21 @@
 - 请求与响应均为 `application/json; charset=utf-8`
 - 列表接口 `limit` 默认 50，范围 1-200（越界按 200 截断）
 
-### 0.1 两套鉴权，互不复用
+### 0.1 两套鉴权与采集双轨放行
 
 | 用途 | 请求头 | 中间件 |
 |---|---|---|
 | 面板（浏览器、CLI、脚本、已配对设备） | `Authorization: Bearer <panel-or-device-token>` | `api::require_token` |
-| 采集端（Windows 客户端、外部采集器） | `x-collector-token: <collector-token>` | `api::require_collector` |
+| 采集端（`POST /api/ingest`、`POST /api/collector/heartbeat`） | `Authorization: Bearer <panel-or-device-token>` **或** `x-collector-token: <collector-token>` | `api::require_collector` |
 | 健康检查、配对码认领 | 无 | 无 |
 
-`panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。`collector-token` 是 `ingest.collector_token_file` 指向文件里的内容，拿面板或设备令牌调 `/api/ingest` 或 `/api/collector/heartbeat` 会被拒，反之亦然。
+`panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。
+
+`api::require_collector` 与 `/onebot/{id}` 支持**双轨鉴权**：
+1. **已登录会话 Bearer 鉴权**：当请求携带 `Authorization: Bearer <token>` 时，校验主令牌或未吊销设备令牌——校验通过即放行（**即使服务端未配置 `ingest.collector_token_file` 也放行**）；校验失败返回 `401 UNAUTHORIZED`（`{"ok":false,"error":{"code":"UNAUTHORIZED","message":"采集鉴权令牌无效"}}`）；
+2. **独立采集令牌**：未携带 `Authorization: Bearer` 时，校验 `x-collector-token`（常量时间比对 `ingest.collector_token_file`）；若服务端未配置采集令牌则返回 `503 SERVICE_UNAVAILABLE`（`code: "COLLECTOR_DISABLED"`），否则缺失或不匹配返回 `401 UNAUTHORIZED`。
+
+> 权限隔离：独立的 `collector-token` 仅可用于采集端上报与 OneBot WS 接入，拿 `collector-token` 调用面板读写接口（`require_token`）仍会被拒。
 
 ### 0.2 响应形状（写前端必须注意）
 
@@ -50,6 +56,7 @@
 | `CONFLICT` | 409 | 服务端更新正在下载或应用中，禁止并发触发 |
 | `RATE_LIMITED` | 429 | 请求过于频繁（如配对码认领失败次数触发全局限频） |
 | `INTERNAL` | 500 | 数据库或上游（LLM / OneBot）失败 |
+| `COLLECTOR_DISABLED` | 503 | 未携带 `Authorization: Bearer` 调用采集接口且服务端未配置 `ingest.collector_token_file` |
 
 ---
 
@@ -100,9 +107,17 @@
     ws://127.0.0.1:6199/onebot/big         静态兼容大号（硬锁定 receive_only）
     ws://127.0.0.1:6199/onebot/<id>        通用动态实例（默认 receive_only）
 
-- 鉴权（静态账号与动态实例权限边界）：
-  - 静态 `small` / `big`：若在 `config.toml` 配置了 `access_token`，则严格校验 `Authorization: Bearer <token>`、`?access_token=<token>` 或与 `ingest.collector_token_file` 匹配的 `x-collector-token`，否则返回 `401 UNAUTHORIZED`；若未配置 `access_token`，默认仅面向本机回环监听（`onebot.ws_bind`），**建议生产环境为静态账号显式配置 `access_token`**；
-  - 动态实例（非 `small` / `big`）：**必须**通过 `x-collector-token: <collector-token>` 或 `Authorization: Bearer <collector-token>` 匹配服务端 `ingest.collector_token_file`（且服务端未配置采集令牌时一律拒绝），否则返回 `401 UNAUTHORIZED`；动态实例默认安全模式为 `receive_only`，仅当显式声明可发送模式且具备采集令牌时才可激活发送/推送能力；
+- 鉴权（静态账号与动态实例权限边界，支持双轨鉴权）：
+  - 静态 `small` / `big`：若在 `config.toml` 配置了 `access_token`，支持以下任一凭据（否则返回 `401 UNAUTHORIZED`）：
+    - `Authorization: Bearer <access_token>` 或 `?access_token=<access_token>`（匹配该账号的 `onebot.{small,big}.access_token`）；
+    - `x-collector-token: <collector-token>`（匹配 `ingest.collector_token_file`）；
+    - `Authorization: Bearer <panel-or-device-token>`（匹配主令牌或未吊销的已配对设备令牌；仅接受请求头，不接受 URL 查询参数）；
+    - 若未配置 `access_token`，默认仅面向本机回环监听（`onebot.ws_bind`），**建议生产环境为静态账号显式配置 `access_token`**；
+  - 动态实例（非 `small` / `big`）：支持以下任一凭据（否则返回 `401 UNAUTHORIZED`）：
+    - `x-collector-token: <collector-token>` 或 `Authorization: Bearer <collector-token>`（匹配服务端 `ingest.collector_token_file`）；
+    - `Authorization: Bearer <panel-or-device-token>`（匹配主令牌或未吊销的已配对设备令牌；**即使服务端未配置 `collector_token` 也可直连**）；
+    - 动态实例默认安全模式为 `receive_only`，仅当显式声明可发送模式且通过鉴权后才可激活发送/推送能力；
+  - **只读硬锁定独立于鉴权方式**：`big` 及 `readonly` / `receive_only` 账号即便使用主令牌连入也同样锁定 `receive_only`，绝不提权发送；
 - 连接参数（请求头优先，查询参数 `?mode=&push=&bot=&relay_ingested=` 回退）：
   - `x-onebot-mode`：`receive_only`（只收不发，兼容 `readonly`）/ `bidirectional`（可收可发，兼容 `interactive`）/ `send_only`（只发不收）；动态实例缺省 `receive_only`，静态 `small` 缺省 `bidirectional`；
   - `x-onebot-push`：布尔值（默认 `mode.can_send()`），是否参与重要消息推送路由；
@@ -115,9 +130,10 @@
 
 ### 2.2 POST /api/ingest（采集端）
 
-请求：
+请求（支持 `Authorization: Bearer <panel-or-device-token>` 或 `x-collector-token: <collector-token>`）：
 
-    Authorization: Bearer <collector-token>
+    Authorization: Bearer <panel-or-device-token>
+    # 或 x-collector-token: <collector-token>
     Content-Type: application/json
 
     {
@@ -162,13 +178,16 @@
 
     400 {"ok":false,"error":{"code":"VALIDATION","message":"..."}}
 
+鉴权失败返回 `401 UNAUTHORIZED`；未携带 `Authorization: Bearer` 且服务端未配置 `ingest.collector_token_file` 时返回 `503 COLLECTOR_DISABLED`。
+
 ### 2.3 POST /api/collector/heartbeat（采集端心跳）
 
 上报采集端存活心跳与元信息（按 `name` 幂等 UPSERT），用于面板实时感知各采集端在线状态。
 
-请求：
+请求（支持 `Authorization: Bearer <panel-or-device-token>` 或 `x-collector-token: <collector-token>`）：
 
-    x-collector-token: <collector-token>
+    Authorization: Bearer <panel-or-device-token>
+    # 或 x-collector-token: <collector-token>
     Content-Type: application/json
 
     {
@@ -189,7 +208,7 @@
 
     200 {"ok":true,"name":"win-wechat-01","last_seen":1764899999000}
 
-校验失败或非法 JSON 返回 `400 VALIDATION`。
+校验失败或非法 JSON 返回 `400 VALIDATION`。鉴权语义与 `POST /api/ingest` 相同：令牌无效返回 `401 UNAUTHORIZED`；未携带 `Authorization: Bearer` 且未配置 `ingest.collector_token_file` 时返回 `503 COLLECTOR_DISABLED`。
 
 ---
 
@@ -537,6 +556,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-08 | 采集接口（`POST /api/ingest`、`POST /api/collector/heartbeat`）与 OneBot WS `/onebot/{id}` 支持双轨鉴权：同时接受 `Authorization: Bearer <panel-or-device-token>` 与独立 `x-collector-token`，明确 `401 UNAUTHORIZED` 与 `503 COLLECTOR_DISABLED` 语义 |
 | 2026-12-08 | 升级 `/onebot/{id}` 通用多实例 WS 接入（`AccountMode` 三重收发模式、`big`/`readonly` 硬锁定、`x-onebot-*` 控制头、动态实例 `collector-token` 鉴权）、`GET /api/status` 返回实时 `onebot.instances[]`、`GET/PUT /api/settings` 新增 9 项 `bot.*` 策略热开关 |
 | 2026-12-08 | 新增服务端在线更新接口（`GET /api/update/status`、`PUT /api/update/config`、`POST /api/update/check`、`POST /api/update/apply`） |
 | 2026-12-08 | 新增自定义分类配置（`GET/PUT /api/settings`）、`GET /api/important` 筛选与统计计数、`PATCH /api/important/{id}` 已处理标记、`POST /api/collector/heartbeat` 与 `GET /api/collectors`（并回填 `GET /api/status`） |

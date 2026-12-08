@@ -49,28 +49,45 @@ fn unauthorized_resp() -> Response {
         .into_response()
 }
 
-/// Bearer token 鉴权；支持主令牌与已配对设备令牌。
-pub async fn require_token(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(token) = req
-        .headers()
+fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+}
+
+/// 校验面板主令牌或未吊销的已配对设备令牌。
+pub(crate) async fn verify_panel_or_device_token(st: &AppState, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if !st.cfg.server.token.is_empty() && constant_time_eq(token, &st.cfg.server.token) {
+        return true;
+    }
+    match flash_hub_core::devices::authenticate_device(&st.pool, token).await {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, "设备令牌校验失败");
+            false
+        }
+    }
+}
+
+/// Bearer token 鉴权；支持主令牌与已配对设备令牌。
+pub async fn require_token(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let Some(token) = extract_bearer_token(req.headers()).filter(|t| !t.is_empty()) else {
         return unauthorized_resp();
     };
 
-    if !st.cfg.server.token.is_empty() && constant_time_eq(token, &st.cfg.server.token) {
-        return next.run(req).await;
-    }
-
-    match flash_hub_core::devices::authenticate_device(&st.pool, token).await {
-        Ok(Some(_)) => next.run(req).await,
-        Ok(None) => unauthorized_resp(),
-        Err(e) => {
-            tracing::warn!(error = %e, "设备令牌校验失败");
-            unauthorized_resp()
-        }
+    if verify_panel_or_device_token(&st, token).await {
+        next.run(req).await
+    } else {
+        unauthorized_resp()
     }
 }
 
@@ -528,7 +545,22 @@ use flash_hub_core::ingest::ingest_batch;
 use flash_hub_core::model::{Message, Segment};
 use flash_hub_core::sources::Scope;
 
+fn collector_unauthorized(message: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": message}})),
+    )
+        .into_response()
+}
+
 pub async fn require_collector(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(bearer) = extract_bearer_token(req.headers()) {
+        if verify_panel_or_device_token(&st, bearer).await {
+            return next.run(req).await;
+        }
+        return collector_unauthorized("采集鉴权令牌无效");
+    }
+
     let Some(expected) = st.collector_token.as_deref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -540,14 +572,8 @@ pub async fn require_collector(State(st): State<AppState>, req: Request, next: N
         .headers()
         .get("x-collector-token")
         .and_then(|v| v.to_str().ok());
-    if got != Some(expected) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(
-                json!({"ok": false, "error": {"code": "UNAUTHORIZED", "message": "采集令牌无效"}}),
-            ),
-        )
-            .into_response();
+    if !got.is_some_and(|g| constant_time_eq(g, expected)) {
+        return collector_unauthorized("采集令牌无效");
     }
     next.run(req).await
 }
@@ -1619,5 +1645,139 @@ mod tests {
         assert_eq!(st.stats.lock().await.batches, 1);
         // 新消息另起一个窗口
         assert_eq!(st.agg.lock().await.pending(), 1);
+    }
+
+    async fn post_ingest_with_headers(
+        app: &Router,
+        bearer: Option<&str>,
+        collector_token: Option<&str>,
+        body: &Value,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/api/ingest")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Some(tok) = collector_token {
+            builder = builder.header("x-collector-token", tok);
+        }
+        let req = builder.body(Body::from(body.to_string())).expect("req");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    }
+
+    async fn pair_device_via_api(app: &Router) -> (String, String) {
+        let (s, code_v) = call_json(
+            app,
+            Method::POST,
+            "/api/pair/code",
+            Some(MASTER_TOKEN),
+            Some(json!({ "name": "ingest-desktop" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let code = code_v["code"].as_str().expect("code").to_string();
+
+        let (s, claim_v) = call_json(
+            app,
+            Method::POST,
+            "/api/pair/claim",
+            None,
+            Some(json!({ "code": code })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        (
+            claim_v["id"].as_str().expect("id").to_string(),
+            claim_v["token"].as_str().expect("token").to_string(),
+        )
+    }
+
+    /// `POST /api/ingest` 双轨鉴权：X-Collector-Token、面板主令牌、设备令牌及吊销与 503 语义。
+    #[tokio::test]
+    async fn ingest_dual_track_auth_and_device_revocation() {
+        let sample = collector_body("wechat", "group", "room-auth", "鉴权群", json!([]));
+
+        // 1. collector_token = None 时：
+        //    - 无 Authorization: Bearer 仍返回 503 COLLECTOR_DISABLED
+        //    - 携带有效面板主令牌或已配对设备令牌均可直接 200 放行
+        //    - 携带无效 Bearer 令牌返回 401 UNAUTHORIZED
+        let (app_no_ct, _) = test_app_with(None, 200).await;
+
+        let (s, v) =
+            post_ingest_with_headers(&app_no_ct, None, Some(COLLECTOR_TOKEN), &sample).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"]["code"], "COLLECTOR_DISABLED");
+
+        let (s, v) =
+            post_ingest_with_headers(&app_no_ct, Some("wrong-bearer"), None, &sample).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+
+        let (s, v) = post_ingest_with_headers(&app_no_ct, Some(MASTER_TOKEN), None, &sample).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        let (dev_id, dev_tok) = pair_device_via_api(&app_no_ct).await;
+        let (s, v) = post_ingest_with_headers(&app_no_ct, Some(&dev_tok), None, &sample).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        let (s, _) = call_json(
+            &app_no_ct,
+            Method::DELETE,
+            &format!("/api/devices/{dev_id}"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, v) = post_ingest_with_headers(&app_no_ct, Some(&dev_tok), None, &sample).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+
+        // 2. collector_token = Some(...) 时：
+        //    - 正确 X-Collector-Token 通过，错误 X-Collector-Token 返回 401
+        //    - 面板主令牌与已配对设备令牌同样 200 通过，吊销后 401
+        let (app_ct, _) = test_app_with(Some(COLLECTOR_TOKEN), 200).await;
+
+        let (s, v) = post_ingest_with_headers(&app_ct, None, Some(COLLECTOR_TOKEN), &sample).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        let (s, v) = post_ingest_with_headers(&app_ct, None, Some("wrong-ct"), &sample).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+
+        let (s, v) = post_ingest_with_headers(&app_ct, Some(MASTER_TOKEN), None, &sample).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        let (dev_id2, dev_tok2) = pair_device_via_api(&app_ct).await;
+        let (s, v) = post_ingest_with_headers(&app_ct, Some(&dev_tok2), None, &sample).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        let (s, _) = call_json(
+            &app_ct,
+            Method::DELETE,
+            &format!("/api/devices/{dev_id2}"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, v) = post_ingest_with_headers(&app_ct, Some(&dev_tok2), None, &sample).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(v["error"]["code"], "UNAUTHORIZED");
     }
 }

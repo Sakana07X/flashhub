@@ -608,30 +608,46 @@ async fn onebot_ws(
                 .as_deref()
                 .and_then(|ct| collector_header.map(|h| api::constant_time_eq(h, ct)))
                 .unwrap_or(false);
-            if !access_ok && !collector_ok {
+            let panel_or_device_ok = if !access_ok && !collector_ok {
+                match bearer_token {
+                    Some(t) => api::verify_panel_or_device_token(&st, t).await,
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !access_ok && !collector_ok && !panel_or_device_ok {
                 return ws_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "OneBot 鉴权失败");
             }
         }
     } else {
-        let Some(expected_collector) = st.collector_token.as_deref() else {
-            return ws_err(
-                StatusCode::UNAUTHORIZED,
-                "UNAUTHORIZED",
-                "动态 OneBot 实例鉴权失败：服务端未配置采集令牌",
-            );
+        let collector_ok = st
+            .collector_token
+            .as_deref()
+            .map(|expected_collector| {
+                collector_header
+                    .map(|h| api::constant_time_eq(h, expected_collector))
+                    .unwrap_or(false)
+                    || bearer_token
+                        .map(|b| api::constant_time_eq(b, expected_collector))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let panel_or_device_ok = if !collector_ok {
+            match bearer_token {
+                Some(t) => api::verify_panel_or_device_token(&st, t).await,
+                None => false,
+            }
+        } else {
+            false
         };
-        let authed = collector_header
-            .map(|h| api::constant_time_eq(h, expected_collector))
-            .unwrap_or(false)
-            || bearer_token
-                .map(|b| api::constant_time_eq(b, expected_collector))
-                .unwrap_or(false);
-        if !authed {
-            return ws_err(
-                StatusCode::UNAUTHORIZED,
-                "UNAUTHORIZED",
-                "动态 OneBot 实例鉴权失败",
-            );
+        if !collector_ok && !panel_or_device_ok {
+            let msg = if st.collector_token.is_none() && bearer_token.is_none() {
+                "动态 OneBot 实例鉴权失败：服务端未配置采集令牌"
+            } else {
+                "动态 OneBot 实例鉴权失败"
+            };
+            return ws_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", msg);
         }
     }
 
@@ -1272,5 +1288,110 @@ mod tests {
         dispatch_batch(st.clone(), batch).await;
         assert_eq!(st.stats.lock().await.batches, 1);
         assert_eq!(st.stats.lock().await.judged, 0);
+    }
+
+    #[tokio::test]
+    async fn onebot_ws_accepts_panel_and_device_bearer_without_collector_token() {
+        let st = test_state(None).await;
+        let (addr, srv) = spawn_ws_server(st.clone()).await;
+
+        // 1. collector_token = None 且无 Bearer 时，动态实例拒绝建连
+        let unauth = ws_handshake(addr, "/onebot/bot-desktop", &[])
+            .await
+            .unwrap_err();
+        assert!(unauth.starts_with("HTTP/1.1 401"), "实际：{unauth}");
+
+        // 2. 无效 Bearer 拒绝
+        let bad_auth = ws_handshake(
+            addr,
+            "/onebot/bot-desktop",
+            &[("Authorization", "Bearer invalid-token")],
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_auth.starts_with("HTTP/1.1 401"), "实际：{bad_auth}");
+
+        // 3. 面板主令牌 Bearer 可直连动态实例（无需 collector_token）
+        let master_ws = ws_handshake(
+            addr,
+            "/onebot/bot-desktop",
+            &[
+                ("Authorization", &format!("Bearer {MASTER_TOKEN}")),
+                ("x-onebot-mode", "bidirectional"),
+            ],
+        )
+        .await
+        .expect("面板主令牌应能连入动态 OneBot WS");
+        drop(master_ws);
+
+        // 4. 配对签发的设备令牌 Bearer 可连入动态实例与静态 small；吊销后立即被拒
+        let pair = flash_hub_core::devices::create_pair_code(&st.pool, Some("desktop"), 300_000)
+            .await
+            .expect("pair code");
+        let dev = flash_hub_core::devices::claim_pair_code(&st.pool, &pair.code, None)
+            .await
+            .expect("claim");
+
+        let dev_ws = ws_handshake(
+            addr,
+            "/onebot/bot-dev",
+            &[("Authorization", &format!("Bearer {}", dev.token))],
+        )
+        .await
+        .expect("有效设备令牌应能连入动态 OneBot WS");
+        drop(dev_ws);
+
+        // 静态 small 配置了 access_token="small-tok"，同样放行面板/设备 Bearer，但不接受查询参数透传面板令牌
+        let small_query_denied = ws_handshake(
+            addr,
+            &format!("/onebot/small?access_token={MASTER_TOKEN}"),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            small_query_denied.starts_with("HTTP/1.1 401"),
+            "实际：{small_query_denied}"
+        );
+
+        let small_dev_ws = ws_handshake(
+            addr,
+            "/onebot/small",
+            &[("Authorization", &format!("Bearer {}", dev.token))],
+        )
+        .await
+        .expect("有效设备令牌应能连入静态 small OneBot WS");
+        drop(small_dev_ws);
+
+        assert!(
+            flash_hub_core::devices::revoke_device(&st.pool, &dev.id)
+                .await
+                .expect("revoke")
+        );
+        let revoked_dyn = ws_handshake(
+            addr,
+            "/onebot/bot-dev",
+            &[("Authorization", &format!("Bearer {}", dev.token))],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            revoked_dyn.starts_with("HTTP/1.1 401"),
+            "实际：{revoked_dyn}"
+        );
+
+        let revoked_small = ws_handshake(
+            addr,
+            "/onebot/small",
+            &[("Authorization", &format!("Bearer {}", dev.token))],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            revoked_small.starts_with("HTTP/1.1 401"),
+            "实际：{revoked_small}"
+        );
+
+        srv.abort();
     }
 }

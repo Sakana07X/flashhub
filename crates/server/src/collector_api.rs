@@ -456,4 +456,95 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(status_after_expire["collectors"][0]["online"], false);
     }
+
+    async fn post_heartbeat_with_headers(
+        app: &Router,
+        bearer: Option<&str>,
+        collector_token: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/api/collector/heartbeat")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Some(tok) = collector_token {
+            builder = builder.header("x-collector-token", tok);
+        }
+        let req = builder.body(Body::from(body.to_string())).expect("req");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn collector_heartbeat_dual_track_bearer_and_revocation() {
+        let hb_body = r#"{"name":"desktop-wx","platform":"wechat","version":"0.2.5"}"#;
+
+        // collector_token = None：无 Bearer 返回 503；有效面板/设备 Bearer 返回 200；无效 Bearer 返回 401
+        let (app_no_ct, st_no_ct) = test_app(None).await;
+
+        let (s, v) = post_heartbeat_with_headers(&app_no_ct, None, None, hb_body).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"]["code"], "COLLECTOR_DISABLED");
+
+        let (s, v) = post_heartbeat_with_headers(&app_no_ct, Some("bad-tok"), None, hb_body).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+
+        let (s, v) =
+            post_heartbeat_with_headers(&app_no_ct, Some(MASTER_TOKEN), None, hb_body).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        let pair = devices::create_pair_code(&st_no_ct.pool, Some("dev"), 300_000)
+            .await
+            .expect("pair code");
+        let dev = devices::claim_pair_code(&st_no_ct.pool, &pair.code, None)
+            .await
+            .expect("claim");
+        let (s, v) = post_heartbeat_with_headers(&app_no_ct, Some(&dev.token), None, hb_body).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        assert!(
+            devices::revoke_device(&st_no_ct.pool, &dev.id)
+                .await
+                .expect("revoke")
+        );
+        let (s, v) = post_heartbeat_with_headers(&app_no_ct, Some(&dev.token), None, hb_body).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+
+        // collector_token = Some(...)：X-Collector-Token、主令牌与设备令牌均可通过，吊销后 401
+        let (app_ct, st_ct) = test_app(Some(COLLECTOR_TOKEN)).await;
+        let (s, v) = post_heartbeat_with_headers(&app_ct, Some(MASTER_TOKEN), None, hb_body).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        let pair2 = devices::create_pair_code(&st_ct.pool, Some("dev2"), 300_000)
+            .await
+            .expect("pair code");
+        let dev2 = devices::claim_pair_code(&st_ct.pool, &pair2.code, None)
+            .await
+            .expect("claim");
+        let (s, v) = post_heartbeat_with_headers(&app_ct, Some(&dev2.token), None, hb_body).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        assert!(
+            devices::revoke_device(&st_ct.pool, &dev2.id)
+                .await
+                .expect("revoke")
+        );
+        let (s, v) = post_heartbeat_with_headers(&app_ct, Some(&dev2.token), None, hb_body).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+    }
 }

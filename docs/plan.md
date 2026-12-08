@@ -1,6 +1,6 @@
 # FlashHub 完整计划与架构（v2）
 
-状态：2026-12-04 · 决策更新：**只做 OneBot v11 适配，不为任何具体协议端写专属代码**
+状态：2026-12-08 · 决策更新：**只做 OneBot v11 适配，不为任何具体协议端写专属代码**
 配套文档：`architecture.md`（14 章设计）· `api.md`（接口）· `deployment.md`（部署）· `qq-collector.md`（采集）· `persona.md`（角色卡）
 
 ## 0. 一页看完
@@ -96,37 +96,39 @@ pub trait Collector: Send + Sync {
 
 ## 5. 数据模型
 
-已建（`crates/core/migrations/` 当前实际包含 `0001_init`、`0002_sources`、`0006_persona`、`0007_outbound`、`0008_outbound_msg_id`）：
-- 基础与消息：`messages` `media` `message_media` `sources` `rules` `important` `pushes` `conversations` `collectors` `settings` + `messages_fts`（trigram）
+已建（`crates/core/migrations/` 当前实际包含 `0001_init`、`0002_sources`、`0006_persona`、`0007_outbound`、`0008_outbound_msg_id`、`0009_devices`、`0010_important_handled_and_collectors`）：
+- 基础与消息：`messages` `media` `message_media` `sources` `rules` `important`（含 `handled` / `handled_at`）`pushes` `conversations` `collectors` `settings` + `messages_fts`（trigram）
 - 角色卡与出站审计：`personas` `persona_folders` `persona_bindings` `outbound`（含 `msg_id`）
+- 配对与设备：`pair_codes` `devices`（M8f，SHA-256 哈希存储与单设备吊销）
 
-待建：
-
-| 表 | 阶段 | 用途 |
-|---|---|---|
-| `devices` | M8f | 配对码换取长期 token 与单设备吊销 |
-| `agents` | M6b | 会话状态与工具调用授权（按需引入） |
+> 注：M6b 问答只读工具调用直接基于 `messages` / `sources` / `important` 表与 `persona.tools` 三态过滤实现，无需额外引入 `agents` 表。
 
 ## 6. 接口契约
 
 | 方向 | 接口 | 鉴权 |
 |---|---|---|
-| 客户端 → 服务器 | `POST /api/ingest`（批量 ChatEvent） | Bearer token |
-| 客户端 → 服务器 | `POST /api/collector/heartbeat` | Bearer token |
-| 服务器 → QQ | OneBot HTTP `{base}/send_private_msg` | 本机回环 |
-| 面板 → 服务器 | `/api/*` | Cookie 会话 |
-| 插件/协议端 → 客户端 | 本地 WS `127.0.0.1:9310` | 回环 + 随机 token |
+| 客户端 → 服务器 | `POST /api/ingest`（批量 ChatEvent） | 双轨：`Bearer <panel/device_token>` 或 `x-collector-token` |
+| 客户端 → 服务器 | `POST /api/collector/heartbeat` | 双轨：`Bearer <panel/device_token>` 或 `x-collector-token` |
+| 服务器 → QQ | OneBot HTTP `{base}/send_private_msg` / 反向 WS | 本机回环 / 双轨鉴权 |
+| 面板 → 服务器 | `/api/*` | `Authorization: Bearer <panel/device_token>` |
+| 插件/协议端 → 客户端 | 本地 WS（默认 `127.0.0.1:6198`） | 回环 + 可选 `access_token` |
 
 ## 7. 里程碑
 
-最近完成（2026-12-04）：
+最近完成（2026-12-08）：
 
-- **M7** ✅ `docs/api.md` 已按实现全量重写（两套鉴权、两种响应形状、全部字段与校验）
-- **M8c** ✅ 面板设置页可写 + 热生效（提交 7a080b9 / 2283bc9），静默时段改为区间语义
+- **M6b** ✅ 问答只读工具调用（`crates/core/src/qa/tools.rs`：`search_messages` / `list_sources` / `list_important` + `max_tool_rounds` + `persona.tools` 三态过滤；非主人提问强制屏蔽数据库工具）
+- **M8f** ✅ 配对码与设备管理（`0009_devices`、`/api/pair/code`、`/api/pair/claim`、`/api/devices`、`/api/devices/{id}`、前端配对码登录与设备吊销）
+- **M9b** ✅ 桌面端离线兜底（1.5s `/api/health` 探测 + `index.html?offline=1` + IndexedDB 最近重要消息与推送队列缓存）
+- **Q3** ✅ 客户端采集中心与安装引导（首次服务器引导 `index.html?setup=1`、多实例通用 OneBot v11 托管、系统托盘与开机自启、NSIS 安装包 CI 构建、桌面端/服务端在线更新）
+- **Q4（第一、二期）** ✅ 微信 4.x 原生只读采集核心与全自动接入落地：`docs/wechat-collector.md` + C0 DB 验证 + C1/C2/C4 第一期（`crates/collector-wx` 增量解密、`Msg_<md5>`/`contact.db` 解析、Outbox 补投与桌面端托管）及第二期（4.2.1.11 全自动目录/密钥发现、采集控制台交互）完成；C3 图片与 C5 富媒体深度解析待续
+- **Q5** ✅ 采集端通用 OneBot v11 中继与本地队列（`crates/core/src/outbox.rs` + `crates/relay` 双传输 `reverse_ws`/`forward_ws` 与三模式隔离 + 桌面端托管）
+- **CLI `backup`** ✅ `flash-hub-cli backup [--out <dir>]`（SQLite `VACUUM INTO` 在线一致性热备份，UTC 时间戳命名与同秒防覆盖）
+- **M7** ✅ `docs/api.md` 已按实现同步（采集双轨鉴权、两套响应形状、全部字段与校验）
+- **M8c** ✅ 面板设置页可写 + 热生效（提交 7a080b9 / 2283bc9），静默时段改为区间语义，支持 `bot.*` 与自定义分类
 - **Q2** ✅ 出站审计：`outbound` 表 + `GET /api/outbound` + 推送页「最近发送」区块
 - **Q2b** ✅ 发送回执：`outbound.msg_id`（迁移 0008）+ OneBot 返回的 message_id 落库并在面板展示
 - **Q2c** ✅ `POST /api/push/test` 测试推送；真机演练验证「入队 → tick → 发送 → 失败 → 回执 → 重试上限 → failed」全链路
-- **Q4（文档）** ✅ `docs/wechat-collector.md`：微信 4.x 本地只读解密组合方案（三条路线对比、`WxSource` trait、C0–C5 分期、许可边界）
 - **M8b** ✅ 规则页 + rules CRUD，`/api/rules` 已完成
 - **M8d** ✅ PWA：三档图标 + `manifest.webmanifest`（Web Install API 语义，稳定 `id`）+ `sw.js`（外壳离线，`/api/` 永不缓存）；nginx 为 `sw.js`/`manifest` 单设 no-store 与正确 MIME，配置文件见 `deploy/nginx-flashhub.conf`
 
@@ -149,22 +151,22 @@ pub trait Collector: Send + Sync {
 | 阶段 | 内容 | 依赖 |
 |---|---|---|
 | ~~P1~~ | 角色卡迁移 + CRUD + default 初始化（✅ 7ada858，19 测试通过） | — |
-| **M6b** | 问答工具调用（`max_tool_rounds` 配置项已留） | M6 |
-| ~~Q1a~~ | OneBot v11 接收：`/onebot/{account}` 反向 WS + access_token 校验 + 来源登记（✅ 已上线） | — |
+| ~~M6b~~ | 问答只读工具调用 + `max_tool_rounds` + 非主人工具隔离（✅ 已完成） | — |
+| ~~Q1a~~ | OneBot v11 接收：`/onebot/{account}` 反向 WS + access_token / 双轨鉴权 + 来源登记（✅ 已上线） | — |
 | **Q1b** | 协议端实测：任一 OneBot v11 实现连入 → 群消息入库 → 推送回执 | 真机联调 |
 | ~~Q2~~ | 发送链路 + 回执（✅ Q2b / Q2c） | — |
-| **Q3** | 客户端 supervisor + 安装引导 | Q2 |
-| ~~M7~~ | 接口文档对齐（✅ 210c031） | — |
+| ~~Q3~~ | 客户端采集中心托管 + 首次引导 + 在线更新 + NSIS 安装包构建（✅ 已完成） | — |
+| ~~M7~~ | 接口文档对齐（✅ 210c031，持续同步） | — |
 | ~~M8h~~ | 面板视觉收尾：lucide 图标库、自有品牌标识、移动端排版与滚动修复（✅ 64afff6） | — |
 | ~~M8a~~ | 面板：看板 + 角色卡 + 反代缓存调优（✅ 已完成） | — |
 | ~~M8b~~ | 面板：规则页 + rules CRUD API（✅ 已完成） | — |
-| ~~M8c~~ | 面板：设置页可写（LLM/主人 QQ/推送/过滤）+ 敏感字段脱敏（✅ 已上线，7a080b9 / 2283bc9） | — |
-| **Q4** | 微信 4.x 群采集实现（见 `docs/wechat-collector.md`：4.x 本地只读解密组合方案，C0 DB 链路已验证，C1–C5 待实施） | Q3 |
-| **M9** | 桌面端（壳+托盘+单实例+窗口记忆+开机自启 ✅；Windows CI 产物 ✅；待 NSIS 安装包、采集 supervisor，见 `docs/desktop.md`） | Q3 + M8 |
-| **Q5** | 采集端本地队列（✅ 代码完成：`crates/core/src/outbox.rs` 队列 + `crates/relay` 转存进程，8 测试通过；待部署验收，见 `docs/relay.md`） | Q1 |
-| **M9b** | 桌面端离线兜底（健康探测 + 内置 dist 离线页 + IndexedDB 缓存） | M9 |
-| **M8f** | 配对码流程（一次性码换长期 token、设备列表与吊销） | M8c |
-| **M10** | 端到端联调 + 压测 | 全部 |
+| ~~M8c~~ | 面板：设置页可写（LLM/主人 QQ/推送/过滤/机器人策略）+ 敏感字段脱敏（✅ 已上线，7a080b9 / 2283bc9） | — |
+| **Q4** | 微信 4.x 群采集：C0 实测 + C1/C2/C4 第一/二期（增量解密、全自动发现/取 Key、桌面端控制台）✅ 已落地；待 **C3**（图片 V2 解密）与 **C5**（富媒体深度解析），见 `docs/wechat-collector.md` | 微信样本与真机 |
+| ~~M9~~ | 桌面端（壳+托盘+单实例+窗口记忆+开机自启+多实例采集中心+NSIS CI 产物 ✅，见 `docs/desktop.md`） | — |
+| ~~Q5~~ | 采集端本地队列与通用 OneBot 中继（✅ `crates/core/src/outbox.rs` + `crates/relay` + 桌面端托管，见 `docs/relay.md`） | — |
+| ~~M9b~~ | 桌面端离线兜底（✅ `/api/health` 探测 + 内置离线页 + IndexedDB 缓存） | — |
+| ~~M8f~~ | 配对码流程（✅ 一次性码换长期 token、设备列表与吊销） | — |
+| **M10** | 端到端联调 + 压测 | Q1b + Q4 C3/C5 |
 
 ## 7.1 离线与配对改造（2026-12-04 定案）
 
