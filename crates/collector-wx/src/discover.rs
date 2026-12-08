@@ -1274,15 +1274,16 @@ mod tests {
         let cn_extracted = extract_db_storage_roots_from_bytes(&cn_blob);
         assert!(cn_extracted.contains(&PathBuf::from("E:\\微信聊天记录\\xwechat_files")));
 
-        let drive_cands = common_drive_xwechat_candidates(&[PathBuf::from("E:\\")]);
+        let drive = PathBuf::from("E:\\");
+        let drive_cands = common_drive_xwechat_candidates(std::slice::from_ref(&drive));
         assert_eq!(
             drive_cands,
             vec![
-                PathBuf::from("E:\\xwechat_files"),
-                PathBuf::from("E:\\WeChat\\xwechat_files"),
-                PathBuf::from("E:\\Weixin\\xwechat_files"),
-                PathBuf::from("E:\\Tencent\\xwechat_files"),
-                PathBuf::from("E:\\Documents\\xwechat_files"),
+                drive.join("xwechat_files"),
+                drive.join("WeChat").join("xwechat_files"),
+                drive.join("Weixin").join("xwechat_files"),
+                drive.join("Tencent").join("xwechat_files"),
+                drive.join("Documents").join("xwechat_files"),
             ]
         );
     }
