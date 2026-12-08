@@ -524,7 +524,7 @@ pub fn decode_raw_row(
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             let text = if ms > 0 {
-                let secs = ((ms + 500) / 1000).max(1);
+                let secs = (ms.saturating_add(500) / 1000).max(1);
                 format!("[语音 {secs}s]")
             } else {
                 "[语音]".to_string()
@@ -694,6 +694,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d2.text, "[语音]");
+
+        let row_max = raw_row(
+            34,
+            br#"<msg><voicemsg voicelength="18446744073709551615" /></msg>"#,
+        );
+        let d_max =
+            decode_raw_row(&row_max, "wxid_a", &ContactBook::default(), &HashMap::new()).unwrap();
+        assert_eq!(d_max.text, "[语音 18446744073709551s]");
     }
 
     #[test]

@@ -158,22 +158,26 @@ fn redact_opt(opt: &Option<String>) -> Option<&'static str> {
         .map(|_| "<redacted>")
 }
 
+fn redact_url_opt(opt: &Option<String>) -> Option<String> {
+    opt.as_deref().map(sanitize_log_text)
+}
+
 impl std::fmt::Debug for RelayConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RelayConfig")
             .field("listen", &self.listen)
             .field("db", &self.db)
-            .field("server", &self.server)
+            .field("server", &sanitize_log_text(&self.server))
             .field("token", &redact_opt(&self.token))
             .field("bearer_token", &redact_opt(&self.bearer_token))
             .field("account", &self.account)
             .field("batch", &self.batch)
             .field("poll_secs", &self.poll_secs)
-            .field("upstream", &self.upstream)
+            .field("upstream", &redact_url_opt(&self.upstream))
             .field("heartbeat_name", &self.heartbeat_name)
             .field("mode", &self.mode)
             .field("transport", &self.transport)
-            .field("forward_url", &self.forward_url)
+            .field("forward_url", &redact_url_opt(&self.forward_url))
             .field("access_token", &redact_opt(&self.access_token))
             .field("use_for_push", &self.use_for_push)
             .field("bot_enabled", &self.bot_enabled)
@@ -1841,8 +1845,11 @@ mod tests {
         assert!(!bearer_clean.contains("btok-abc"));
 
         let cfg = RelayConfig {
+            server: "https://hub.example.org/?access_token=secret_srv_tok".into(),
             token: Some("col-secret-1".into()),
             bearer_token: Some("jwt-secret-2".into()),
+            upstream: Some("wss://example.com/onebot/small?access_token=secret_url_tok&v=1".into()),
+            forward_url: Some("ws://127.0.0.1:3001/?access_token=secret_fw_tok".into()),
             access_token: Some("ob-secret-3".into()),
             ..Default::default()
         };
@@ -1850,7 +1857,11 @@ mod tests {
         assert!(!dbg.contains("col-secret-1"));
         assert!(!dbg.contains("jwt-secret-2"));
         assert!(!dbg.contains("ob-secret-3"));
+        assert!(!dbg.contains("secret_url_tok"));
+        assert!(!dbg.contains("secret_fw_tok"));
+        assert!(!dbg.contains("secret_srv_tok"));
         assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("access_token=***"));
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use flash_hub_collector_wx::{
@@ -33,6 +34,7 @@ use crate::offline::app_local_data_dir;
 
 const WX_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const WX_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15);
+const WX_MEDIA_CAPTURE_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// 旧版单实例 QQ Relay 状态（保留兼容旧视图，值取自首条 OneBot 实例或默认占位）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,10 +169,20 @@ pub struct CollectorManager {
     session_token: Mutex<Option<String>>,
     /// 仅驻留内存的 16 字节图片解密密钥，绝不写入 `desktop.json` 或日志。
     wx_media_key: Mutex<Option<[u8; 16]>>,
+    wx_media_capture_in_flight: AtomicBool,
+    wx_media_last_capture_at: Mutex<Option<tokio::time::Instant>>,
     /// 仅驻留内存，绝不写入 `desktop.json` 或日志。
     wx_manual_key: Mutex<Option<String>>,
     wx_error: Mutex<Option<String>>,
     wx_logs: Mutex<Vec<String>>,
+}
+
+struct MediaCaptureInFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for MediaCaptureInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 enum ResolvedCollectorAuth {
@@ -1029,17 +1041,49 @@ impl CollectorManager {
         self.status_with_config(cfg).await
     }
 
-    /// 捕获微信 16 字节图片解密密钥（运行中或未启动态均可调用，仅驻留内存）。
+    /// 捕获微信 16 字节图片解密密钥（运行中或未启动态均可调用，仅驻留内存；带并发互斥与 3 秒冷却）。
     pub async fn capture_wechat_media_key_with_config(
         &self,
         cfg: &DesktopConfig,
     ) -> Result<DesktopCollectorsStatus, String> {
+        if self.wx_media_key.lock().await.is_some() {
+            return Ok(self.status_with_config(cfg).await);
+        }
+
+        if self
+            .wx_media_capture_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("正在捕获微信图片解密密钥，请勿重复触发".to_string());
+        }
+        let _in_flight_guard = MediaCaptureInFlightGuard(&self.wx_media_capture_in_flight);
+
         let running_handle = self.wx.lock().await.clone();
+        if let Some(ref handle) = running_handle
+            && let Some(k) = handle.media_key_copy().await
+        {
+            *self.wx_media_key.lock().await = Some(k);
+            *self.wx_error.lock().await = None;
+            return Ok(self.status_with_config(cfg).await);
+        }
+
+        {
+            let last_guard = self.wx_media_last_capture_at.lock().await;
+            if let Some(last) = *last_guard
+                && last.elapsed() < WX_MEDIA_CAPTURE_COOLDOWN
+            {
+                return Err("微信图片密钥捕获过于频繁，请 3 秒后再试".to_string());
+            }
+        }
+
         if let Some(handle) = running_handle {
-            handle
+            let res = handle
                 .capture_media_key()
                 .await
-                .map_err(|e| sanitize_wx_log(&e.to_string()))?;
+                .map_err(|e| sanitize_wx_log(&e.to_string()));
+            *self.wx_media_last_capture_at.lock().await = Some(tokio::time::Instant::now());
+            res?;
             if let Some(k) = handle.media_key_copy().await {
                 *self.wx_media_key.lock().await = Some(k);
             }
@@ -1078,9 +1122,11 @@ impl CollectorManager {
             })
         })
         .await
-        .map_err(|e| format!("捕获微信图片密钥失败: {e}"))?;
+        .map_err(|e| format!("捕获微信图片密钥失败: {e}"));
 
-        match key_res {
+        *self.wx_media_last_capture_at.lock().await = Some(tokio::time::Instant::now());
+
+        match key_res? {
             Ok(key16) => {
                 *self.wx_media_key.lock().await = Some(key16);
                 *self.wx_error.lock().await = None;
@@ -1816,5 +1862,55 @@ mod tests {
         assert!(!st_logged_out.wechat.configured);
         assert_eq!(st_logged_out.onebot_instances[0].auth_mode, "custom_token");
         assert_eq!(st_logged_out.onebot_instances[1].auth_mode, "none");
+    }
+
+    #[tokio::test]
+    async fn capture_wechat_media_key_enforces_in_flight_mutex_cooldown_and_cached_key_bypass() {
+        let nonexistent_dir = std::env::temp_dir().join(format!(
+            "flashhub-desktop-media-cooldown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&nonexistent_dir);
+        let cfg = DesktopConfig {
+            wechat: WechatUserConfig {
+                data_dir: nonexistent_dir.to_string_lossy().into_owned(),
+                account: "wxid_cooldown_test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mgr = CollectorManager::default();
+
+        // 1. 并发进行中直接拦截，不重复扫描
+        mgr.wx_media_capture_in_flight
+            .store(true, Ordering::Release);
+        let err_busy = mgr
+            .capture_wechat_media_key_with_config(&cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(err_busy, "正在捕获微信图片解密密钥，请勿重复触发");
+        mgr.wx_media_capture_in_flight
+            .store(false, Ordering::Release);
+
+        // 2. 首次执行未命中后写入冷却时间戳，紧接着第二次调用在 3 秒内触发冷却拦截
+        let err_first = mgr
+            .capture_wechat_media_key_with_config(&cfg)
+            .await
+            .unwrap_err();
+        assert_ne!(err_first, "微信图片密钥捕获过于频繁，请 3 秒后再试");
+        let err_cooldown = mgr
+            .capture_wechat_media_key_with_config(&cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(err_cooldown, "微信图片密钥捕获过于频繁，请 3 秒后再试");
+
+        // 3. 已持有图片密钥时允许直接返回状态且不重复扫内存
+        *mgr.wx_media_key.lock().await = Some([0x22; 16]);
+        let st = mgr
+            .capture_wechat_media_key_with_config(&cfg)
+            .await
+            .unwrap();
+        assert!(st.wechat.capabilities.media);
     }
 }

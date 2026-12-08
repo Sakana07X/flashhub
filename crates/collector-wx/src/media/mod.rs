@@ -15,6 +15,7 @@ use crate::schema::contact::md5_hex;
 /// 微信 V2 图片容器 6 字节签名：`07 08 56 32 08 07`。
 pub const V2_SIGNATURE: [u8; 6] = [0x07, 0x08, 0x56, 0x32, 0x08, 0x07];
 
+const MAX_SINGLE_SAMPLE_AES_BYTES: usize = 1024 * 1024;
 const XOR_TAIL_CANDIDATES: [u8; 3] = [0x4A, 0x88, 0x0E];
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_IEND: [u8; 8] = [0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
@@ -103,26 +104,33 @@ fn detect_plaintext_magic(bytes: &[u8]) -> Option<MediaKind> {
     None
 }
 
-fn is_strict_sample_block_magic(block: &[u8; 16]) -> bool {
-    if block[0..3] == [0xFF, 0xD8, 0xFF] {
+fn is_strict_image_header(bytes: &[u8]) -> bool {
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
         return true;
     }
-    if block[0..8] == PNG_MAGIC {
+    if bytes.len() >= 8 && bytes[0..8] == PNG_MAGIC {
         return true;
     }
-    if &block[0..6] == b"GIF87a" || &block[0..6] == b"GIF89a" {
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
         return true;
     }
-    if &block[0..4] == b"RIFF" && &block[8..12] == b"WEBP" {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return true;
     }
-    if &block[0..2] == b"BM" && block[6..10] == [0, 0, 0, 0] {
+    if bytes.len() >= 10 && &bytes[0..2] == b"BM" && bytes[6..10] == [0, 0, 0, 0] {
         return true;
     }
-    if &block[4..8] == b"ftyp" {
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
         return true;
     }
     false
+}
+
+fn compute_v2_aligned_len(aes_size: usize) -> anyhow::Result<usize> {
+    (aes_size / 16)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| anyhow::anyhow!("V2 容器 aes_size 长度溢出"))
 }
 
 fn aes128_ecb_decrypt_blocks(ciphertext: &[u8], key16: &[u8; 16]) -> anyhow::Result<Vec<u8>> {
@@ -208,7 +216,7 @@ pub fn decode_dat_bytes(raw: &[u8], aes_key_16: Option<&[u8; 16]>) -> anyhow::Re
     if raw.len() >= 15 && raw[0..6] == V2_SIGNATURE {
         let aes_size = u32::from_le_bytes(raw[6..10].try_into().unwrap_or([0; 4])) as usize;
         let xor_size = u32::from_le_bytes(raw[10..14].try_into().unwrap_or([0; 4])) as usize;
-        let aligned = (aes_size / 16 + 1) * 16;
+        let aligned = compute_v2_aligned_len(aes_size)?;
 
         let min_needed = 15usize
             .checked_add(aligned)
@@ -272,16 +280,43 @@ pub fn decode_dat_bytes(raw: &[u8], aes_key_16: Option<&[u8; 16]>) -> anyhow::Re
     anyhow::bail!("无法识别的 .dat 图片容器格式或密钥不匹配")
 }
 
-/// 跨平台纯函数：用 16 字节候选密钥对 V2 样本偏移 15 首块做 AES-128-ECB 解密并验真图片 magic。
+/// 跨平台纯函数：用 16 字节候选密钥对 V2 样本偏移 15 做 AES-128-ECB 解密并验真图片 magic。
 ///
-/// - 至少 2 个样本时：要求至少 2 个样本偏移 15 首块解密均命中常见图片 magic；
-/// - 单样本时：要求完整 `decode_dat_bytes`（含 PKCS7 与 magic 校验）通过。
+/// - 至少 2 个样本时：要求至少 2 个样本偏移 15 首块解密均命中严格图片 magic；
+/// - 单样本时：校验 V2 头部签名、`15 + aligned` 长度充足、AES-128-ECB 解密 `sample[15..15 + aligned]`、
+///   PKCS7 去填充以及严格图片 magic 命中（不依赖后续 raw 中段与 XOR 尾段字节）。
 pub fn verify_media_key_against_samples(key16: &[u8; 16], sample_headers: &[&[u8]]) -> bool {
     if sample_headers.is_empty() {
         return false;
     }
     if sample_headers.len() == 1 {
-        return decode_dat_bytes(sample_headers[0], Some(key16)).is_ok();
+        let sample = sample_headers[0];
+        if sample.len() < 15 || sample[0..6] != V2_SIGNATURE {
+            return false;
+        }
+        let Ok(aes_size_bytes): Result<[u8; 4], _> = sample[6..10].try_into() else {
+            return false;
+        };
+        let aes_size = u32::from_le_bytes(aes_size_bytes) as usize;
+        let Ok(aligned) = compute_v2_aligned_len(aes_size) else {
+            return false;
+        };
+        if aligned > MAX_SINGLE_SAMPLE_AES_BYTES {
+            return false;
+        }
+        let Some(end) = 15usize.checked_add(aligned) else {
+            return false;
+        };
+        if sample.len() < end {
+            return false;
+        }
+        let Ok(mut aes_plain) = aes128_ecb_decrypt_blocks(&sample[15..end], key16) else {
+            return false;
+        };
+        if pkcs7_unpad(&mut aes_plain).is_err() {
+            return false;
+        }
+        return is_strict_image_header(&aes_plain);
     }
 
     let Ok(cipher) = Aes128::new_from_slice(key16) else {
@@ -298,7 +333,7 @@ pub fn verify_media_key_against_samples(key16: &[u8; 16], sample_headers: &[&[u8
             continue;
         };
         cipher.decrypt_block(aes_block);
-        if is_strict_sample_block_magic(&block) {
+        if is_strict_image_header(&block) {
             passed += 1;
             if passed >= 2 {
                 return true;
@@ -431,18 +466,39 @@ fn is_v2_dat_file(path: &Path) -> bool {
 
 fn load_sample_buffers(sample_paths: &[PathBuf]) -> Vec<Vec<u8>> {
     let single_mode = sample_paths.len() == 1;
-    let max_read = if single_mode { 256 * 1024 } else { 64 };
     let mut out = Vec::new();
     for path in sample_paths.iter().take(6) {
-        let Ok(file) = open_read_shared(path) else {
+        let Ok(mut file) = open_read_shared(path) else {
             continue;
         };
-        let mut buf = Vec::new();
-        if file.take(max_read as u64).read_to_end(&mut buf).is_ok()
-            && buf.len() >= 31
-            && buf[0..6] == V2_SIGNATURE
-        {
+        if single_mode {
+            let mut hdr = [0u8; 15];
+            if file.read_exact(&mut hdr).is_err() || hdr[0..6] != V2_SIGNATURE {
+                continue;
+            }
+            let aes_size = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+            let Ok(aligned) = compute_v2_aligned_len(aes_size) else {
+                continue;
+            };
+            if aligned > MAX_SINGLE_SAMPLE_AES_BYTES {
+                continue;
+            }
+            let mut aes_ct = vec![0u8; aligned];
+            if file.read_exact(&mut aes_ct).is_err() {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(15 + aligned);
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(&aes_ct);
             out.push(buf);
+        } else {
+            let mut buf = Vec::new();
+            if file.take(64).read_to_end(&mut buf).is_ok()
+                && buf.len() >= 31
+                && buf[0..6] == V2_SIGNATURE
+            {
+                out.push(buf);
+            }
         }
     }
     out
@@ -621,7 +677,9 @@ mod windows_impl {
             let run = &buf[start..i];
             if run.len() >= 16 {
                 for w in run.windows(16) {
-                    let cand: [u8; 16] = w.try_into().ok()?;
+                    let Ok(cand) = <[u8; 16]>::try_from(w) else {
+                        continue;
+                    };
                     if tested.insert(cand) && verify_media_key_against_samples(&cand, sample_refs) {
                         return Some(cand);
                     }
@@ -804,5 +862,56 @@ mod tests {
         assert_eq!(samples, vec![target_t]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_large_v2_sample_over_256kib_verifies_via_aes_header_and_pkcs7() {
+        let base = std::env::temp_dir().join(format!(
+            "flashhub-media-large-single-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let key16 = *b"LargeV2Key123456";
+        let wrong_key = *b"WrongV2Key654321";
+        let aes_size = 1024usize;
+        let xor_size = 64usize;
+        let mid_size = 320 * 1024usize;
+        let total_plain_len = aes_size + mid_size + xor_size;
+        let mut plain = vec![0x42u8; total_plain_len];
+        plain[0..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        plain[total_plain_len - 2..].copy_from_slice(&[0xFF, 0xD9]);
+
+        let aes_ct = aes128_ecb_encrypt_pkcs7(&plain[..aes_size], &key16);
+        let mut container = Vec::with_capacity(15 + aes_ct.len() + mid_size + xor_size);
+        container.extend_from_slice(&V2_SIGNATURE);
+        container.extend_from_slice(&(aes_size as u32).to_le_bytes());
+        container.extend_from_slice(&(xor_size as u32).to_le_bytes());
+        container.push(0x00);
+        container.extend_from_slice(&aes_ct);
+        container.extend_from_slice(&plain[aes_size..total_plain_len - xor_size]);
+        for &b in &plain[total_plain_len - xor_size..] {
+            container.push(b ^ 0x4A);
+        }
+        assert!(container.len() > 300 * 1024);
+
+        let sample_path = base.join("large_single.dat");
+        std::fs::write(&sample_path, &container).unwrap();
+
+        let bufs = load_sample_buffers(std::slice::from_ref(&sample_path));
+        assert_eq!(bufs.len(), 1);
+        assert_eq!(bufs[0].len(), 15 + aes_ct.len());
+
+        assert!(verify_media_key_against_samples(&key16, &[&bufs[0]]));
+        assert!(!verify_media_key_against_samples(&wrong_key, &[&bufs[0]]));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v2_aligned_len_checked_rejects_overflow() {
+        assert!(compute_v2_aligned_len(usize::MAX).is_err());
+        assert_eq!(compute_v2_aligned_len(1024).unwrap(), 1040);
     }
 }
