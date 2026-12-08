@@ -82,7 +82,7 @@ async function submitPair() {
   err.value = ''
   try {
     const res = await api.claimPairCode(code, deviceName.value.trim() || undefined)
-    const syncPromise = setToken(res.token)
+    const syncPromise = setToken(res.token, { syncCollector: res.can_collect === true })
     await settleSessionSync(syncPromise)
     router.push('/app/feed')
   } catch (e: any) {
@@ -100,9 +100,11 @@ async function submitToken() {
   }
   busy.value = true
   err.value = ''
-  const syncPromise = setToken(t)
+  void setToken(t, { syncCollector: 'defer' })
   try {
-    await api.status()
+    const st = await api.status()
+    const allowed = st.auth?.can_collect !== false
+    const syncPromise = setToken(t, { syncCollector: allowed })
     await settleSessionSync(syncPromise)
     router.push('/app/feed')
   } catch (e: any) {
@@ -260,6 +262,13 @@ async function submitToken() {
             {{ busy ? '验证中…' : '进入' }}
           </button>
         </form>
+
+        <p
+          v-if="!tauriDesktop"
+          class="mt-3 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3 py-2 text-[11.5px] leading-5 dim"
+        >
+          手机或网页端建议优先使用「配对码登录」（默认仅面板查看，不含采集权限）；主令牌拥有全部管理与采集权限，建议仅在受信任的 Windows 桌面端使用。
+        </p>
 
         <p class="mt-4 text-[11px] leading-5 muted">
           令牌位于服务器 <code class="font-mono">/etc/flashhub/config.toml</code> 的

@@ -18,6 +18,7 @@ import {
   fmtTime,
   getToken,
   setToken,
+  syncDesktopSessionWithServer,
   type ServerUpdateStatus,
 } from './api'
 import {
@@ -28,7 +29,6 @@ import {
   listenDesktopUpdateAvailable,
   openServerSetup,
   sendDesktopNotification,
-  syncSessionToken,
   type DesktopUpdateStatus,
 } from './desktop'
 import {
@@ -263,8 +263,8 @@ function stopImportantPoller(resetState = false) {
 onMounted(() => {
   if (tauriDesktop) {
     window.addEventListener(DESKTOP_NOTIFICATION_CONFIG_EVENT, onNotificationConfigChanged)
-    if (!bare.value && !localOffline && getToken()) {
-      void syncSessionToken(getToken())
+    if (!bare.value && !localOffline && !offlineState.active && getToken()) {
+      void syncDesktopSessionWithServer()
     }
   }
   void initUpdateChecks()
@@ -285,7 +285,7 @@ watch(
     }
     if (!isBare && !isOffline) {
       if (tauriDesktop && !localOffline && getToken()) {
-        void syncSessionToken(getToken())
+        void syncDesktopSessionWithServer()
       }
       void initUpdateChecks()
       startImportantPoller()

@@ -24,6 +24,7 @@ import {
 import {
   api,
   fmtTime,
+  syncDesktopSessionWithServer,
   type BotPolicyConfig,
   type DeviceRow,
   type PairCodeResp,
@@ -432,6 +433,9 @@ async function testPush() {
 
 // ── 设备与配对 ────────────────────────────────────────────────────────────────
 const pairName = ref('')
+const pairCanCollect = ref(false)
+const sessionCanCollect = ref(false)
+const currentDeviceId = ref<string | null>(null)
 const pairBusy = ref(false)
 const pairInfo = ref<PairCodeResp | null>(null)
 const pairDeadlineMs = ref(0)
@@ -445,6 +449,7 @@ const devicesLoading = ref(true)
 const deviceErr = ref('')
 const deviceMsg = ref('')
 const revokingId = ref('')
+const updatingDeviceId = ref('')
 
 const pairRemainingSec = computed(() => {
   if (!pairInfo.value || pairDeadlineMs.value <= 0) return 0
@@ -482,7 +487,8 @@ async function generatePairCode() {
   deviceMsg.value = ''
   pairCopied.value = false
   try {
-    const res = await api.createPairCode(pairName.value.trim() || undefined)
+    const allowCollect = sessionCanCollect.value && pairCanCollect.value
+    const res = await api.createPairCode(pairName.value.trim() || undefined, allowCollect)
     pairInfo.value = res
     const ttlSec = Number.isFinite(res.ttl_sec) && res.ttl_sec > 0 ? res.ttl_sec : 0
     pairDeadlineMs.value = ttlSec > 0 ? Date.now() + ttlSec * 1000 : 0
@@ -525,12 +531,44 @@ async function loadDevices() {
   devicesLoading.value = true
   deviceErr.value = ''
   try {
-    const r = await api.devices()
-    devices.value = r.items || []
+    const [devRes, statusRes] = await Promise.allSettled([api.devices(), api.status()])
+    if (statusRes.status === 'fulfilled') {
+      sessionCanCollect.value = statusRes.value.auth?.can_collect === true
+      currentDeviceId.value = statusRes.value.auth?.device_id ?? null
+      if (!sessionCanCollect.value) {
+        pairCanCollect.value = false
+      }
+    }
+    if (devRes.status === 'fulfilled') {
+      devices.value = devRes.value.items || []
+    } else {
+      throw devRes.reason
+    }
   } catch (e: any) {
     deviceErr.value = e?.message || '加载设备列表失败'
   } finally {
     devicesLoading.value = false
+  }
+}
+
+async function toggleDeviceCollect(d: DeviceRow, nextAllowed: boolean) {
+  if (updatingDeviceId.value || revokingId.value) return
+  updatingDeviceId.value = d.id
+  deviceErr.value = ''
+  deviceMsg.value = ''
+  try {
+    await api.updateDevice(d.id, { can_collect: nextAllowed })
+    deviceMsg.value = nextAllowed
+      ? `已允许设备「${d.name}」作为桌面采集端`
+      : `已关闭设备「${d.name}」的桌面采集权限`
+    await loadDevices()
+    if (currentDeviceId.value && d.id === currentDeviceId.value) {
+      await syncDesktopSessionWithServer()
+    }
+  } catch (e: any) {
+    deviceErr.value = e?.message || '更新设备权限失败'
+  } finally {
+    updatingDeviceId.value = ''
   }
 }
 
@@ -1331,6 +1369,30 @@ onUnmounted(() => {
               {{ pairBusy ? '生成中…' : '生成 6 位配对码' }}
             </button>
           </div>
+          <label
+            class="switch-row"
+            :class="{ 'switch-row-disabled': !sessionCanCollect }"
+          >
+            <span class="min-w-0">
+              <span class="block text-[12.5px] font-medium">
+                允许作为 Windows 桌面采集端
+              </span>
+              <span class="block text-[11.5px] muted">
+                含消息采集与 OneBot 权限；手机 / PWA 网页端请保持关闭
+              </span>
+            </span>
+            <input
+              v-model="pairCanCollect"
+              type="checkbox"
+              role="switch"
+              :disabled="!sessionCanCollect"
+              :aria-checked="pairCanCollect ? 'true' : 'false'"
+              class="fh-switch mt-0.5"
+            />
+          </label>
+          <p v-if="!sessionCanCollect" class="text-[11.5px] muted">
+            当前会话仅限面板访问，只能生成仅面板配对码。
+          </p>
         </div>
 
         <div
@@ -1340,7 +1402,12 @@ onUnmounted(() => {
         >
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div class="min-w-0">
-              <div class="text-[11px] muted">一次性配对码</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-[11px] muted">一次性配对码</span>
+                <span :class="pairInfo.can_collect ? 'badge badge-alt' : 'badge'">
+                  {{ pairInfo.can_collect ? '含桌面采集权限' : '仅面板访问' }}
+                </span>
+              </div>
               <div
                 class="mt-1 font-mono text-2xl font-semibold tracking-[0.28em] tabular-nums sm:text-3xl"
                 :class="{ 'opacity-45 line-through': pairRemainingSec === 0 }"
@@ -1393,6 +1460,9 @@ onUnmounted(() => {
                   <span class="truncate text-[13px] font-medium">{{ d.name }}</span>
                   <span v-if="d.active" class="badge badge-ok">有效</span>
                   <span v-else class="badge badge-danger">已吊销</span>
+                  <span :class="d.can_collect ? 'badge badge-alt' : 'badge'">
+                    {{ d.can_collect ? '桌面采集 + 面板' : '仅面板' }}
+                  </span>
                 </div>
                 <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] muted">
                   <span>创建：{{ fmtTime(d.created_at) }}</span>
@@ -1400,16 +1470,35 @@ onUnmounted(() => {
                   <span v-if="d.revoked_at">吊销：{{ fmtTime(d.revoked_at) }}</span>
                 </div>
               </div>
-              <button
-                v-if="d.active"
-                class="btn btn-danger min-h-[44px] shrink-0"
-                type="button"
-                :disabled="revokingId === d.id"
-                @click="revokeDevice(d)"
-              >
-                <Trash2 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{{ revokingId === d.id ? '吊销中…' : '吊销' }}</span>
-              </button>
+              <div v-if="d.active" class="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  v-if="d.can_collect"
+                  class="btn min-h-[44px] shrink-0"
+                  type="button"
+                  :disabled="updatingDeviceId === d.id || revokingId === d.id"
+                  @click="toggleDeviceCollect(d, false)"
+                >
+                  <span>{{ updatingDeviceId === d.id ? '处理中…' : '关闭采集' }}</span>
+                </button>
+                <button
+                  v-else-if="sessionCanCollect"
+                  class="btn min-h-[44px] shrink-0"
+                  type="button"
+                  :disabled="updatingDeviceId === d.id || revokingId === d.id"
+                  @click="toggleDeviceCollect(d, true)"
+                >
+                  <span>{{ updatingDeviceId === d.id ? '处理中…' : '允许采集' }}</span>
+                </button>
+                <button
+                  class="btn btn-danger min-h-[44px] shrink-0"
+                  type="button"
+                  :disabled="revokingId === d.id || updatingDeviceId === d.id"
+                  @click="revokeDevice(d)"
+                >
+                  <Trash2 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{{ revokingId === d.id ? '吊销中…' : '吊销' }}</span>
+                </button>
+              </div>
             </li>
           </ul>
         </div>

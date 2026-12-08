@@ -4,14 +4,74 @@ import { markOnline, saveImportantCache, savePushesCache } from './offline'
 const TOKEN_KEY = 'flashhub.token'
 export const UNAUTHORIZED_EVENT = 'flashhub:unauthorized'
 
+let sessionCollectorAllowed: boolean | null = null
+let lastSyncedDesktopToken: string | null | undefined = undefined
+let lastSyncedDesktopPromise: Promise<void> = Promise.resolve()
+
+function syncDesktopTokenDedup(nextToken: string | null): Promise<void> {
+  const normalized = nextToken && nextToken.trim() ? nextToken.trim() : null
+  if (lastSyncedDesktopToken === normalized) {
+    return lastSyncedDesktopPromise
+  }
+  lastSyncedDesktopToken = normalized
+  const p = syncSessionToken(normalized).then(() => undefined)
+  lastSyncedDesktopPromise = p
+  return p
+}
+
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''
 }
 
-export function setToken(t: string): Promise<void> {
-  if (t) localStorage.setItem(TOKEN_KEY, t)
-  else localStorage.removeItem(TOKEN_KEY)
-  return syncSessionToken(t ? t : null).then(() => undefined)
+export function getSessionCollectorAllowed(): boolean | null {
+  return sessionCollectorAllowed
+}
+
+export function setToken(
+  t: string,
+  opts?: { syncCollector?: boolean | 'defer' },
+): Promise<void> {
+  if (!t) {
+    localStorage.removeItem(TOKEN_KEY)
+    sessionCollectorAllowed = null
+    return syncDesktopTokenDedup(null)
+  }
+  localStorage.setItem(TOKEN_KEY, t)
+  if (opts?.syncCollector === 'defer') {
+    return Promise.resolve()
+  }
+  if (opts?.syncCollector === false) {
+    sessionCollectorAllowed = false
+    return syncDesktopTokenDedup(null)
+  }
+  if (opts?.syncCollector === true) {
+    sessionCollectorAllowed = true
+    return syncDesktopTokenDedup(t)
+  }
+  return syncDesktopTokenDedup(t)
+}
+
+export function syncDesktopSessionFromStatus(auth?: StatusAuthInfo): Promise<void> {
+  if (typeof auth?.can_collect !== 'boolean') {
+    return Promise.resolve()
+  }
+  sessionCollectorAllowed = auth.can_collect
+  const currentToken = getToken()
+  return syncDesktopTokenDedup(auth.can_collect && currentToken ? currentToken : null)
+}
+
+export async function syncDesktopSessionWithServer(): Promise<boolean | null> {
+  if (!getToken()) {
+    sessionCollectorAllowed = null
+    await syncDesktopTokenDedup(null)
+    return null
+  }
+  try {
+    await api.status()
+    return sessionCollectorAllowed
+  } catch {
+    return sessionCollectorAllowed
+  }
 }
 
 export class ApiError extends Error {
@@ -49,7 +109,7 @@ async function req<T = any>(path: string, init: RequestInit = {}): Promise<T> {
     },
   })
   if (res.status === 401) {
-    setToken('')
+    void setToken('')
     if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT))
     }
@@ -91,6 +151,12 @@ export interface OneBotOnlineInstance {
   connected_at: number
 }
 
+export interface StatusAuthInfo {
+  kind: 'master' | 'device'
+  device_id?: string | null
+  can_collect: boolean
+}
+
 export interface StatusResp {
   ok: boolean
   version: string
@@ -98,6 +164,7 @@ export interface StatusResp {
   important: number
   pending_push: number
   pending_sources: number
+  auth?: StatusAuthInfo
   filter?: { passed: number; rejected: number }
   aggregate?: { pending_windows: number; batches: number }
   llm?: { enabled: boolean; judged: number; important: number; failed: number }
@@ -290,6 +357,7 @@ export interface PairCodeResp {
   code: string
   expires_at: number
   ttl_sec: number
+  can_collect?: boolean
 }
 
 export interface ClaimPairResp {
@@ -298,6 +366,7 @@ export interface ClaimPairResp {
   name: string
   token: string
   created_at: number
+  can_collect?: boolean
 }
 
 export interface DeviceRow {
@@ -307,6 +376,7 @@ export interface DeviceRow {
   last_seen_at: number | null
   revoked_at: number | null
   active: boolean
+  can_collect?: boolean
 }
 
 export type UpdateMode = 'manual' | 'auto'
@@ -336,19 +406,37 @@ export interface ServerUpdateStatus {
 }
 
 export const api = {
-  status: () => req<StatusResp>('/api/status'),
-  collectors: () => req<{ ok: boolean; items: CollectorRow[] }>('/api/collectors'),
-  createPairCode: (name?: string) =>
-    req<PairCodeResp>('/api/pair/code', {
-      method: 'POST',
-      body: JSON.stringify(name?.trim() ? { name: name.trim() } : {}),
+  status: () =>
+    req<StatusResp>('/api/status').then((res) => {
+      if (typeof res.auth?.can_collect === 'boolean') {
+        void syncDesktopSessionFromStatus(res.auth)
+      }
+      return res
     }),
+  collectors: () => req<{ ok: boolean; items: CollectorRow[] }>('/api/collectors'),
+  createPairCode: (name?: string, canCollect?: boolean) => {
+    const body: { name?: string; can_collect?: boolean } = {}
+    if (name?.trim()) body.name = name.trim()
+    if (canCollect !== undefined) body.can_collect = Boolean(canCollect)
+    return req<PairCodeResp>('/api/pair/code', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
   claimPairCode: (code: string, name?: string) =>
     reqPublic<ClaimPairResp>('/api/pair/claim', {
       method: 'POST',
       body: JSON.stringify(name?.trim() ? { code, name: name.trim() } : { code }),
     }),
   devices: () => req<{ items: DeviceRow[] }>('/api/devices'),
+  updateDevice: (id: string, body: { can_collect: boolean }) =>
+    req<{ ok: boolean; id: string; can_collect: boolean }>(
+      `/api/devices/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ can_collect: Boolean(body.can_collect) }),
+      },
+    ),
   revokeDevice: (id: string) =>
     req<{ revoked: boolean }>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   sources: (status = '') => req<{ items: SourceRow[] }>(`/api/sources${status ? `?status=${status}` : ''}`),

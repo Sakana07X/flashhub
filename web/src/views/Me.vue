@@ -293,7 +293,7 @@ async function onOpenRelease() {
 }
 
 function logout() {
-  setToken('')
+  void setToken('')
   void clearOfflineCache()
   router.push('/login')
 }

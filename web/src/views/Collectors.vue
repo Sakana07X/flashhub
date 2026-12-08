@@ -26,7 +26,7 @@ import {
   Wifi,
   X,
 } from 'lucide-vue-next'
-import { fmtTime, getToken } from '../api'
+import { fmtTime, getSessionCollectorAllowed, getToken, syncDesktopSessionWithServer } from '../api'
 import {
   captureWechatMediaKey,
   deleteOneBotInstance,
@@ -44,7 +44,6 @@ import {
   startWechatCollector,
   stopOneBotInstance,
   stopWechatCollector,
-  syncSessionToken,
   type DesktopCollectorsStatus,
   type DesktopPublicConfig,
   type OneBotInstanceInput,
@@ -58,9 +57,12 @@ import {
   type WechatConfigInput,
   type WechatPublicConfig,
 } from '../desktop'
+import { offlineState } from '../offline'
 
 const router = useRouter()
 const tauriDesktop = isTauriEnv()
+const hasToken = computed(() => Boolean(getToken()))
+const sessionCanCollect = ref<boolean | null>(getSessionCollectorAllowed())
 
 const desktopConfig = ref<DesktopPublicConfig | null>(null)
 const status = ref<DesktopCollectorsStatus | null>(null)
@@ -87,7 +89,6 @@ let pollTimer: number | null = null
 let pollInFlight = false
 let syncSeq = 0
 let loadInFlightCount = 0
-let disposed = false
 
 const msg = ref('')
 const err = ref('')
@@ -545,10 +546,28 @@ async function loadAll() {
   loading.value = true
   err.value = ''
   try {
-    const [cfg, st] = await Promise.all([getDesktopConfig(), getCollectorsStatus()])
+    const serverSyncPromise =
+      !offlineState.active && getToken()
+        ? syncDesktopSessionWithServer()
+        : Promise.resolve(sessionCanCollect.value)
+    const [cfg, st, allowed] = await Promise.all([
+      getDesktopConfig(),
+      getCollectorsStatus(),
+      serverSyncPromise,
+    ])
     if (reqSeq !== syncSeq) return
+    sessionCanCollect.value = allowed
     if (cfg) applyPublicConfig(cfg)
     if (st) status.value = st
+    if (
+      (allowed === true && st && !st.has_session_token) ||
+      (allowed === false && st && st.has_session_token)
+    ) {
+      const refreshed = await getCollectorsStatus()
+      if (refreshed && reqSeq === syncSeq) {
+        status.value = refreshed
+      }
+    }
   } catch (e: unknown) {
     if (reqSeq === syncSeq) {
       err.value = formatDesktopError(e, '读取采集中心状态失败')
@@ -1081,15 +1100,8 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
   window.addEventListener('keydown', onKeydown)
-  if (tauriDesktop) {
-    const token = getToken()
-    if (token) {
-      await syncSessionToken(token)
-    }
-  }
-  if (disposed) return
   void loadAll()
   if (tauriDesktop) {
     document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1100,7 +1112,6 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  disposed = true
   clearManualKeyState()
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -1183,6 +1194,45 @@ onUnmounted(() => {
       >
         {{ msg }}
       </p>
+
+      <!-- 仅面板配对设备无采集权限提示 -->
+      <section
+        v-if="tauriDesktop && hasToken && sessionCanCollect === false"
+        role="status"
+        aria-live="polite"
+        class="glass space-y-2.5 border px-4 py-3.5"
+        style="border-color: var(--warn-line); background: var(--warn-bg)"
+      >
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0 flex-1 space-y-1">
+            <h2 class="text-[13.5px] font-semibold" style="color: var(--warn)">
+              当前配对设备仅限面板访问（未授权桌面采集）
+            </h2>
+            <p class="text-[12px] leading-5 dim">
+              为防止手机 / 网页端获得消息采集权限，新配对设备默认不含采集授权。请用主令牌或已授权桌面端在「设置 → 设备与外观」中为本设备开启「允许采集」后点此刷新，或改用主令牌重新登录（也可在下方高级配置中填写独立采集令牌）。
+            </p>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <RouterLink to="/admin/settings?tab=devices" class="btn min-h-[40px] shrink-0">
+              <span>去设备设置</span>
+              <ArrowUpRight class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            </RouterLink>
+            <button
+              type="button"
+              class="btn btn-primary min-h-[40px] shrink-0"
+              :disabled="loading"
+              @click="loadAll"
+            >
+              <RefreshCw
+                class="h-3.5 w-3.5 shrink-0"
+                :class="{ 'animate-spin': loading }"
+                aria-hidden="true"
+              />
+              <span>重新检查权限</span>
+            </button>
+          </div>
+        </div>
+      </section>
 
       <!-- 总览条 -->
       <section class="glass flex flex-wrap items-center justify-between gap-3 px-4 py-3">
