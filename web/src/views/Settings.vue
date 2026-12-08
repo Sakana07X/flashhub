@@ -90,8 +90,8 @@ const botPrefixTouched = ref(false)
 const botPrefixError = computed(() => {
   const raw = botForm.value.command_prefix
   if (!raw) return '命令前缀不能为空，请输入 1–4 个非空白字符（如 / 或 !）'
+  if (/\s/.test(raw)) return '命令前缀不能包含空白字符'
   if (CONTROL_CHAR_RE.test(raw)) return '命令前缀不能包含控制字符'
-  if (/\s/.test(raw)) return '命令前缀不能包含空格或换行符'
   const len = Array.from(raw).length
   if (len < 1 || len > 4) return '命令前缀长度须为 1–4 个字符'
   return ''

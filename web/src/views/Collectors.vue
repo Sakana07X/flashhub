@@ -358,6 +358,19 @@ async function loadAll() {
   }
 }
 
+function isValidIpv4Loopback(ip: string): boolean {
+  const m = ip.match(/^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!m) return false
+  return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255
+}
+
+function isLoopbackHost(host: string): boolean {
+  if (host === 'localhost' || host === '[::1]') return true
+  if (isValidIpv4Loopback(host)) return true
+  const mapped = host.match(/^\[::ffff:(127\.\d{1,3}\.\d{1,3}\.\d{1,3})\]$/)
+  return Boolean(mapped && isValidIpv4Loopback(mapped[1]))
+}
+
 function validateForm(): string {
   const id = form.value.id.trim()
   const name = form.value.name.trim()
@@ -371,14 +384,17 @@ function validateForm(): string {
   }
   if (form.value.transport === 'reverse_ws') {
     const listen = form.value.listen.trim()
+    if (!listen.startsWith('[') && (listen.match(/:/g)?.length ?? 0) > 1) {
+      return 'IPv6 地址请用方括号包裹，例如 [::1]:6198'
+    }
     const hostPortMatch = listen.match(/^(\[[^\]]+\]|[^:\s]+):(\d{1,5})$/)
     if (!hostPortMatch) {
       return '反向 WS 模式下请填写有效的本机监听地址（如 127.0.0.1:6198）'
     }
     const host = hostPortMatch[1].toLowerCase()
     const port = Number(hostPortMatch[2])
-    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
-      return '反向 WS 监听地址仅允许本机回环地址（127.0.0.1、localhost 或 [::1]），禁止监听 0.0.0.0 等外部地址'
+    if (!isLoopbackHost(host)) {
+      return '反向 WS 监听地址仅允许本机回环地址（127.0.0.0/8、localhost、[::1] 或 [::ffff:127.x.y.z]），禁止监听 0.0.0.0 等外部地址'
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return '监听端口须在 1–65535 之间'
@@ -1327,6 +1343,7 @@ onUnmounted(() => {
               v-if="deleteConfirmId === item.runtime.id"
               role="group"
               aria-label="确认删除实例"
+              aria-live="polite"
               class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5"
               style="border-color: var(--danger-line); background: var(--danger-bg)"
             >
