@@ -2,7 +2,7 @@
 
 版本 0.2.5 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-08（采集接口与 OneBot WS 双轨鉴权）。
+最后同步：2026-12-08（设备令牌采集最小权限隔离 `can_collect` 与 `403 COLLECTOR_FORBIDDEN`）。
 
 ---
 
@@ -23,11 +23,14 @@
 
 `panel-token` 来自 `/etc/flashhub/config.toml` 的 `server.token`（文件 640 root:flashhub）；已配对设备通过 `POST /api/pair/claim` 获取形如 `fh_dev_<64位十六进制>` 的设备令牌，两者均可通过 `api::require_token` 鉴权（主令牌持续向下兼容，不会因启用设备管理而失效）。
 
-`api::require_collector` 与 `/onebot/{id}` 支持**双轨鉴权**：
-1. **已登录会话 Bearer 鉴权**：当请求携带 `Authorization: Bearer <token>` 时，校验主令牌或未吊销设备令牌——校验通过即放行（**即使服务端未配置 `ingest.collector_token_file` 也放行**）；校验失败返回 `401 UNAUTHORIZED`（`{"ok":false,"error":{"code":"UNAUTHORIZED","message":"采集鉴权令牌无效"}}`）；
+`api::require_collector` 与 `/onebot/{id}` 支持**双轨鉴权**（设备令牌强制最小权限，默认关闭采集）：
+1. **已登录会话 Bearer 鉴权**：当请求携带 `Authorization: Bearer <token>` 时，校验主令牌或未吊销设备令牌：
+   - 主令牌与显式授予 `can_collect = true` 的已配对设备令牌直接放行（**即使服务端未配置 `ingest.collector_token_file` 也放行**）；
+   - `can_collect = false` 的普通面板设备令牌（如手机 Web / PWA 配对所得）**fail-closed 拒绝为 `403 FORBIDDEN`**（`code: "COLLECTOR_FORBIDDEN"`，绝不降级回退去试 `x-collector-token`）；
+   - 令牌无效或已吊销返回 `401 UNAUTHORIZED`（`{"ok":false,"error":{"code":"UNAUTHORIZED","message":"采集鉴权令牌无效"}}`）；
 2. **独立采集令牌**：未携带 `Authorization: Bearer` 时，校验 `x-collector-token`（常量时间比对 `ingest.collector_token_file`）；若服务端未配置采集令牌则返回 `503 SERVICE_UNAVAILABLE`（`code: "COLLECTOR_DISABLED"`），否则缺失或不匹配返回 `401 UNAUTHORIZED`。
 
-> 优先级与安全提示：`Authorization: Bearer` 与 `X-Collector-Token` 同时存在时以 `Bearer` 为准。已配对设备令牌同样具备采集上报与 OneBot WS 接入权限，设备遗失或不再使用时请在管理后台及时吊销。独立的 `collector-token` 仅可用于采集端上报与 OneBot WS 接入，拿 `collector-token` 调用面板读写接口（`require_token`）仍会被拒。
+> 优先级与安全提示：`Authorization: Bearer` 与 `X-Collector-Token` 同时存在时以 `Bearer` 为准。仅主令牌或显式授权 `can_collect = true` 的桌面端设备令牌具备采集上报与 OneBot WS 接入权限；手机/Web 默认配对出的设备仅限面板访问，设备遗失或不再使用时请在管理后台及时吊销。独立的 `collector-token` 仅可用于采集端上报与 OneBot WS 接入，拿 `collector-token` 调用面板读写接口（`require_token`）仍会被拒。
 
 ### 0.2 响应形状（写前端必须注意）
 
@@ -48,6 +51,7 @@
 | code | HTTP | 含义 |
 |---|---|---|
 | `UNAUTHORIZED` | 401 | 未带 token、token 错误、设备令牌已吊销或不匹配该接口的 token 类型 |
+| `COLLECTOR_FORBIDDEN` | 403 | 设备令牌未授权桌面采集权限（`can_collect = false`）或试图自签/自授采集权限 |
 | `VALIDATION` | 400 | 字段校验失败或请求体 JSON 非法（含 `POST /api/pair/claim`），`message` 是可展示的中文原因 |
 | `INVALID_CODE` | 400 | 配对码格式非法、不存在、已使用或已过期 |
 | `UNSUPPORTED` | 400 | 当前运行环境未安装更新助手，不支持在线应用更新 |
@@ -84,9 +88,10 @@
 
 响应：
 
-    200 {"ok":true,"id":"dev_0123456789abcdef","name":"My Phone","token":"fh_dev_<64位十六进制>","created_at":1764899999000}
+    200 {"ok":true,"id":"dev_0123456789abcdef","name":"My Phone","token":"fh_dev_<64位十六进制>","created_at":1764899999000,"can_collect":false}
 
 - `token` 为 `fh_dev_` 前缀加 32 字节（64 字符）小写十六进制随机令牌，**明文仅此一次返回**；服务端数据库只存 SHA-256 hex 哈希（`token_hash`）
+- `can_collect` 继承自配对码创建时的服务端授权（认领请求即使夹带该字段也会被服务端忽略）
 - 配对码为单次消费，事务内原子核销并立即失效
 
 错误响应：
@@ -107,15 +112,15 @@
     ws://127.0.0.1:6199/onebot/big         静态兼容大号（硬锁定 receive_only）
     ws://127.0.0.1:6199/onebot/<id>        通用动态实例（默认 receive_only）
 
-- 鉴权（静态账号与动态实例权限边界，支持双轨鉴权）：
-  - 静态 `small` / `big`：若在 `config.toml` 配置了 `access_token`，支持以下任一凭据（否则返回 `401 UNAUTHORIZED`）：
+- 鉴权（静态账号与动态实例权限边界，支持双轨鉴权与最小权限）：
+  - 静态 `small` / `big`：若在 `config.toml` 配置了 `access_token`，支持以下任一凭据（未带有效凭据返回 `401 UNAUTHORIZED`）：
     - `Authorization: Bearer <access_token>` 或 `?access_token=<access_token>`（匹配该账号的 `onebot.{small,big}.access_token`）；
-    - `x-collector-token: <collector-token>`（匹配 `ingest.collector_token_file`）；
-    - `Authorization: Bearer <panel-or-device-token>`（匹配主令牌或未吊销的已配对设备令牌；仅接受请求头，不接受 URL 查询参数）；
-    - 若未配置 `access_token`，默认仅面向本机回环监听（`onebot.ws_bind`），**建议生产环境为静态账号显式配置 `access_token`**；
-  - 动态实例（非 `small` / `big`）：支持以下任一凭据（否则返回 `401 UNAUTHORIZED`）：
+    - `x-collector-token: <collector-token>`（匹配 `ingest.collector_token_file`，仅在未携带 `Authorization: Bearer` 时生效）；
+    - `Authorization: Bearer <panel-or-collector-device-token>`（匹配主令牌或未吊销且 `can_collect = true` 的已配对设备令牌；仅接受请求头，不接受 URL 查询参数；若为 `can_collect = false` 的设备令牌则返回 `403 COLLECTOR_FORBIDDEN`）；
+    - 若未配置 `access_token`，默认仅面向本机回环监听（`onebot.ws_bind`），但若显式携带 `Authorization: Bearer <token>` 仍会执行同口径校验（`can_collect = false` 拒绝为 `403`）；**建议生产环境为静态账号显式配置 `access_token`**；
+  - 动态实例（非 `small` / `big`）：支持以下任一凭据（未带有效凭据返回 `401 UNAUTHORIZED`）：
     - `x-collector-token: <collector-token>` 或 `Authorization: Bearer <collector-token>`（匹配服务端 `ingest.collector_token_file`）；
-    - `Authorization: Bearer <panel-or-device-token>`（匹配主令牌或未吊销的已配对设备令牌；**即使服务端未配置 `collector_token` 也可直连**）；
+    - `Authorization: Bearer <panel-or-collector-device-token>`（匹配主令牌或未吊销且 `can_collect = true` 的已配对设备令牌；**即使服务端未配置 `collector_token` 也可直连**；`can_collect = false` 设备令牌一律返回 `403 COLLECTOR_FORBIDDEN`）；
     - 动态实例默认安全模式为 `receive_only`，仅当显式声明可发送模式且通过鉴权后才可激活发送/推送能力；
   - **只读硬锁定独立于鉴权方式**：`big` 及 `readonly` / `receive_only` 账号即便使用主令牌连入也同样锁定 `receive_only`，绝不提权发送；
 - 连接参数（请求头优先，查询参数 `?mode=&push=&bot=&relay_ingested=` 回退）：
@@ -178,7 +183,7 @@
 
     400 {"ok":false,"error":{"code":"VALIDATION","message":"..."}}
 
-鉴权失败返回 `401 UNAUTHORIZED`；未携带 `Authorization: Bearer` 且服务端未配置 `ingest.collector_token_file` 时返回 `503 COLLECTOR_DISABLED`。
+鉴权失败返回 `401 UNAUTHORIZED`；携带无采集权限的设备令牌（`can_collect = false`）返回 `403 COLLECTOR_FORBIDDEN`（即使同时携带有效 `x-collector-token` 亦拒绝）；未携带 `Authorization: Bearer` 且服务端未配置 `ingest.collector_token_file` 时返回 `503 COLLECTOR_DISABLED`。
 
 ### 2.3 POST /api/collector/heartbeat（采集端心跳）
 
@@ -208,7 +213,7 @@
 
     200 {"ok":true,"name":"win-wechat-01","last_seen":1764899999000}
 
-校验失败或非法 JSON 返回 `400 VALIDATION`。鉴权语义与 `POST /api/ingest` 相同：令牌无效返回 `401 UNAUTHORIZED`；未携带 `Authorization: Bearer` 且未配置 `ingest.collector_token_file` 时返回 `503 COLLECTOR_DISABLED`。
+校验失败或非法 JSON 返回 `400 VALIDATION`。鉴权语义与 `POST /api/ingest` 相同：令牌无效返回 `401 UNAUTHORIZED`；无采集权限设备令牌返回 `403 COLLECTOR_FORBIDDEN`；未携带 `Authorization: Bearer` 且未配置 `ingest.collector_token_file` 时返回 `503 COLLECTOR_DISABLED`。
 
 ---
 
@@ -218,7 +223,9 @@
 
 ### GET /api/status
 
-    200 {"ok":true,"version":"0.1.0","messages":0,"important":0,"pending_push":0,
+    200 {"ok":true,"version":"0.2.5",
+         "auth":{"kind":"master","device_id":null,"can_collect":true},
+         "messages":0,"important":0,"pending_push":0,
          "pending_sources":0,"rules":0,
          "filter":{"passed":0,"rejected":0},
          "aggregate":{"pending_windows":0,"batches":0},
@@ -229,7 +236,7 @@
          ]},
          "collectors":[]}
 
-`onebot.small` / `onebot.big` 取值 `online` / `offline`；`onebot.instances` 实时列出全部在线 OneBot v11 实例快照（含 `id`、`mode`、`connected`、`self_id`、`can_send`、`use_for_push`、`bot_enabled`、`connected_at`）；`collectors` 与 `GET /api/collectors` 返回格式一致。
+`auth` 反映当前调用方凭证的权限上下文：`kind` 为 `"master"` 或 `"device"`，`device_id` 在设备令牌访问时为 `"dev_..."`（主令牌为 `null`），`can_collect` 表示是否具备桌面采集与 OneBot WS 接入权限；`onebot.small` / `onebot.big` 取值 `online` / `offline`；`onebot.instances` 实时列出全部在线 OneBot v11 实例快照（含 `id`、`mode`、`connected`、`self_id`、`can_send`、`use_for_push`、`bot_enabled`、`connected_at`）；`collectors` 与 `GET /api/collectors` 返回格式一致。
 
 ### GET /api/sources
 
@@ -449,19 +456,21 @@
 
 ### 配对码与设备管理
 
-全部需要 `Authorization: Bearer <panel-or-device-token>`（主令牌与已配对设备令牌均可调用；未认证或令牌已吊销返回 `401 UNAUTHORIZED`）。设备令牌与主令牌在面板 API 权限等同，适合单主人多端自用场景。
+全部需要 `Authorization: Bearer <panel-or-device-token>`（主令牌与已配对设备令牌均可调用；未认证或令牌已吊销返回 `401 UNAUTHORIZED`）。所有设备令牌均可访问面板 API，但仅显式授予 `can_collect = true` 的设备令牌才可调用采集接口与接入 OneBot WS。
 
 #### POST /api/pair/code
 
 生成一次性 6 位数字配对码（默认有效期 5 分钟，每次调用会清理过期未使用的旧配对码）。
 
-请求体可选（可不传请求体、传 `{}` 或指定默认设备名）：
+请求体可选（可不传请求体、传 `{}` 或指定默认设备名与是否授权采集）：
 
-    {"name":"iPad"}
+    {"name":"iPad","can_collect":false}
+
+- `can_collect`：可选布尔值，默认 `false`（普通面板/手机设备仅限面板访问）；若请求方自身不具备采集权限（`can_collect = false` 的设备令牌）却请求 `"can_collect": true`，服务端返回 `403 COLLECTOR_FORBIDDEN`，防止自签提权
 
 响应：
 
-    200 {"ok":true,"code":"123456","expires_at":1764900299000,"ttl_sec":300}
+    200 {"ok":true,"code":"123456","expires_at":1764900299000,"ttl_sec":300,"can_collect":false}
 
 - `code` 明文仅此一次返回，服务端数据库只存 SHA-256 hex 哈希（`code_hash`）
 - 若请求体传入非空非法 JSON，返回 `400 VALIDATION`
@@ -470,9 +479,21 @@
 
 按 `created_at` 倒序返回已配对设备列表（绝不返回 `token_hash`）。
 
-    200 {"ok":true,"items":[{"id":"dev_0123456789abcdef","name":"iPad","created_at":1764899999000,"last_seen_at":1764900010000,"revoked_at":null,"active":true}]}
+    200 {"ok":true,"items":[{"id":"dev_0123456789abcdef","name":"iPad","created_at":1764899999000,"last_seen_at":1764900010000,"revoked_at":null,"active":true,"can_collect":false}]}
 
 `last_seen_at` 由设备令牌鉴权触发刷新，按 60 秒节流：60 秒内的重复请求不再写库，因此该字段实际精度为分钟级。格式不符（不是 `fh_dev_` 前缀加 64 个十六进制字符）的 Bearer 令牌一律按无效处理，不触库。
+
+#### PATCH /api/devices/{id}
+
+更新指定设备的桌面采集权限（`can_collect`）。
+
+请求：
+
+    {"can_collect":true}
+
+- 仅主令牌或已授权采集设备（`can_collect = true`）可将设备 `can_collect` 设为 `true`，否则返回 `403 COLLECTOR_FORBIDDEN`；任何有效会话均可将设备降权为 `"can_collect": false`
+- 响应：`200 {"ok":true,"id":"dev_0123456789abcdef","can_collect":true}`
+- 非法 JSON 返回 `400 VALIDATION`；设备不存在返回 `404 NOT_FOUND`；已吊销设备返回 `400 VALIDATION`（`"已吊销设备无法修改权限"`）
 
 #### DELETE /api/devices/{id}
 
@@ -556,6 +577,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-08 | 设备令牌引入 `can_collect` 最小权限隔离（默认 `false`）：`GET /api/status` 返回 `auth` 上下文、`POST /api/pair/code` 支持授权 `can_collect` 并防提权、新增 `PATCH /api/devices/{id}`、采集接口与 OneBot WS 对无权限设备 fail-closed 返回 `403 COLLECTOR_FORBIDDEN` |
 | 2026-12-08 | 采集接口（`POST /api/ingest`、`POST /api/collector/heartbeat`）与 OneBot WS `/onebot/{id}` 支持双轨鉴权：同时接受 `Authorization: Bearer <panel-or-device-token>` 与独立 `x-collector-token`，明确 `401 UNAUTHORIZED` 与 `503 COLLECTOR_DISABLED` 语义 |
 | 2026-12-08 | 升级 `/onebot/{id}` 通用多实例 WS 接入（`AccountMode` 三重收发模式、`big`/`readonly` 硬锁定、`x-onebot-*` 控制头、动态实例 `collector-token` 鉴权）、`GET /api/status` 返回实时 `onebot.instances[]`、`GET/PUT /api/settings` 新增 9 项 `bot.*` 策略热开关 |
 | 2026-12-08 | 新增服务端在线更新接口（`GET /api/update/status`、`PUT /api/update/config`、`POST /api/update/check`、`POST /api/update/apply`） |

@@ -42,6 +42,7 @@ pub struct CreatedPairCode {
     pub code: String,
     pub expires_at: i64,
     pub ttl_sec: i64,
+    pub can_collect: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +51,7 @@ pub struct ClaimedDevice {
     pub name: String,
     pub token: String,
     pub created_at: i64,
+    pub can_collect: bool,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -60,6 +62,20 @@ pub struct DeviceRow {
     pub last_seen_at: Option<i64>,
     pub revoked_at: Option<i64>,
     pub active: bool,
+    pub can_collect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedDevice {
+    pub id: String,
+    pub can_collect: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetDeviceScopeOutcome {
+    Updated,
+    NotFound,
+    Revoked,
 }
 
 /// 计算原始密钥/配对码的 SHA-256 小写十六进制摘要。
@@ -140,11 +156,13 @@ pub async fn create_pair_code(
     pool: &SqlitePool,
     default_name: Option<&str>,
     ttl_ms: i64,
+    can_collect: bool,
 ) -> Result<CreatedPairCode, DeviceError> {
     let now = now_ms();
     let expires_at = now.saturating_add(ttl_ms);
     let ttl_sec = ttl_ms.max(0) / 1000;
     let name = default_name.map(clean_device_name).unwrap_or_default();
+    let can_collect_flag: i64 = i64::from(can_collect);
 
     sqlx::query("DELETE FROM pair_codes WHERE used_at IS NULL AND expires_at <= ?1")
         .bind(now)
@@ -155,13 +173,14 @@ pub async fn create_pair_code(
         let code = generate_code();
         let code_hash = hash_secret(&code);
         let res = sqlx::query(
-            "INSERT INTO pair_codes (code_hash, name, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO pair_codes (code_hash, name, created_at, expires_at, can_collect)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(&code_hash)
         .bind(&name)
         .bind(now)
         .bind(expires_at)
+        .bind(can_collect_flag)
         .execute(pool)
         .await;
 
@@ -171,6 +190,7 @@ pub async fn create_pair_code(
                     code,
                     expires_at,
                     ttl_sec,
+                    can_collect,
                 });
             }
             Err(e) if is_unique_violation(&e) && attempt + 1 < MAX_CODE_GEN_ATTEMPTS => continue,
@@ -213,11 +233,12 @@ pub async fn claim_pair_code(
         return Err(DeviceError::InvalidOrExpiredCode);
     }
 
-    let preset_name: String =
-        sqlx::query_scalar("SELECT name FROM pair_codes WHERE code_hash = ?1")
+    let (preset_name, can_collect_flag): (String, i64) =
+        sqlx::query_as("SELECT name, can_collect FROM pair_codes WHERE code_hash = ?1")
             .bind(&code_hash)
             .fetch_one(&mut *tx)
             .await?;
+    let can_collect = can_collect_flag != 0;
 
     let req_name = device_name.map(clean_device_name).unwrap_or_default();
     let fallback_name = clean_device_name(&preset_name);
@@ -234,13 +255,14 @@ pub async fn claim_pair_code(
     let token_hash = hash_secret(&token);
 
     sqlx::query(
-        "INSERT INTO devices (id, name, token_hash, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?4)",
+        "INSERT INTO devices (id, name, token_hash, created_at, last_seen_at, can_collect)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
     )
     .bind(&id)
     .bind(&final_name)
     .bind(&token_hash)
     .bind(now)
+    .bind(can_collect_flag)
     .execute(&mut *tx)
     .await?;
 
@@ -251,31 +273,32 @@ pub async fn claim_pair_code(
         name: final_name,
         token,
         created_at: now,
+        can_collect,
     })
 }
 
-/// 校验设备令牌；有效则按 60 秒节流刷新 `last_seen_at` 并返回设备 ID。
+/// 校验设备令牌；有效则按 60 秒节流刷新 `last_seen_at` 并返回设备信息（含 `can_collect` 权限）。
 ///
 /// 格式不符的令牌直接返回 `Ok(None)`，不触库；已吊销设备同样视为无效。
-pub async fn authenticate_device(
+pub async fn authenticate_device_info(
     pool: &SqlitePool,
     token: &str,
-) -> Result<Option<String>, DeviceError> {
+) -> Result<Option<AuthenticatedDevice>, DeviceError> {
     if !is_device_token_format(token) {
         return Ok(None);
     }
     let token_hash = hash_secret(token);
     let now = now_ms();
 
-    let found: Option<(String, Option<i64>)> = sqlx::query_as(
-        "SELECT id, last_seen_at FROM devices
+    let found: Option<(String, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT id, last_seen_at, can_collect FROM devices
          WHERE token_hash = ?1 AND revoked_at IS NULL",
     )
     .bind(&token_hash)
     .fetch_optional(pool)
     .await?;
 
-    let Some((id, last_seen_at)) = found else {
+    let Some((id, last_seen_at, can_collect_flag)) = found else {
         return Ok(None);
     };
 
@@ -287,13 +310,58 @@ pub async fn authenticate_device(
             .await?;
     }
 
-    Ok(Some(id))
+    Ok(Some(AuthenticatedDevice {
+        id,
+        can_collect: can_collect_flag != 0,
+    }))
+}
+
+/// 校验设备令牌；有效则返回设备 ID（兼容仅需识别身份的调用方）。
+pub async fn authenticate_device(
+    pool: &SqlitePool,
+    token: &str,
+) -> Result<Option<String>, DeviceError> {
+    Ok(authenticate_device_info(pool, token).await?.map(|d| d.id))
+}
+
+/// 修改未吊销设备的采集权限；区分不存在与已吊销状态。
+pub async fn set_device_can_collect(
+    pool: &SqlitePool,
+    id: &str,
+    can_collect: bool,
+) -> Result<SetDeviceScopeOutcome, DeviceError> {
+    let flag: i64 = i64::from(can_collect);
+    let res = sqlx::query(
+        "UPDATE devices
+         SET can_collect = ?1
+         WHERE id = ?2 AND revoked_at IS NULL",
+    )
+    .bind(flag)
+    .bind(id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() > 0 {
+        return Ok(SetDeviceScopeOutcome::Updated);
+    }
+
+    let exists: Option<(Option<i64>,)> =
+        sqlx::query_as("SELECT revoked_at FROM devices WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    match exists {
+        None => Ok(SetDeviceScopeOutcome::NotFound),
+        Some(_) => Ok(SetDeviceScopeOutcome::Revoked),
+    }
 }
 
 /// 按创建时间倒序返回设备列表（不含 `token_hash`）。
 pub async fn list_devices(pool: &SqlitePool) -> Result<Vec<DeviceRow>, DeviceError> {
     let rows = sqlx::query_as::<_, DeviceRow>(
-        "SELECT id, name, created_at, last_seen_at, revoked_at, (revoked_at IS NULL) AS active
+        "SELECT id, name, created_at, last_seen_at, revoked_at,
+                (revoked_at IS NULL) AS active,
+                (can_collect != 0) AS can_collect
          FROM devices
          ORDER BY created_at DESC",
     )
@@ -356,11 +424,12 @@ mod tests {
     #[tokio::test]
     async fn pair_claim_auth_revoke_lifecycle() {
         let pool = fresh_pool().await;
-        let created = create_pair_code(&pool, Some("实验室 iPad"), DEFAULT_PAIR_TTL_MS)
+        let created = create_pair_code(&pool, Some("实验室 iPad"), DEFAULT_PAIR_TTL_MS, false)
             .await
             .expect("create code");
         assert_eq!(created.code.len(), 6);
         assert_eq!(created.ttl_sec, 300);
+        assert!(!created.can_collect);
 
         // 库内仅存哈希，不存明文配对码
         let raw_count: i64 =
@@ -431,7 +500,7 @@ mod tests {
     async fn expired_and_invalid_codes_are_rejected() {
         let pool = fresh_pool().await;
         // 过期配对码
-        let expired = create_pair_code(&pool, None, -1000)
+        let expired = create_pair_code(&pool, None, -1000, false)
             .await
             .expect("create expired");
         let err = claim_pair_code(&pool, &expired.code, Some("Phone"))
@@ -440,7 +509,7 @@ mod tests {
         assert!(matches!(err, DeviceError::InvalidOrExpiredCode));
 
         // 再次创建配对码时应自动清理过期未使用的旧配对码
-        let _fresh = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS)
+        let _fresh = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS, false)
             .await
             .expect("create fresh");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pair_codes")
@@ -461,21 +530,21 @@ mod tests {
     #[tokio::test]
     async fn name_fallback_and_truncation() {
         let pool = fresh_pool().await;
-        let c1 = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS)
+        let c1 = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS, false)
             .await
             .unwrap();
         let d1 = claim_pair_code(&pool, &c1.code, None).await.unwrap();
         assert_eq!(d1.name, "未命名设备");
 
         let long = "x".repeat(100);
-        let c2 = create_pair_code(&pool, Some("preset"), DEFAULT_PAIR_TTL_MS)
+        let c2 = create_pair_code(&pool, Some("preset"), DEFAULT_PAIR_TTL_MS, false)
             .await
             .unwrap();
         let d2 = claim_pair_code(&pool, &c2.code, Some(&long)).await.unwrap();
         assert_eq!(d2.name.chars().count(), 64);
 
         // 控制字符在落库前被折叠为单个空格
-        let c3 = create_pair_code(&pool, Some("会议室\r\n\t投影"), DEFAULT_PAIR_TTL_MS)
+        let c3 = create_pair_code(&pool, Some("会议室\r\n\t投影"), DEFAULT_PAIR_TTL_MS, false)
             .await
             .unwrap();
         let d3 = claim_pair_code(&pool, &c3.code, Some("前台\r\n\r\n平板"))
@@ -539,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn authenticate_device_rejects_garbage_tokens_without_db_write() {
         let pool = fresh_pool().await;
-        let created = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS)
+        let created = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS, false)
             .await
             .unwrap();
         let claimed = claim_pair_code(&pool, &created.code, Some("垃圾令牌"))
@@ -594,7 +663,7 @@ mod tests {
     #[tokio::test]
     async fn authenticate_device_throttles_last_seen_writes() {
         let pool = fresh_pool().await;
-        let created = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS)
+        let created = create_pair_code(&pool, None, DEFAULT_PAIR_TTL_MS, false)
             .await
             .unwrap();
         let claimed = claim_pair_code(&pool, &created.code, Some("节流设备"))
@@ -662,7 +731,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_claim_only_succeeds_once() {
         let pool = fresh_pool().await;
-        let created = create_pair_code(&pool, Some("并发测试"), DEFAULT_PAIR_TTL_MS)
+        let created = create_pair_code(&pool, Some("并发测试"), DEFAULT_PAIR_TTL_MS, false)
             .await
             .unwrap();
 
@@ -687,5 +756,100 @@ mod tests {
 
         assert_eq!(ok_count, 1);
         assert_eq!(invalid_count, 7);
+    }
+
+    #[tokio::test]
+    async fn device_collector_scope_lifecycle_and_revoked_guard() {
+        let pool = fresh_pool().await;
+
+        // 1. 默认配对码 can_collect = false
+        let c_panel = create_pair_code(&pool, Some("手机 PWA"), DEFAULT_PAIR_TTL_MS, false)
+            .await
+            .unwrap();
+        assert!(!c_panel.can_collect);
+        let d_panel = claim_pair_code(&pool, &c_panel.code, None).await.unwrap();
+        assert!(!d_panel.can_collect);
+        let info_panel = authenticate_device_info(&pool, &d_panel.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            info_panel,
+            AuthenticatedDevice {
+                id: d_panel.id.clone(),
+                can_collect: false,
+            }
+        );
+
+        // 2. 显式授权桌面采集配对码 can_collect = true
+        let c_desk = create_pair_code(&pool, Some("桌面采集"), DEFAULT_PAIR_TTL_MS, true)
+            .await
+            .unwrap();
+        assert!(c_desk.can_collect);
+        let d_desk = claim_pair_code(&pool, &c_desk.code, None).await.unwrap();
+        assert!(d_desk.can_collect);
+        let info_desk = authenticate_device_info(&pool, &d_desk.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            info_desk,
+            AuthenticatedDevice {
+                id: d_desk.id.clone(),
+                can_collect: true,
+            }
+        );
+
+        // 3. list_devices 正确返回 can_collect
+        let list = list_devices(&pool).await.unwrap();
+        assert_eq!(list.len(), 2);
+        let row_panel = list.iter().find(|r| r.id == d_panel.id).unwrap();
+        let row_desk = list.iter().find(|r| r.id == d_desk.id).unwrap();
+        assert!(!row_panel.can_collect);
+        assert!(row_desk.can_collect);
+
+        // 4. 动态升级/降级与不存在/已吊销设备边界
+        assert_eq!(
+            set_device_can_collect(&pool, &d_panel.id, true)
+                .await
+                .unwrap(),
+            SetDeviceScopeOutcome::Updated
+        );
+        assert!(
+            authenticate_device_info(&pool, &d_panel.token)
+                .await
+                .unwrap()
+                .unwrap()
+                .can_collect
+        );
+
+        assert_eq!(
+            set_device_can_collect(&pool, &d_panel.id, false)
+                .await
+                .unwrap(),
+            SetDeviceScopeOutcome::Updated
+        );
+        assert!(
+            !authenticate_device_info(&pool, &d_panel.token)
+                .await
+                .unwrap()
+                .unwrap()
+                .can_collect
+        );
+
+        assert_eq!(
+            set_device_can_collect(&pool, "dev_missing", true)
+                .await
+                .unwrap(),
+            SetDeviceScopeOutcome::NotFound
+        );
+
+        assert!(revoke_device(&pool, &d_panel.id).await.unwrap());
+        assert_eq!(
+            set_device_can_collect(&pool, &d_panel.id, true)
+                .await
+                .unwrap(),
+            SetDeviceScopeOutcome::Revoked
+        );
     }
 }

@@ -224,7 +224,10 @@ pub(crate) fn build_api_router(state: AppState) -> Router {
         )
         .route("/api/pair/code", post(device_api::create_pair_code))
         .route("/api/devices", get(device_api::list_devices))
-        .route("/api/devices/{id}", delete(device_api::revoke_device))
+        .route(
+            "/api/devices/{id}",
+            delete(device_api::revoke_device).patch(device_api::update_device),
+        )
         .route("/api/update/status", get(update_api::get_status))
         .route("/api/update/config", put(update_api::put_config))
         .route("/api/update/check", post(update_api::check_update))
@@ -406,7 +409,10 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn status(State(s): State<AppState>) -> Json<Value> {
+async fn status(
+    State(s): State<AppState>,
+    axum::Extension(auth): axum::Extension<api::CallerAuth>,
+) -> Json<Value> {
     let counts: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM messages),
                 (SELECT COUNT(*) FROM important),
@@ -434,10 +440,23 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "offline"
     };
     let instances = s.onebot.snapshots().await;
+    let auth_json = match &auth {
+        api::CallerAuth::Master => json!({
+            "kind": "master",
+            "device_id": Value::Null,
+            "can_collect": true,
+        }),
+        api::CallerAuth::Device { id, can_collect } => json!({
+            "kind": "device",
+            "device_id": id,
+            "can_collect": can_collect,
+        }),
+    };
 
     Json(json!({
         "ok": true,
         "version": flash_hub_core::VERSION,
+        "auth": auth_json,
         "messages": counts.0,
         "important": counts.1,
         "pending_push": counts.2,
@@ -583,64 +602,73 @@ async fn onebot_ws(
         _ => None,
     };
 
-    if let Some(acct_cfg) = static_cfg {
+    if let Some(raw_bearer) = bearer_header {
+        let static_access_ok = bearer_token
+            .zip(static_cfg.and_then(|c| {
+                c.access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }))
+            .is_some_and(|(t, expected)| api::constant_time_eq(t, expected));
+        let dynamic_collector_ok = static_cfg.is_none()
+            && bearer_token
+                .zip(st.collector_token.as_deref())
+                .is_some_and(|(t, expected)| api::constant_time_eq(t, expected));
+        if !static_access_ok && !dynamic_collector_ok {
+            match api::authenticate_bearer_token(&st, raw_bearer).await {
+                Some(auth) if auth.can_collect() => {}
+                Some(_) => {
+                    return api::collector_forbidden(
+                        "当前设备令牌仅限面板访问，未授权桌面采集权限",
+                    );
+                }
+                None => {
+                    let msg = if static_cfg.is_some() {
+                        "OneBot 鉴权失败"
+                    } else {
+                        "动态 OneBot 实例鉴权失败"
+                    };
+                    return ws_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", msg);
+                }
+            }
+        }
+    } else if let Some(acct_cfg) = static_cfg {
         if let Some(expected) = acct_cfg
             .access_token
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let access_ok = bearer_token
+            let access_ok = query_access_token
                 .map(|t| api::constant_time_eq(t, expected))
-                .unwrap_or(false)
-                || query_access_token
-                    .map(|t| api::constant_time_eq(t, expected))
-                    .unwrap_or(false);
+                .unwrap_or(false);
             let collector_ok = st
                 .collector_token
                 .as_deref()
                 .and_then(|ct| collector_header.map(|h| api::constant_time_eq(h, ct)))
                 .unwrap_or(false);
-            let panel_or_device_ok = if !access_ok && !collector_ok {
-                match bearer_token {
-                    Some(t) => api::verify_panel_or_device_token(&st, t).await,
-                    None => false,
-                }
-            } else {
-                false
-            };
-            if !access_ok && !collector_ok && !panel_or_device_ok {
+            if !access_ok && !collector_ok {
                 return ws_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "OneBot 鉴权失败");
             }
         }
     } else {
-        let collector_ok = st
-            .collector_token
-            .as_deref()
-            .map(|expected_collector| {
-                collector_header
-                    .map(|h| api::constant_time_eq(h, expected_collector))
-                    .unwrap_or(false)
-                    || bearer_token
-                        .map(|b| api::constant_time_eq(b, expected_collector))
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        let panel_or_device_ok = if !collector_ok {
-            match bearer_token {
-                Some(t) => api::verify_panel_or_device_token(&st, t).await,
-                None => false,
-            }
-        } else {
-            false
+        let Some(expected_collector) = st.collector_token.as_deref() else {
+            return ws_err(
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "动态 OneBot 实例鉴权失败：服务端未配置采集令牌",
+            );
         };
-        if !collector_ok && !panel_or_device_ok {
-            let msg = if st.collector_token.is_none() && bearer_header.is_none() {
-                "动态 OneBot 实例鉴权失败：服务端未配置采集令牌"
-            } else {
-                "动态 OneBot 实例鉴权失败"
-            };
-            return ws_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", msg);
+        let collector_ok = collector_header
+            .map(|h| api::constant_time_eq(h, expected_collector))
+            .unwrap_or(false);
+        if !collector_ok {
+            return ws_err(
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "动态 OneBot 实例鉴权失败",
+            );
         }
     }
 
@@ -1315,10 +1343,37 @@ mod tests {
         .expect("面板主令牌应能连入动态 OneBot WS");
         drop(master_ws);
 
-        // 4. 配对签发的设备令牌 Bearer 可连入动态实例与静态 small；吊销后立即被拒
-        let pair = flash_hub_core::devices::create_pair_code(&st.pool, Some("desktop"), 300_000)
+        // 4. 配对签发的采集设备令牌（can_collect=true）Bearer 可连入动态实例与静态 small；
+        //    普通面板设备令牌（can_collect=false）一律返回 403 COLLECTOR_FORBIDDEN（即使附带合法 X-Collector-Token）
+        let pair_ro =
+            flash_hub_core::devices::create_pair_code(&st.pool, Some("phone"), 300_000, false)
+                .await
+                .expect("pair code");
+        let dev_ro = flash_hub_core::devices::claim_pair_code(&st.pool, &pair_ro.code, None)
             .await
-            .expect("pair code");
+            .expect("claim");
+        for path in ["/onebot/bot-dev", "/onebot/small", "/onebot/big"] {
+            let forbidden = ws_handshake(
+                addr,
+                path,
+                &[("Authorization", &format!("Bearer {}", dev_ro.token))],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                forbidden.starts_with("HTTP/1.1 403"),
+                "path={path} 实际：{forbidden}"
+            );
+            assert!(
+                forbidden.contains("COLLECTOR_FORBIDDEN"),
+                "实际：{forbidden}"
+            );
+        }
+
+        let pair =
+            flash_hub_core::devices::create_pair_code(&st.pool, Some("desktop"), 300_000, true)
+                .await
+                .expect("pair code");
         let dev = flash_hub_core::devices::claim_pair_code(&st.pool, &pair.code, None)
             .await
             .expect("claim");
@@ -1329,10 +1384,10 @@ mod tests {
             &[("Authorization", &format!("Bearer {}", dev.token))],
         )
         .await
-        .expect("有效设备令牌应能连入动态 OneBot WS");
+        .expect("有效采集设备令牌应能连入动态 OneBot WS");
         drop(dev_ws);
 
-        // 静态 small 配置了 access_token="small-tok"，同样放行面板/设备 Bearer，但不接受查询参数透传面板令牌
+        // 静态 small 配置了 access_token="small-tok"，同样放行面板/采集设备 Bearer，但不接受查询参数透传面板令牌
         let small_query_denied = ws_handshake(
             addr,
             &format!("/onebot/small?access_token={MASTER_TOKEN}"),
@@ -1351,7 +1406,7 @@ mod tests {
             &[("Authorization", &format!("Bearer {}", dev.token))],
         )
         .await
-        .expect("有效设备令牌应能连入静态 small OneBot WS");
+        .expect("有效采集设备令牌应能连入静态 small OneBot WS");
         drop(small_dev_ws);
 
         assert!(
@@ -1384,5 +1439,38 @@ mod tests {
         );
 
         srv.abort();
+
+        // 5. 配置 collector_token 时，can_collect=false 设备即使同时携带合法 X-Collector-Token 仍被拒为 403
+        let st_ct = test_state(Some(COLLECTOR_TOKEN)).await;
+        let (addr_ct, srv_ct) = spawn_ws_server(st_ct.clone()).await;
+        let pair_ct_ro =
+            flash_hub_core::devices::create_pair_code(&st_ct.pool, Some("phone"), 300_000, false)
+                .await
+                .expect("pair code");
+        let dev_ct_ro =
+            flash_hub_core::devices::claim_pair_code(&st_ct.pool, &pair_ct_ro.code, None)
+                .await
+                .expect("claim");
+        for path in ["/onebot/bot-dev", "/onebot/small"] {
+            let forbidden = ws_handshake(
+                addr_ct,
+                path,
+                &[
+                    ("Authorization", &format!("Bearer {}", dev_ct_ro.token)),
+                    ("x-collector-token", COLLECTOR_TOKEN),
+                ],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                forbidden.starts_with("HTTP/1.1 403"),
+                "path={path} 实际：{forbidden}"
+            );
+            assert!(
+                forbidden.contains("COLLECTOR_FORBIDDEN"),
+                "实际：{forbidden}"
+            );
+        }
+        srv_ct.abort();
     }
 }

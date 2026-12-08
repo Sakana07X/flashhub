@@ -69,35 +69,54 @@ pub(crate) fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&s
     }
 }
 
-/// 校验面板主令牌或未吊销的已配对设备令牌。
-pub(crate) async fn verify_panel_or_device_token(st: &AppState, token: &str) -> bool {
-    if token.is_empty() {
-        return false;
-    }
-    if !st.cfg.server.token.is_empty() && constant_time_eq(token, &st.cfg.server.token) {
-        return true;
-    }
-    match flash_hub_core::devices::authenticate_device(&st.pool, token).await {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
-        Err(e) => {
-            tracing::warn!(error = %e, "设备令牌校验失败");
-            false
+/// 调用方鉴权身份：面板主令牌或已配对设备令牌（带最小权限采集开关）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallerAuth {
+    Master,
+    Device { id: String, can_collect: bool },
+}
+
+impl CallerAuth {
+    pub(crate) fn can_collect(&self) -> bool {
+        match self {
+            Self::Master => true,
+            Self::Device { can_collect, .. } => *can_collect,
         }
     }
 }
 
-/// Bearer token 鉴权；支持主令牌与已配对设备令牌。
-pub async fn require_token(State(st): State<AppState>, req: Request, next: Next) -> Response {
+/// 校验面板主令牌或未吊销的已配对设备令牌，返回调用方身份与权限上下文。
+pub(crate) async fn authenticate_bearer_token(st: &AppState, token: &str) -> Option<CallerAuth> {
+    if token.is_empty() {
+        return None;
+    }
+    if !st.cfg.server.token.is_empty() && constant_time_eq(token, &st.cfg.server.token) {
+        return Some(CallerAuth::Master);
+    }
+    match flash_hub_core::devices::authenticate_device_info(&st.pool, token).await {
+        Ok(Some(d)) => Some(CallerAuth::Device {
+            id: d.id,
+            can_collect: d.can_collect,
+        }),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "设备令牌校验失败");
+            None
+        }
+    }
+}
+
+/// Bearer token 鉴权；支持主令牌与已配对设备令牌，并将 `CallerAuth` 注入请求扩展。
+pub async fn require_token(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let Some(token) = extract_bearer_token(req.headers()).filter(|t| !t.is_empty()) else {
         return unauthorized_resp();
     };
 
-    if verify_panel_or_device_token(&st, token).await {
-        next.run(req).await
-    } else {
-        unauthorized_resp()
-    }
+    let Some(auth) = authenticate_bearer_token(&st, token).await else {
+        return unauthorized_resp();
+    };
+    req.extensions_mut().insert(auth);
+    next.run(req).await
 }
 
 #[derive(Deserialize)]
@@ -562,12 +581,21 @@ fn collector_unauthorized(message: &str) -> Response {
         .into_response()
 }
 
+pub(crate) fn collector_forbidden(message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"ok": false, "error": {"code": "COLLECTOR_FORBIDDEN", "message": message}})),
+    )
+        .into_response()
+}
+
 pub async fn require_collector(State(st): State<AppState>, req: Request, next: Next) -> Response {
     if let Some(bearer) = extract_bearer_token(req.headers()) {
-        if verify_panel_or_device_token(&st, bearer).await {
-            return next.run(req).await;
-        }
-        return collector_unauthorized("采集鉴权令牌无效");
+        return match authenticate_bearer_token(&st, bearer).await {
+            Some(auth) if auth.can_collect() => next.run(req).await,
+            Some(_) => collector_forbidden("当前设备令牌仅限面板访问，未授权桌面采集权限"),
+            None => collector_unauthorized("采集鉴权令牌无效"),
+        };
     }
 
     let Some(expected) = st.collector_token.as_deref() else {
@@ -1682,16 +1710,17 @@ mod tests {
         (status, val)
     }
 
-    async fn pair_device_via_api(app: &Router) -> (String, String) {
+    async fn pair_device_via_api(app: &Router, can_collect: bool) -> (String, String) {
         let (s, code_v) = call_json(
             app,
             Method::POST,
             "/api/pair/code",
             Some(MASTER_TOKEN),
-            Some(json!({ "name": "ingest-desktop" })),
+            Some(json!({ "name": "ingest-desktop", "can_collect": can_collect })),
         )
         .await;
         assert_eq!(s, StatusCode::OK);
+        assert_eq!(code_v["can_collect"], can_collect);
         let code = code_v["code"].as_str().expect("code").to_string();
 
         let (s, claim_v) = call_json(
@@ -1703,20 +1732,22 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
+        assert_eq!(claim_v["can_collect"], can_collect);
         (
             claim_v["id"].as_str().expect("id").to_string(),
             claim_v["token"].as_str().expect("token").to_string(),
         )
     }
 
-    /// `POST /api/ingest` 双轨鉴权：X-Collector-Token、面板主令牌、设备令牌及吊销与 503 语义。
+    /// `POST /api/ingest` 双轨鉴权：X-Collector-Token、面板主令牌、采集设备令牌、最小权限 403 及吊销与 503 语义。
     #[tokio::test]
     async fn ingest_dual_track_auth_and_device_revocation() {
         let sample = collector_body("wechat", "group", "room-auth", "鉴权群", json!([]));
 
         // 1. collector_token = None 时：
         //    - 无 Authorization: Bearer 仍返回 503 COLLECTOR_DISABLED
-        //    - 携带有效面板主令牌或已配对设备令牌均可直接 200 放行
+        //    - 携带主令牌或 can_collect=true 设备令牌 200 放行
+        //    - 携带 can_collect=false 设备令牌返 403 COLLECTOR_FORBIDDEN
         //    - 携带无效 Bearer 令牌返回 401 UNAUTHORIZED
         let (app_no_ct, _) = test_app_with(None, 200).await;
 
@@ -1734,7 +1765,12 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["ok"], true);
 
-        let (dev_id, dev_tok) = pair_device_via_api(&app_no_ct).await;
+        let (_panel_id, panel_tok) = pair_device_via_api(&app_no_ct, false).await;
+        let (s, v) = post_ingest_with_headers(&app_no_ct, Some(&panel_tok), None, &sample).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(v["error"]["code"], "COLLECTOR_FORBIDDEN");
+
+        let (dev_id, dev_tok) = pair_device_via_api(&app_no_ct, true).await;
         let (s, v) = post_ingest_with_headers(&app_no_ct, Some(&dev_tok), None, &sample).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["ok"], true);
@@ -1755,7 +1791,8 @@ mod tests {
 
         // 2. collector_token = Some(...) 时：
         //    - 正确 X-Collector-Token 通过，错误 X-Collector-Token 返回 401
-        //    - 面板主令牌与已配对设备令牌同样 200 通过，吊销后 401
+        //    - can_collect=false 设备即使同时附带合法 X-Collector-Token 仍 fail-closed 拒为 403
+        //    - 面板主令牌与 can_collect=true 设备令牌 200 通过，吊销后 401
         let (app_ct, _) = test_app_with(Some(COLLECTOR_TOKEN), 200).await;
 
         let (s, v) = post_ingest_with_headers(&app_ct, None, Some(COLLECTOR_TOKEN), &sample).await;
@@ -1766,11 +1803,18 @@ mod tests {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert_eq!(v["error"]["code"], "UNAUTHORIZED");
 
+        let (_panel_id2, panel_tok2) = pair_device_via_api(&app_ct, false).await;
+        let (s, v) =
+            post_ingest_with_headers(&app_ct, Some(&panel_tok2), Some(COLLECTOR_TOKEN), &sample)
+                .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(v["error"]["code"], "COLLECTOR_FORBIDDEN");
+
         let (s, v) = post_ingest_with_headers(&app_ct, Some(MASTER_TOKEN), None, &sample).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["ok"], true);
 
-        let (dev_id2, dev_tok2) = pair_device_via_api(&app_ct).await;
+        let (dev_id2, dev_tok2) = pair_device_via_api(&app_ct, true).await;
         let (s, v) = post_ingest_with_headers(&app_ct, Some(&dev_tok2), None, &sample).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["ok"], true);

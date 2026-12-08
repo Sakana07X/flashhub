@@ -1,12 +1,13 @@
 //! 配对码登录与设备管理接口：/api/pair/* 与 /api/devices*。
 
+use crate::api::{CallerAuth, collector_forbidden};
 use crate::state::AppState;
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use flash_hub_core::devices::{self, DEFAULT_PAIR_TTL_MS, DeviceError};
+use flash_hub_core::devices::{self, DEFAULT_PAIR_TTL_MS, DeviceError, SetDeviceScopeOutcome};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -22,6 +23,8 @@ fn err_resp(status: StatusCode, code: &str, message: impl Into<String>) -> Respo
 pub struct CreatePairReq {
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub can_collect: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,8 +34,17 @@ pub struct ClaimPairReq {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateDeviceReq {
+    pub can_collect: bool,
+}
+
 /// `POST /api/pair/code`（需鉴权）：生成一次性 6 位配对码。
-pub async fn create_pair_code(State(st): State<AppState>, body: Bytes) -> Response {
+pub async fn create_pair_code(
+    State(st): State<AppState>,
+    Extension(caller): Extension<CallerAuth>,
+    body: Bytes,
+) -> Response {
     let req: CreatePairReq = if body.is_empty() {
         CreatePairReq::default()
     } else {
@@ -48,7 +60,18 @@ pub async fn create_pair_code(State(st): State<AppState>, body: Bytes) -> Respon
         }
     };
 
-    match devices::create_pair_code(&st.pool, req.name.as_deref(), DEFAULT_PAIR_TTL_MS).await {
+    if req.can_collect && !caller.can_collect() {
+        return collector_forbidden("仅主令牌或已授权采集设备可签发桌面采集配对码");
+    }
+
+    match devices::create_pair_code(
+        &st.pool,
+        req.name.as_deref(),
+        DEFAULT_PAIR_TTL_MS,
+        req.can_collect,
+    )
+    .await
+    {
         Ok(created) => (
             StatusCode::OK,
             Json(json!({
@@ -56,6 +79,7 @@ pub async fn create_pair_code(State(st): State<AppState>, body: Bytes) -> Respon
                 "code": created.code,
                 "expires_at": created.expires_at,
                 "ttl_sec": created.ttl_sec,
+                "can_collect": created.can_collect,
             })),
         )
             .into_response(),
@@ -96,6 +120,7 @@ pub async fn claim_pair(State(st): State<AppState>, body: Bytes) -> Response {
                 "name": claimed.name,
                 "token": claimed.token,
                 "created_at": claimed.created_at,
+                "can_collect": claimed.can_collect,
             })),
         )
             .into_response(),
@@ -115,6 +140,50 @@ pub async fn claim_pair(State(st): State<AppState>, body: Bytes) -> Response {
 pub async fn list_devices(State(st): State<AppState>) -> Response {
     match devices::list_devices(&st.pool).await {
         Ok(items) => (StatusCode::OK, Json(json!({ "ok": true, "items": items }))).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()),
+    }
+}
+
+/// `PATCH /api/devices/{id}`（需鉴权）：更新设备桌面采集权限（防提权，允许降权止损）。
+pub async fn update_device(
+    State(st): State<AppState>,
+    Extension(caller): Extension<CallerAuth>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let req: UpdateDeviceReq = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                "请求体 JSON 格式非法",
+            );
+        }
+    };
+
+    if req.can_collect && !caller.can_collect() {
+        return collector_forbidden("仅主令牌或已授权采集设备可授予桌面采集权限");
+    }
+
+    match devices::set_device_can_collect(&st.pool, &id, req.can_collect).await {
+        Ok(SetDeviceScopeOutcome::Updated) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "id": id,
+                "can_collect": req.can_collect,
+            })),
+        )
+            .into_response(),
+        Ok(SetDeviceScopeOutcome::NotFound) => {
+            err_resp(StatusCode::NOT_FOUND, "NOT_FOUND", "设备不存在")
+        }
+        Ok(SetDeviceScopeOutcome::Revoked) => err_resp(
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "已吊销设备无法修改权限",
+        ),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()),
     }
 }
@@ -514,5 +583,190 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"]["code"], "INVALID_CODE");
+    }
+
+    #[tokio::test]
+    async fn device_collector_scope_anti_escalation_status_and_patch() {
+        let (app, _st) = test_app().await;
+
+        // 1. 主令牌调用 GET /api/status 返回 auth.kind = "master", can_collect = true
+        let (s, st_master) =
+            call_json(&app, Method::GET, "/api/status", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            st_master["auth"],
+            json!({ "kind": "master", "device_id": null, "can_collect": true })
+        );
+
+        // 2. 默认配对码生成 can_collect = false；即使 /api/pair/claim 夹带 can_collect=true 也恒为 false
+        let (s, code_v) = call_json(
+            &app,
+            Method::POST,
+            "/api/pair/code",
+            Some(MASTER_TOKEN),
+            Some(json!({ "name": "手机 PWA" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(code_v["can_collect"], false);
+
+        let (s, claim_v) = call_json(
+            &app,
+            Method::POST,
+            "/api/pair/claim",
+            None,
+            Some(json!({ "code": code_v["code"], "can_collect": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(claim_v["can_collect"], false);
+        let phone_id = claim_v["id"].as_str().unwrap().to_string();
+        let phone_tok = claim_v["token"].as_str().unwrap().to_string();
+
+        // 手机令牌 GET /api/status 返回 auth = { kind: "device", device_id, can_collect: false }
+        let (s, st_phone) =
+            call_json(&app, Method::GET, "/api/status", Some(&phone_tok), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            st_phone["auth"],
+            json!({ "kind": "device", "device_id": phone_id, "can_collect": false })
+        );
+
+        // 3. 手机令牌试图自签 can_collect=true 配对码或通过 PATCH 自授权限一律 403 COLLECTOR_FORBIDDEN
+        let (s, err_pair) = call_json(
+            &app,
+            Method::POST,
+            "/api/pair/code",
+            Some(&phone_tok),
+            Some(json!({ "name": "自签提权", "can_collect": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(err_pair["error"]["code"], "COLLECTOR_FORBIDDEN");
+
+        let (s, err_patch) = call_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/devices/{phone_id}"),
+            Some(&phone_tok),
+            Some(json!({ "can_collect": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(err_patch["error"]["code"], "COLLECTOR_FORBIDDEN");
+
+        // 4. 主令牌签发 can_collect=true 配对码并认领
+        let (s, desk_code) = call_json(
+            &app,
+            Method::POST,
+            "/api/pair/code",
+            Some(MASTER_TOKEN),
+            Some(json!({ "name": "桌面采集", "can_collect": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(desk_code["can_collect"], true);
+
+        let (s, desk_claim) = call_json(
+            &app,
+            Method::POST,
+            "/api/pair/claim",
+            None,
+            Some(json!({ "code": desk_code["code"] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(desk_claim["can_collect"], true);
+        let desk_id = desk_claim["id"].as_str().unwrap().to_string();
+        let desk_tok = desk_claim["token"].as_str().unwrap().to_string();
+
+        let (s, st_desk) = call_json(&app, Method::GET, "/api/status", Some(&desk_tok), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            st_desk["auth"],
+            json!({ "kind": "device", "device_id": desk_id, "can_collect": true })
+        );
+
+        // 5. PATCH /api/devices/{id} 升级、降权、不存在与已吊销边界
+        let (s, up_v) = call_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/devices/{phone_id}"),
+            Some(&desk_tok),
+            Some(json!({ "can_collect": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            up_v,
+            json!({ "ok": true, "id": phone_id, "can_collect": true })
+        );
+
+        let (s, st_phone_up) =
+            call_json(&app, Method::GET, "/api/status", Some(&phone_tok), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(st_phone_up["auth"]["can_collect"], true);
+
+        // 任意有效设备均可执行降权止损（设为 false）
+        let (s, down_v) = call_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/devices/{desk_id}"),
+            Some(&phone_tok),
+            Some(json!({ "can_collect": false })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            down_v,
+            json!({ "ok": true, "id": desk_id, "can_collect": false })
+        );
+
+        let (s, list_v) =
+            call_json(&app, Method::GET, "/api/devices", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let items = list_v["items"].as_array().unwrap();
+        assert_eq!(
+            items.iter().find(|i| i["id"] == phone_id).unwrap()["can_collect"],
+            true
+        );
+        assert_eq!(
+            items.iter().find(|i| i["id"] == desk_id).unwrap()["can_collect"],
+            false
+        );
+
+        // 不存在的设备返回 404
+        let (s, miss_v) = call_json(
+            &app,
+            Method::PATCH,
+            "/api/devices/dev_missing",
+            Some(MASTER_TOKEN),
+            Some(json!({ "can_collect": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(miss_v["error"]["code"], "NOT_FOUND");
+
+        // 吊销后修改权限返回 400 VALIDATION
+        let (s, _) = call_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/devices/{desk_id}"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, rev_v) = call_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/devices/{desk_id}"),
+            Some(MASTER_TOKEN),
+            Some(json!({ "can_collect": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(rev_v["error"]["code"], "VALIDATION");
     }
 }

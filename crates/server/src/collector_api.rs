@@ -503,7 +503,18 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["ok"], true);
 
-        let pair = devices::create_pair_code(&st_no_ct.pool, Some("dev"), 300_000)
+        let pair_ro = devices::create_pair_code(&st_no_ct.pool, Some("phone"), 300_000, false)
+            .await
+            .expect("pair code");
+        let dev_ro = devices::claim_pair_code(&st_no_ct.pool, &pair_ro.code, None)
+            .await
+            .expect("claim");
+        let (s, v) =
+            post_heartbeat_with_headers(&app_no_ct, Some(&dev_ro.token), None, hb_body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(v["error"]["code"], "COLLECTOR_FORBIDDEN");
+
+        let pair = devices::create_pair_code(&st_no_ct.pool, Some("dev"), 300_000, true)
             .await
             .expect("pair code");
         let dev = devices::claim_pair_code(&st_no_ct.pool, &pair.code, None)
@@ -522,13 +533,30 @@ mod tests {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert_eq!(v["error"]["code"], "UNAUTHORIZED");
 
-        // collector_token = Some(...)：X-Collector-Token、主令牌与设备令牌均可通过，吊销后 401
+        // collector_token = Some(...)：X-Collector-Token、主令牌与采集设备令牌均可通过；
+        // can_collect=false 设备即使同时携带合法 X-Collector-Token 仍 fail-closed 拒为 403；吊销后 401
         let (app_ct, st_ct) = test_app(Some(COLLECTOR_TOKEN)).await;
         let (s, v) = post_heartbeat_with_headers(&app_ct, Some(MASTER_TOKEN), None, hb_body).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["ok"], true);
 
-        let pair2 = devices::create_pair_code(&st_ct.pool, Some("dev2"), 300_000)
+        let pair_ro2 = devices::create_pair_code(&st_ct.pool, Some("phone2"), 300_000, false)
+            .await
+            .expect("pair code");
+        let dev_ro2 = devices::claim_pair_code(&st_ct.pool, &pair_ro2.code, None)
+            .await
+            .expect("claim");
+        let (s, v) = post_heartbeat_with_headers(
+            &app_ct,
+            Some(&dev_ro2.token),
+            Some(COLLECTOR_TOKEN),
+            hb_body,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(v["error"]["code"], "COLLECTOR_FORBIDDEN");
+
+        let pair2 = devices::create_pair_code(&st_ct.pool, Some("dev2"), 300_000, true)
             .await
             .expect("pair code");
         let dev2 = devices::claim_pair_code(&st_ct.pool, &pair2.code, None)
