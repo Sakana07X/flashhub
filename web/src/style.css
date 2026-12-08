@@ -280,7 +280,10 @@ body {
         #000 calc(100% - var(--tab-fade-end)),
         transparent
       );
-      animation: tab-reveal-fade-start linear both, tab-hide-fade-end linear both;
+      animation-name: tab-reveal-fade-start, tab-hide-fade-end;
+      animation-duration: auto;
+      animation-timing-function: linear;
+      animation-fill-mode: both;
       animation-timeline: scroll(self inline);
       animation-range: 0 var(--tab-fade-size), calc(100% - var(--tab-fade-size)) 100%;
     }
