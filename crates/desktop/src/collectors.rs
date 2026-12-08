@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flash_hub_collector_wx::{
-    WxCollectorConfig, WxCollectorHandle,
+    DiscoveryResult, WxCollectorConfig, WxCollectorHandle,
     crypto::DerivedDbKeyCache,
     discover_environment,
     key::{
@@ -31,6 +31,7 @@ use crate::config::{
 use crate::offline::app_local_data_dir;
 
 const WX_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const WX_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15);
 
 /// 旧版单实例 QQ Relay 状态（保留兼容旧视图，值取自首条 OneBot 实例或默认占位）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +142,13 @@ struct WxProbeSnapshot {
     last_error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct WxDiscoveryCacheEntry {
+    key: (String, String),
+    checked_at: tokio::time::Instant,
+    result: DiscoveryResult,
+}
+
 /// 桌面端托管的采集运行态管理器。
 #[derive(Default)]
 pub struct CollectorManager {
@@ -149,6 +157,7 @@ pub struct CollectorManager {
     instance_logs: Mutex<HashMap<String, Vec<String>>>,
     wechat: Mutex<WechatProbeState>,
     wx_probe: Mutex<WxProbeSnapshot>,
+    wx_disc_cache: Mutex<Option<WxDiscoveryCacheEntry>>,
     wx: Mutex<Option<Arc<WxCollectorHandle>>>,
     /// 仅驻留内存，绝不写入 `desktop.json` 或日志。
     wx_manual_key: Mutex<Option<String>>,
@@ -304,9 +313,47 @@ fn to_legacy_qq_status(
 }
 
 impl CollectorManager {
+    /// 立即失效未启动态微信环境探测缓存。
+    pub async fn invalidate_wx_discovery_cache(&self) {
+        *self.wx_disc_cache.lock().await = None;
+    }
+
+    async fn discover_wechat_env_cached(&self, data_dir: &str, account: &str) -> DiscoveryResult {
+        {
+            let guard = self.wx_disc_cache.lock().await;
+            if let Some(entry) = guard.as_ref()
+                && entry.key.0 == data_dir
+                && entry.key.1 == account
+                && entry.checked_at.elapsed() < WX_DISCOVERY_CACHE_TTL
+            {
+                return entry.result.clone();
+            }
+        }
+
+        let data_override = (!data_dir.is_empty()).then(|| data_dir.to_string());
+        let acc_override = (!account.is_empty()).then(|| account.to_string());
+        let disc = tokio::task::spawn_blocking(move || {
+            discover_environment(data_override.as_deref(), acc_override.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+
+        *self.wx_disc_cache.lock().await = Some(WxDiscoveryCacheEntry {
+            key: (data_dir.to_string(), account.to_string()),
+            checked_at: tokio::time::Instant::now(),
+            result: disc.clone(),
+        });
+        disc
+    }
+
     /// 读取当前所有 OneBot 实例与微信采集聚合状态。
     pub async fn status(&self) -> DesktopCollectorsStatus {
         let cfg = load_current_config();
+        self.status_with_config(&cfg).await
+    }
+
+    /// 基于显式传入配置读取所有 OneBot 实例与微信采集聚合状态（便于单测与无盘隔离）。
+    pub async fn status_with_config(&self, cfg: &DesktopConfig) -> DesktopCollectorsStatus {
         let server_configured = cfg.is_server_configured();
 
         let handles_snapshot = {
@@ -396,7 +443,7 @@ impl CollectorManager {
         }
 
         let fallback_configured = server_configured && !cfg.relay.collector_token.trim().is_empty();
-        let qq_relay = to_legacy_qq_status(onebot_instances.first(), &cfg, fallback_configured);
+        let qq_relay = to_legacy_qq_status(onebot_instances.first(), cfg, fallback_configured);
 
         let wx_norm = cfg.wechat.normalized();
         let wx_token = cfg.effective_wechat_collector_token();
@@ -442,13 +489,9 @@ impl CollectorManager {
             let wx_state = self.wechat.lock().await.clone();
             let wx_probe = self.wx_probe.lock().await.clone();
             let wx_err = self.wx_error.lock().await.clone();
-            let data_override = (!wx_norm.data_dir.is_empty()).then_some(wx_norm.data_dir.clone());
-            let acc_override = (!wx_norm.account.is_empty()).then_some(wx_norm.account.clone());
-            let disc = tokio::task::spawn_blocking(move || {
-                discover_environment(data_override.as_deref(), acc_override.as_deref())
-            })
-            .await
-            .unwrap_or_default();
+            let disc = self
+                .discover_wechat_env_cached(&wx_norm.data_dir, &wx_norm.account)
+                .await;
 
             let (reachable, key_source, capabilities, decrypted_dbs, last_checked_at, last_error) =
                 if wx_norm.mode == "wx-bridge" {
@@ -627,6 +670,7 @@ impl CollectorManager {
 
     /// 启动微信原生只读增量采集器。
     pub async fn start_wechat_collector(&self, cfg: &DesktopConfig) -> Result<(), String> {
+        self.invalidate_wx_discovery_cache().await;
         let Some(server) = cfg.effective_server() else {
             return Err("请先配置有效的 FlashHub 服务器地址".to_string());
         };
@@ -692,6 +736,7 @@ impl CollectorManager {
 
     /// 优雅停止微信原生采集器。
     pub async fn stop_wechat_collector(&self) {
+        self.invalidate_wx_discovery_cache().await;
         let old = {
             let mut guard = self.wx.lock().await;
             guard.take()
@@ -718,6 +763,17 @@ impl CollectorManager {
 
     /// 重扫微信解密密钥（可选接收仅驻留内存的 `manual_key`）。
     pub async fn rescan_wechat_keys(&self, manual_key: Option<String>) -> Result<(), String> {
+        let cfg = load_current_config();
+        self.rescan_wechat_keys_with_config(&cfg, manual_key).await
+    }
+
+    /// 基于显式配置重扫微信解密密钥（便于单测与无盘隔离）。
+    pub async fn rescan_wechat_keys_with_config(
+        &self,
+        cfg: &DesktopConfig,
+        manual_key: Option<String>,
+    ) -> Result<(), String> {
+        self.invalidate_wx_discovery_cache().await;
         let cleaned = manual_key
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -739,7 +795,7 @@ impl CollectorManager {
                 self.push_wx_log("已在内存中更新手动密钥，正在执行只读验真探测...")
                     .await;
             }
-            let wx_norm = load_current_config().wechat.normalized();
+            let wx_norm = cfg.wechat.normalized();
             let data_override = (!wx_norm.data_dir.is_empty()).then_some(wx_norm.data_dir);
             let acc_override = (!wx_norm.account.is_empty()).then_some(wx_norm.account);
             let active_manual_key = self.wx_manual_key.lock().await.clone();
@@ -1199,6 +1255,7 @@ pub async fn save_wechat_config(
         cfg.wechat = validated.clone();
         Ok((cfg.clone(), validated))
     })?;
+    manager.invalidate_wx_discovery_cache().await;
 
     if manager.is_wechat_running().await {
         if validated.enabled
@@ -1326,9 +1383,25 @@ mod tests {
 
     #[tokio::test]
     async fn rescan_wechat_keys_stores_manual_key_in_memory_and_sanitizes_logs() {
+        let nonexistent_dir = std::env::temp_dir().join(format!(
+            "flashhub-desktop-isolated-wx-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&nonexistent_dir);
+        let isolated_cfg = DesktopConfig {
+            wechat: WechatUserConfig {
+                data_dir: nonexistent_dir.to_string_lossy().into_owned(),
+                account: "isolated_test_wx".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
         let mgr = CollectorManager::default();
         let hex64 = "ab".repeat(32);
-        mgr.rescan_wechat_keys(Some(hex64.clone())).await.unwrap();
+        mgr.rescan_wechat_keys_with_config(&isolated_cfg, Some(hex64.clone()))
+            .await
+            .unwrap();
         assert_eq!(
             mgr.wx_manual_key.lock().await.as_deref(),
             Some(hex64.as_str())
@@ -1338,11 +1411,53 @@ mod tests {
         assert!(!logs.iter().any(|l| l.contains(&hex64)));
 
         // 无效 JSON 映射应被拒绝且不覆盖已有有效内存密钥
-        assert!(mgr.rescan_wechat_keys(Some("{bad".into())).await.is_err());
+        assert!(
+            mgr.rescan_wechat_keys_with_config(&isolated_cfg, Some("{bad".into()))
+                .await
+                .is_err()
+        );
         assert_eq!(
             mgr.wx_manual_key.lock().await.as_deref(),
             Some(hex64.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn status_discovery_cache_reuses_within_ttl_and_invalidates_on_key_change_or_rescan() {
+        let dir = std::env::temp_dir().join(format!(
+            "flashhub-desktop-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_storage = dir.join("wxid_cache_demo").join("db_storage");
+        std::fs::create_dir_all(&db_storage).unwrap();
+
+        let cfg = DesktopConfig {
+            wechat: WechatUserConfig {
+                data_dir: dir.to_string_lossy().into_owned(),
+                account: "wxid_cache_demo".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mgr = CollectorManager::default();
+        let st1 = mgr.status_with_config(&cfg).await;
+        assert_eq!(st1.wechat.account.as_deref(), Some("wxid_cache_demo"));
+        assert!(mgr.wx_disc_cache.lock().await.is_some());
+
+        // 校验键不变且在 TTL 内命中缓存（即使磁盘目录已被删除，仍返回缓存快照）
+        std::fs::remove_dir_all(&dir).unwrap();
+        let st2 = mgr.status_with_config(&cfg).await;
+        assert_eq!(st2.wechat.account.as_deref(), Some("wxid_cache_demo"));
+
+        // 触发 rescan_wechat_keys_with_config 后，缓存必须立即失效并重探到已不存在的目录
+        mgr.rescan_wechat_keys_with_config(&cfg, None)
+            .await
+            .unwrap();
+        assert!(mgr.wx_disc_cache.lock().await.is_none());
+        let st3 = mgr.status_with_config(&cfg).await;
+        assert_eq!(st3.wechat.account, None);
     }
 
     #[tokio::test]

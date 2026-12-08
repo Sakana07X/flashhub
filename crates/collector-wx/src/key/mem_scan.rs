@@ -202,35 +202,54 @@ pub fn decode_xor_obfuscated_x_literal(
         return Some(pair);
     }
 
-    // 3. 用已知各库前 16 字节 salt 的小写 32B hex 推导 pad32（明文第 66..98 字节恰好覆盖全部 32 个槽位）
+    // 3. 用已知各库前 16 字节 salt 的 32B hex（兼容小写与大写）推导 pad32（明文第 66..98 字节恰好覆盖全部 32 个槽位）
+    let mut fallback_match: Option<([u8; 32], [u8; 16], [u8; 32])> = None;
     for salt in db_salts {
-        let salt_hex_str = hex::encode(salt);
-        let salt_hex = salt_hex_str.as_bytes();
-        let mut pad32 = [0u8; 32];
-        for j in 0..32 {
-            pad32[(66 + j) % 32] = raw_arr[66 + j] ^ salt_hex[j];
-        }
-        if !(raw_arr[0] ^ pad32[0]).eq_ignore_ascii_case(&b'x')
-            || (raw_arr[1] ^ pad32[1]) != b'\''
-            || (raw_arr[98] ^ pad32[2]) != b'\''
-        {
-            continue;
-        }
-        if let Some((enc_key, dec_salt)) = try_decode_99_with_pad(raw_arr, &pad32)
-            && dec_salt == *salt
-        {
-            let mut tail_ok = true;
+        let lower_hex = hex::encode(salt);
+        let upper_hex = lower_hex.to_ascii_uppercase();
+        for (is_upper, salt_hex) in [(false, lower_hex.as_bytes()), (true, upper_hex.as_bytes())] {
+            let mut pad32 = [0u8; 32];
             for j in 0..32 {
-                if (raw_arr[66 + j] ^ pad32[(66 + j) % 32]) != salt_hex[j] {
-                    tail_ok = false;
-                    break;
+                pad32[(66 + j) % 32] = raw_arr[66 + j] ^ salt_hex[j];
+            }
+            if !(raw_arr[0] ^ pad32[0]).eq_ignore_ascii_case(&b'x')
+                || (raw_arr[1] ^ pad32[1]) != b'\''
+                || (raw_arr[98] ^ pad32[2]) != b'\''
+            {
+                continue;
+            }
+            if let Some((enc_key, dec_salt)) = try_decode_99_with_pad(raw_arr, &pad32)
+                && dec_salt == *salt
+            {
+                let tail_ok = (0..32).all(|j| {
+                    (raw_arr[66 + j] ^ pad32[(66 + j) % 32]).eq_ignore_ascii_case(&salt_hex[j])
+                });
+                if !tail_ok {
+                    continue;
+                }
+                let case_consistent = (2..98).all(|idx| {
+                    let ch = raw_arr[idx] ^ pad32[idx % 32];
+                    !ch.is_ascii_alphabetic()
+                        || if is_upper {
+                            ch.is_ascii_uppercase()
+                        } else {
+                            ch.is_ascii_lowercase()
+                        }
+                });
+                if case_consistent {
+                    *cached_pad = Some(pad32);
+                    return Some((enc_key, dec_salt));
+                }
+                if fallback_match.is_none() {
+                    fallback_match = Some((enc_key, dec_salt, pad32));
                 }
             }
-            if tail_ok {
-                *cached_pad = Some(pad32);
-                return Some((enc_key, dec_salt));
-            }
         }
+    }
+
+    if let Some((enc_key, dec_salt, pad32)) = fallback_match {
+        *cached_pad = Some(pad32);
+        return Some((enc_key, dec_salt));
     }
 
     None
@@ -766,7 +785,28 @@ mod tests {
             Some((key2, salt2))
         );
 
-        // 4. 非 99 字节或损坏的引号/十六进制被拒绝
+        // 4. 大写 hex 混淆字面量（含 salt 尾段多位数字场景）也能正确推导 pad32 并解出
+        let key_upper = [0xabu8; 32];
+        let salt_upper = [0x01u8; 16]; // 末尾 2 字节全为数字 '0' / '1'，检验大小写一致性分支
+        let plain_upper = format!(
+            "X'{}{}'",
+            hex::encode_upper(key_upper),
+            hex::encode_upper(salt_upper)
+        );
+        let obf_upper: Vec<u8> = plain_upper
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ pad32[i % 32])
+            .collect();
+        let mut upper_pad = None;
+        assert_eq!(
+            decode_xor_obfuscated_x_literal(&obf_upper, &[salt_upper], &mut upper_pad),
+            Some((key_upper, salt_upper))
+        );
+        assert_eq!(upper_pad, Some(pad32));
+
+        // 5. 非 99 字节或损坏的引号/十六进制被拒绝
         assert_eq!(
             decode_xor_obfuscated_x_literal(&obf2[..98], &[salt2], &mut cached_pad),
             None

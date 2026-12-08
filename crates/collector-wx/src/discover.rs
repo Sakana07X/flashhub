@@ -279,12 +279,12 @@ pub fn extract_xwechat_roots_from_text(text: &str) -> Vec<PathBuf> {
     out
 }
 
-fn is_ascii_path_byte(b: u8) -> bool {
-    b >= 0x20 && !matches!(b, b'"' | b'<' | b'>' | b'|' | b'?' | b'*')
+fn is_utf8_path_byte(b: u8) -> bool {
+    b >= 0x20 && b != 0x7f && !matches!(b, b'"' | b'<' | b'>' | b'|' | b'?' | b'*')
 }
 
 fn is_u16_path_unit(u: u16) -> bool {
-    u >= 0x20 && !matches!(u, 0x22 | 0x3c | 0x3e | 0x7c | 0x3f | 0x2a)
+    u >= 0x20 && u != 0x7f && !matches!(u, 0x22 | 0x3c | 0x3e | 0x7c | 0x3f | 0x2a)
 }
 
 /// 从任意二进制切片（如进程 `MEM_PRIVATE` 或配置文件字节）中提取 UTF-8 / UTF-16LE 的 `db_storage` 与 `xwechat_files` 根路径。
@@ -293,7 +293,7 @@ pub fn extract_db_storage_roots_from_bytes(buf: &[u8]) -> Vec<PathBuf> {
     const MAX_BACK: usize = 512;
     const MAX_FWD: usize = 512;
 
-    // 1. UTF-8 / ASCII 扫描 `db_storage` 与 `xwechat_files`
+    // 1. UTF-8（含中文等多字节路径）扫描 `db_storage` 与 `xwechat_files`
     for needle in [b"db_storage".as_slice(), b"xwechat_files".as_slice()] {
         let finder = memchr::memmem::Finder::new(needle);
         for hit in finder.find_iter(buf) {
@@ -301,7 +301,7 @@ pub fn extract_db_storage_roots_from_bytes(buf: &[u8]) -> Vec<PathBuf> {
             let mut start = hit;
             let mut drive_start = None;
             while start > back_lim {
-                if !is_ascii_path_byte(buf[start - 1]) {
+                if !is_utf8_path_byte(buf[start - 1]) {
                     break;
                 }
                 start -= 1;
@@ -318,10 +318,17 @@ pub fn extract_db_storage_roots_from_bytes(buf: &[u8]) -> Vec<PathBuf> {
             if let Some(ds) = drive_start {
                 let fwd_lim = (hit + needle.len() + MAX_FWD).min(buf.len());
                 let mut end = hit + needle.len();
-                while end < fwd_lim && is_ascii_path_byte(buf[end]) {
+                while end < fwd_lim && is_utf8_path_byte(buf[end]) {
                     end += 1;
                 }
-                if let Ok(s) = std::str::from_utf8(&buf[ds..end]) {
+                let valid_slice = match std::str::from_utf8(&buf[ds..end]) {
+                    Ok(s) => Some(s),
+                    Err(e) if ds + e.valid_up_to() >= hit + needle.len() => {
+                        std::str::from_utf8(&buf[ds..ds + e.valid_up_to()]).ok()
+                    }
+                    Err(_) => None,
+                };
+                if let Some(s) = valid_slice {
                     for p in extract_xwechat_roots_from_text(s) {
                         push_unique_path(&mut out, p);
                     }
@@ -819,27 +826,36 @@ fn parse_dotted_quad_version(name: &str) -> Option<(u32, u32, u32, u32)> {
     ))
 }
 
-/// 扫描安装目录的直接子目录（形如 `a.b.c.d` 且包含 `Weixin.dll`），按数字四元组取最高版本号。
+/// 扫描安装目录自身及直接子目录（形如 `a.b.c.d` 且包含 `Weixin.dll`），按数字四元组取最高版本号。
 #[cfg(any(windows, test))]
 pub fn detect_version_from_install_dir(install_path: &Path) -> Option<String> {
-    let entries = std::fs::read_dir(install_path).ok()?;
     let mut best: Option<((u32, u32, u32, u32), String)> = None;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(ver_tuple) = parse_dotted_quad_version(name) else {
-            continue;
-        };
-        if !dir.join("Weixin.dll").is_file() {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(cur, _)| ver_tuple > *cur) {
-            best = Some((ver_tuple, name.to_string()));
+
+    if let Some(self_name) = install_path.file_name().and_then(|n| n.to_str())
+        && let Some(ver_tuple) = parse_dotted_quad_version(self_name)
+        && install_path.join("Weixin.dll").is_file()
+    {
+        best = Some((ver_tuple, self_name.to_string()));
+    }
+
+    if let Ok(entries) = std::fs::read_dir(install_path) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(ver_tuple) = parse_dotted_quad_version(name) else {
+                continue;
+            };
+            if !dir.join("Weixin.dll").is_file() {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(cur, _)| ver_tuple > *cur) {
+                best = Some((ver_tuple, name.to_string()));
+            }
         }
     }
     best.map(|(_, s)| s)
@@ -915,7 +931,11 @@ fn read_registry_data_dir_candidates() -> Vec<PathBuf> {
         if let Some(raw) = read_hkcu_string(key, "FileSavePath")
             && !raw.eq_ignore_ascii_case("MyDocument:")
         {
-            out.push(PathBuf::from(raw));
+            let expanded = expand_windows_env_vars(&raw, |name| std::env::var(name).ok());
+            let trimmed = expanded.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("MyDocument:") {
+                push_unique_path(&mut out, PathBuf::from(trimmed));
+            }
         }
     }
     out
@@ -1132,6 +1152,11 @@ mod tests {
             detect_version_from_install_dir(&base),
             Some("4.2.1.11".to_string())
         );
+        // InstallPath 直接指向版本目录时也能正确识别
+        assert_eq!(
+            detect_version_from_install_dir(&base.join("4.2.1.11")),
+            Some("4.2.1.11".to_string())
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1237,6 +1262,17 @@ mod tests {
         let extracted = extract_db_storage_roots_from_bytes(&blob);
         assert!(extracted.contains(&PathBuf::from("F:\\MyData\\Apps\\WeChat4\\xwechat_files")));
         assert!(extracted.contains(&PathBuf::from("G:\\CustomDir")));
+
+        // 含中文父目录的 UTF-8 字节与 0x7f/非 UTF-8 尾部边界
+        let mut cn_blob = Vec::new();
+        cn_blob.extend_from_slice(b"\x00\x7f");
+        cn_blob.extend_from_slice(
+            "E:\\微信聊天记录\\xwechat_files\\wxid_cn\\db_storage\\message\\message_0.db"
+                .as_bytes(),
+        );
+        cn_blob.extend_from_slice(b"\x7f\xff");
+        let cn_extracted = extract_db_storage_roots_from_bytes(&cn_blob);
+        assert!(cn_extracted.contains(&PathBuf::from("E:\\微信聊天记录\\xwechat_files")));
 
         let drive_cands = common_drive_xwechat_candidates(&[PathBuf::from("E:\\")]);
         assert_eq!(
