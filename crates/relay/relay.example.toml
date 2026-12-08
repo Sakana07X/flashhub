@@ -2,7 +2,9 @@
 # 兼容任意标准 OneBot v11 协议端（如 NapCat、LLOneBot、Lagrange 等）
 # 用法：flash-hub-relay relay.toml
 
-listen = "127.0.0.1:6198"              # 反向 WS 监听地址，仅绑本机（/onebot/{account} 与 /）
+# 反向 WS 监听地址，仅绑本机（/onebot/{account} 与 /）
+# forward_ws 多实例 CLI 场景若无需本地 /healthz，可设 listen = "none" 或省略此项避免撞端口（也可填 "127.0.0.1:0" 分配随机端口）
+listen = "127.0.0.1:6198"
 db = "relay.sqlite"                     # 本地队列文件（相对本文件所在目录）
 server = "https://flashhub.example.com:8443"
 token = "REPLACE_WITH_COLLECTOR_TOKEN"  # 服务端 x-collector-token

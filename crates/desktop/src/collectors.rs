@@ -265,7 +265,10 @@ impl CollectorManager {
                 if let Some(handle) = guard.get(&inst.id) {
                     let h = handle.health().await;
                     let listen = if inst.transport == "forward_ws" {
-                        inst.listen.clone()
+                        handle
+                            .bound_addr()
+                            .map(|a| a.to_string())
+                            .unwrap_or_default()
                     } else {
                         handle.local_addr().to_string()
                     };
@@ -294,7 +297,12 @@ impl CollectorManager {
                         last_error: handle.last_error(),
                     });
                 } else {
-                    let ws_url = instance_ws_url(&inst, &inst.listen);
+                    let listen = if inst.transport == "forward_ws" {
+                        String::new()
+                    } else {
+                        inst.listen.clone()
+                    };
+                    let ws_url = instance_ws_url(&inst, &listen);
                     onebot_instances.push(OneBotInstanceStatus {
                         id: inst.id.clone(),
                         name: inst.name,
@@ -302,7 +310,7 @@ impl CollectorManager {
                         configured,
                         mode: inst.mode,
                         transport: inst.transport,
-                        listen: inst.listen,
+                        listen,
                         forward_url: inst.forward_url,
                         ws_url,
                         use_for_push,
@@ -370,9 +378,9 @@ impl CollectorManager {
             .ok_or_else(|| format!("无效的传输方式: {}", inst.transport))?;
         let db = relay_db_path_for(&inst.id, cfg.onebot_instances.len())?;
 
-        // forward_ws 实例不独占用户配置的反向监听端口，避免多实例端口碰撞。
+        // forward_ws 实例无需本地监听端口，跳过绑定以避免多实例端口碰撞。
         let listen = if transport == RelayTransport::ForwardWs {
-            "127.0.0.1:0".to_string()
+            String::new()
         } else {
             inst.listen.clone()
         };
@@ -395,8 +403,11 @@ impl CollectorManager {
             bot_enabled: inst.bot_enabled,
         };
 
-        let mut guard = self.instances.lock().await;
-        if let Some(old) = guard.remove(&inst.id) {
+        let old = {
+            let mut guard = self.instances.lock().await;
+            guard.remove(&inst.id)
+        };
+        if let Some(old) = old {
             self.instance_logs
                 .lock()
                 .await
@@ -407,7 +418,13 @@ impl CollectorManager {
         match start_relay(relay_cfg).await {
             Ok(handle) => {
                 self.instance_errors.lock().await.remove(&inst.id);
-                guard.insert(inst.id, handle);
+                let stale = {
+                    let mut guard = self.instances.lock().await;
+                    guard.insert(inst.id, handle)
+                };
+                if let Some(stale) = stale {
+                    stale.stop().await;
+                }
                 Ok(())
             }
             Err(e) => {

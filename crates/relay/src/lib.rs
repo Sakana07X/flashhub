@@ -173,8 +173,8 @@ impl Default for RelayConfig {
 
 #[derive(Debug, Deserialize)]
 struct RawRelayConfig {
-    #[serde(default = "default_listen")]
-    listen: String,
+    #[serde(default)]
+    listen: Option<String>,
     db: PathBuf,
     server: String,
     #[serde(default)]
@@ -224,8 +224,12 @@ impl<'de> Deserialize<'de> for RelayConfig {
                 raw.bot_enabled.unwrap_or(true),
             )
         };
+        let listen = raw.listen.unwrap_or_else(|| match raw.transport {
+            RelayTransport::ReverseWs => default_listen(),
+            RelayTransport::ForwardWs => String::new(),
+        });
         Ok(Self {
-            listen: raw.listen,
+            listen,
             db: raw.db,
             server: raw.server,
             token: raw.token,
@@ -694,15 +698,21 @@ pub struct RelayHandle {
     telemetry: Arc<RuntimeTelemetry>,
     self_id: Arc<AtomicI64>,
     local: Arc<Mutex<Option<LocalSlot>>>,
+    bound_addr: Option<SocketAddr>,
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl RelayHandle {
-    /// 实际绑定的本地监听地址（正向 WS 未绑定时为 `127.0.0.1:0` 或 `0.0.0.0:0`）。
+    /// 实际绑定的本地监听地址（正向 WS 跳过绑定时为 `127.0.0.1:0` 占位）。
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// 实际绑定的本地监听地址；`forward_ws` 跳过本地绑定时返回 `None`。
+    pub fn bound_addr(&self) -> Option<SocketAddr> {
+        self.bound_addr
     }
 
     /// 本地协议端是否已连入（反向 WS 有活动连接或正向 WS 已连上协议端）。
@@ -838,10 +848,11 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
             }
         }
     };
-    let local_addr = match &listener {
-        Some(l) => l.local_addr()?,
-        None => SocketAddr::from(([127, 0, 0, 1], 0)),
+    let bound_addr = match &listener {
+        Some(l) => Some(l.local_addr()?),
+        None => None,
     };
+    let local_addr = bound_addr.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
 
     let pool = flash_hub_core::store::open(&cfg.db).await?;
     outbox::init(&pool).await?;
@@ -900,7 +911,7 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
             cfg: cfg.clone(),
             stats: stats.clone(),
             self_id: self_id.clone(),
-            local_addr,
+            bound_addr,
             name: name.to_string(),
             token: token.to_string(),
             telemetry: telemetry.clone(),
@@ -960,8 +971,11 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         .as_deref()
         .map(sanitize_log_text)
         .unwrap_or_else(|| "none".into());
+    let listen_display = bound_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "none".into());
     tracing::info!(
-        listen = %local_addr,
+        listen = %listen_display,
         server = %cfg.server,
         db = %cfg.db.display(),
         account = %cfg.account,
@@ -972,7 +986,7 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         "relay 已启动"
     );
     telemetry.push_log(format!(
-        "relay 已启动: listen={local_addr} account={} mode={} transport={} server={} upstream={upstream_display}",
+        "relay 已启动: listen={listen_display} account={} mode={} transport={} server={} upstream={upstream_display}",
         cfg.account,
         cfg.mode.as_str(),
         cfg.transport.as_str(),
@@ -986,6 +1000,7 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         telemetry,
         self_id,
         local,
+        bound_addr,
         local_addr,
         shutdown_tx,
         tasks,
@@ -997,7 +1012,7 @@ struct HeartbeatContext {
     cfg: Arc<RelayConfig>,
     stats: Arc<RelayStats>,
     self_id: Arc<AtomicI64>,
-    local_addr: SocketAddr,
+    bound_addr: Option<SocketAddr>,
     name: String,
     token: String,
     telemetry: Arc<RuntimeTelemetry>,
@@ -1010,7 +1025,7 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
         cfg,
         stats,
         self_id,
-        local_addr,
+        bound_addr,
         name,
         token,
         telemetry,
@@ -1053,7 +1068,7 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
                 "forwarded": h.forwarded,
                 "failed": h.failed,
                 "blocked_sends": h.blocked_sends,
-                "listen": local_addr.to_string(),
+                "listen": bound_addr.map(|a| a.to_string()).unwrap_or_default(),
                 "account": cfg.account,
                 "mode": cfg.mode.as_str(),
                 "transport": cfg.transport.as_str(),
@@ -1765,6 +1780,17 @@ bot_enabled = true
         assert_eq!(alias_cfg.mode, RelayMode::ReceiveOnly);
         assert!(!alias_cfg.use_for_push);
         assert!(!alias_cfg.bot_enabled);
+        assert_eq!(alias_cfg.listen, "127.0.0.1:6198");
+
+        let fw_toml = r#"
+db = "fw.sqlite"
+server = "https://hub.example.org:8443"
+transport = "forward_ws"
+forward_url = "ws://127.0.0.1:3001"
+"#;
+        let fw_cfg: RelayConfig = toml::from_str(fw_toml).unwrap();
+        assert_eq!(fw_cfg.transport, RelayTransport::ForwardWs);
+        assert!(fw_cfg.listen.is_empty());
     }
 
     #[test]

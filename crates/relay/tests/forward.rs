@@ -667,3 +667,123 @@ async fn forward_ws_connects_to_mock_client_and_bidirectional_sends_ingested_hea
     handle.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn two_concurrent_forward_ws_instances_do_not_conflict() {
+    let dir = fresh_dir("two-forward-ws");
+    let ingest_hits = Arc::new(AtomicUsize::new(0));
+
+    let msg_with_self = |self_id: i64, msg_id: i64, text: &str| {
+        json!({
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": self_id,
+            "group_id": 20002,
+            "user_id": 30003,
+            "message_id": msg_id,
+            "time": 1_700_000_001,
+            "message": [{"type": "text", "data": {"text": text}}],
+            "raw_message": text,
+            "sender": {"nickname": "测试号"}
+        })
+        .to_string()
+    };
+
+    let m1 = msg_with_self(20001, 801, "实例A事件");
+    let m2 = msg_with_self(20002, 802, "实例B事件");
+
+    let app = Router::new()
+        .route(
+            "/api/ingest",
+            post(
+                |State(hits): State<Arc<AtomicUsize>>, Json(_): Json<Value>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route(
+            "/mock-a",
+            get(move |ws: WebSocketUpgrade| {
+                let payload = m1.clone();
+                async move {
+                    ws.on_upgrade(move |mut sock| async move {
+                        let _ = sock.send(AxumWsMsg::Text(payload.into())).await;
+                        while let Some(Ok(_)) = sock.next().await {}
+                    })
+                }
+            }),
+        )
+        .route(
+            "/mock-b",
+            get(move |ws: WebSocketUpgrade| {
+                let payload = m2.clone();
+                async move {
+                    ws.on_upgrade(move |mut sock| async move {
+                        let _ = sock.send(AxumWsMsg::Text(payload.into())).await;
+                        while let Some(Ok(_)) = sock.next().await {}
+                    })
+                }
+            }),
+        )
+        .with_state(ingest_hits.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg_a = RelayConfig {
+        listen: String::new(),
+        db: dir.join("fw-a.sqlite"),
+        server: format!("http://{srv_addr}"),
+        token: Some("test-token".into()),
+        account: "fw-a".into(),
+        batch: 20,
+        poll_secs: 1,
+        mode: RelayMode::ReceiveOnly,
+        transport: RelayTransport::ForwardWs,
+        forward_url: Some(format!("ws://{srv_addr}/mock-a")),
+        ..Default::default()
+    };
+    let cfg_b = RelayConfig {
+        listen: "none".into(),
+        db: dir.join("fw-b.sqlite"),
+        server: format!("http://{srv_addr}"),
+        token: Some("test-token".into()),
+        account: "fw-b".into(),
+        batch: 20,
+        poll_secs: 1,
+        mode: RelayMode::ReceiveOnly,
+        transport: RelayTransport::ForwardWs,
+        forward_url: Some(format!("ws://{srv_addr}/mock-b")),
+        ..Default::default()
+    };
+
+    let (res_a, res_b) = tokio::join!(start_relay(cfg_a), start_relay(cfg_b));
+    let handle_a = res_a.expect("forward_ws instance A should start");
+    let handle_b = res_b.expect("forward_ws instance B should start");
+
+    assert!(handle_a.bound_addr().is_none());
+    assert!(handle_b.bound_addr().is_none());
+
+    for _ in 0..30 {
+        if ingest_hits.load(Ordering::SeqCst) >= 2
+            && handle_a.client_connected()
+            && handle_b.client_connected()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(handle_a.client_connected());
+    assert!(handle_b.client_connected());
+    assert_eq!(handle_a.self_id().as_deref(), Some("20001"));
+    assert_eq!(handle_b.self_id().as_deref(), Some("20002"));
+    assert_eq!(ingest_hits.load(Ordering::SeqCst), 2);
+
+    tokio::join!(handle_a.stop(), handle_b.stop());
+    let _ = std::fs::remove_dir_all(&dir);
+}
