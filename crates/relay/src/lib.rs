@@ -1,21 +1,24 @@
-//! 采集端本地转存（Q5）：OneBot 事件先落 SQLite，再由后台任务转发到服务端 `/api/ingest`。
+//! 采集端通用 OneBot v11 中继（Q5）：支持反向 WS 与正向 WS、标准 `access_token` 鉴权、
+//! 三模式严格边界（`receive_only` / `bidirectional` / `send_only`）、本地 SQLite `outbox` 断网补投与上游 WS 桥接。
 //!
-//! 协议端（SnowLuma 等）把反向 WS 指向本进程（或内嵌运行态）；本模块只做三件事：
-//! 1. 收事件，`normalize` 成与服务端同构的 ingest 请求，`outbox` 去重入队；
-//! 2. 后台按退避阶梯重发，服务端恢复后自动补齐；
-//! 3. 提供 `/healthz` 暴露队列深度，并在配置 `heartbeat_name` 时向服务端汇报采集器心跳。
+//! 兼容任意标准 OneBot v11 协议端（如 NapCat、LLOneBot、Lagrange 等），不绑定任何单一实现：
+//! 1. `receive_only`（只收不发）：事件落本地 `outbox` → `POST /api/ingest`，绝不连上游发送 WS，拦截一切下行动作；
+//! 2. `bidirectional`（可收可发）：事件落本地 `outbox` → `POST /api/ingest`，同时维护上游 WS（下行动作 + `echo` 回执 + 可选上行消息透传）；
+//! 3. `send_only`（只发不收）：绝不入本地 `outbox` 或 `POST /api/ingest`，仅维护上游 WS 桥接与可选上行消息透传。
 //!
-//! 这里不保存任何密钥；`token` 仅用于请求头，日志会自动脱敏查询参数中的 `access_token`。
+//! 本模块不保存任何明文密钥到日志；日志会自动脱敏查询参数中的 `access_token`。
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -23,46 +26,222 @@ use flash_hub_core::ingest::normalize;
 use flash_hub_core::onebot::event::Event;
 use flash_hub_core::outbox;
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, Request as HttpRequest};
 
 const MAX_LOG_ENTRIES: usize = 80;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// OneBot 中继工作模式，决定事件入库与上下行通道硬边界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayMode {
+    /// 只收不发：仅本地入队并转发 `/api/ingest`，绝不连接上游发送 WS，拦截一切下行发送帧。
+    ReceiveOnly,
+    /// 可收可发：事件落本地队列补投 `/api/ingest`，同时维护上游 WS 桥接与可选实时机器人透传。
+    #[default]
+    Bidirectional,
+    /// 只发不收：绝不写本地 `outbox` 或 `/api/ingest`，仅维护上游 WS 桥接与可选实时机器人透传。
+    SendOnly,
+}
+
+impl RelayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReceiveOnly => "receive_only",
+            Self::Bidirectional => "bidirectional",
+            Self::SendOnly => "send_only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "receive_only" | "readonly" => Some(Self::ReceiveOnly),
+            "bidirectional" | "interactive" => Some(Self::Bidirectional),
+            "send_only" => Some(Self::SendOnly),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RelayMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "无效的 mode `{raw}`，仅允许 receive_only / bidirectional / send_only"
+            ))
+        })
+    }
+}
+
+/// OneBot 本地协议端连接方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayTransport {
+    /// 反向 WS：本进程监听本地端口，等待标准 OneBot v11 协议端连入。
+    #[default]
+    ReverseWs,
+    /// 正向 WS：本进程主动连接协议端暴露的 WS 地址。
+    ForwardWs,
+}
+
+impl RelayTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReverseWs => "reverse_ws",
+            Self::ForwardWs => "forward_ws",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reverse_ws" => Some(Self::ReverseWs),
+            "forward_ws" => Some(Self::ForwardWs),
+            _ => None,
+        }
+    }
+}
 
 /// 运行配置，来自 TOML 或桌面端组装。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RelayConfig {
     /// 监听地址，默认只绑本机。
-    #[serde(default = "default_listen")]
     pub listen: String,
     /// 本地队列文件；相对路径以配置文件所在目录为准。
     pub db: PathBuf,
     /// 服务端根地址，例如 https://flashhub.example.com:8443
     pub server: String,
     /// 采集令牌（服务端 x-collector-token）。
-    #[serde(default)]
     pub token: Option<String>,
-    /// 只接受这个账号路径：small / big。
-    #[serde(default = "default_account")]
+    /// 实例 / 账号路径标识（例如 small / big 或自定义实例 ID）。
     pub account: String,
     /// 单批最多转发条数。
-    #[serde(default = "default_batch")]
     pub batch: i64,
     /// 空闲轮询间隔（秒）。
-    #[serde(default = "default_poll")]
     pub poll_secs: u64,
-    /// 上游服务端的 OneBot 反向 WS 地址；设置后本进程同时充当协议端，
-    /// 让服务端的推送 / 问答动作仍能下发给本地协议端。
-    #[serde(default)]
+    /// 上游服务端的 OneBot 反向 WS 地址；未填时在可发送模式下自动按 `server` 推导。
     pub upstream: Option<String>,
     /// 可选采集器心跳名；非空且 `token` 非空时每 30 秒向服务端汇报心跳。
-    #[serde(default)]
     pub heartbeat_name: Option<String>,
+    /// 工作模式：`receive_only` / `bidirectional` / `send_only`。
+    pub mode: RelayMode,
+    /// 本地协议端接入方式：`reverse_ws` / `forward_ws`。
+    pub transport: RelayTransport,
+    /// 正向 WS 模式下协议端 WS 地址（`ws://` 或 `wss://`）。
+    pub forward_url: Option<String>,
+    /// 标准 OneBot v11 鉴权令牌。
+    pub access_token: Option<String>,
+    /// 是否允许作为服务端主动推送通道（`receive_only` 运行时强制 `false`）。
+    pub use_for_push: bool,
+    /// 是否将消息事件实时透传给服务端触发机器人响应（`receive_only` 运行时强制 `false`）。
+    pub bot_enabled: bool,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            db: PathBuf::from("relay.sqlite"),
+            server: String::new(),
+            token: None,
+            account: default_account(),
+            batch: default_batch(),
+            poll_secs: default_poll(),
+            upstream: None,
+            heartbeat_name: None,
+            mode: RelayMode::Bidirectional,
+            transport: RelayTransport::ReverseWs,
+            forward_url: None,
+            access_token: None,
+            use_for_push: true,
+            bot_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRelayConfig {
+    #[serde(default = "default_listen")]
+    listen: String,
+    db: PathBuf,
+    server: String,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default = "default_account")]
+    account: String,
+    #[serde(default = "default_batch")]
+    batch: i64,
+    #[serde(default = "default_poll")]
+    poll_secs: u64,
+    #[serde(default)]
+    upstream: Option<String>,
+    #[serde(default)]
+    heartbeat_name: Option<String>,
+    #[serde(default)]
+    mode: Option<RelayMode>,
+    #[serde(default)]
+    transport: RelayTransport,
+    #[serde(default)]
+    forward_url: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    use_for_push: Option<bool>,
+    #[serde(default)]
+    bot_enabled: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for RelayConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawRelayConfig::deserialize(deserializer)?;
+        let mode = raw.mode.unwrap_or_else(|| {
+            if raw.account.trim().eq_ignore_ascii_case("big") {
+                RelayMode::ReceiveOnly
+            } else {
+                RelayMode::Bidirectional
+            }
+        });
+        let (use_for_push, bot_enabled) = if mode == RelayMode::ReceiveOnly {
+            (false, false)
+        } else {
+            (
+                raw.use_for_push.unwrap_or(true),
+                raw.bot_enabled.unwrap_or(true),
+            )
+        };
+        Ok(Self {
+            listen: raw.listen,
+            db: raw.db,
+            server: raw.server,
+            token: raw.token,
+            account: raw.account,
+            batch: raw.batch,
+            poll_secs: raw.poll_secs,
+            upstream: raw.upstream,
+            heartbeat_name: raw.heartbeat_name,
+            mode,
+            transport: raw.transport,
+            forward_url: raw.forward_url,
+            access_token: raw.access_token,
+            use_for_push,
+            bot_enabled,
+        })
+    }
 }
 
 fn default_listen() -> String {
@@ -78,6 +257,24 @@ fn default_poll() -> u64 {
     2
 }
 
+fn clean_opt(opt: &Option<String>) -> Option<String> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn validate_ws_url(raw: &str, label: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(raw).map_err(|e| anyhow::anyhow!("{label}格式无效: {e}"))?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        anyhow::bail!("{label}仅支持 ws:// 或 wss:// 协议");
+    }
+    if !parsed.has_host() || parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("{label}缺少有效主机名");
+    }
+    Ok(())
+}
+
 impl RelayConfig {
     /// 读配置；`db` 相对路径解析为配置文件同目录。
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -89,11 +286,29 @@ impl RelayConfig {
             let base = path.parent().unwrap_or_else(|| Path::new("."));
             cfg.db = base.join(&cfg.db);
         }
+        cfg.normalize();
         cfg.validate()?;
         Ok(cfg)
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
+    /// 归一化运行配置并强制落盘 `receive_only` 防线。
+    pub fn normalize(&mut self) {
+        self.listen = self.listen.trim().to_string();
+        self.server = self.server.trim().to_string();
+        self.account = self.account.trim().to_string();
+        self.token = clean_opt(&self.token);
+        self.upstream = clean_opt(&self.upstream);
+        self.heartbeat_name = clean_opt(&self.heartbeat_name);
+        self.forward_url = clean_opt(&self.forward_url);
+        self.access_token = clean_opt(&self.access_token);
+        if self.mode == RelayMode::ReceiveOnly {
+            self.use_for_push = false;
+            self.bot_enabled = false;
+        }
+    }
+
+    /// 校验配置合法性。
+    pub fn validate(&self) -> anyhow::Result<()> {
         if self.server.trim().is_empty() {
             anyhow::bail!("server 不能为空");
         }
@@ -103,21 +318,44 @@ impl RelayConfig {
         if self.account.trim().is_empty() {
             anyhow::bail!("account 不能为空");
         }
+        if self.transport == RelayTransport::ReverseWs && self.listen.trim().is_empty() {
+            anyhow::bail!("reverse_ws 模式下 listen 不能为空");
+        }
+        if self.transport == RelayTransport::ForwardWs {
+            let url = self
+                .forward_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("forward_ws 模式下 forward_url 不能为空"))?;
+            validate_ws_url(url, "forward_url ")?;
+        }
+        if let Some(up) = self
+            .upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_ws_url(up, "upstream ")?;
+        }
         Ok(())
     }
 }
 
-/// 累计计数，供 /healthz 展示。
+/// 累计计数，供 /healthz 与运行状态展示。
 #[derive(Debug, Default)]
 pub struct RelayStats {
     pub forwarded: AtomicU64,
     pub failed: AtomicU64,
     pub dead: AtomicU64,
+    pub blocked_sends: AtomicU64,
 }
 
 #[derive(Debug, Default)]
 struct RuntimeTelemetry {
     last_heartbeat_at: AtomicI64,
+    client_connected: AtomicBool,
+    upstream_connected: AtomicBool,
     last_error: StdMutex<Option<String>>,
     logs: StdMutex<VecDeque<String>>,
 }
@@ -306,6 +544,9 @@ async fn forward_once_inner(
     stats: &RelayStats,
     telemetry: Option<&RuntimeTelemetry>,
 ) -> anyhow::Result<usize> {
+    if cfg.mode == RelayMode::SendOnly {
+        return Ok(0);
+    }
     let now = now_ms();
     outbox::evict(pool, now).await?;
     let rows = outbox::due(pool, now, cfg.batch).await?;
@@ -392,10 +633,16 @@ async fn run_forwarder_with_shutdown(
 pub struct Health {
     pub ok: bool,
     pub account: String,
+    pub mode: String,
+    pub transport: String,
+    pub client_connected: bool,
+    pub upstream_connected: bool,
+    pub self_id: Option<String>,
     pub pending: i64,
     pub dead: i64,
     pub forwarded: u64,
     pub failed: u64,
+    pub blocked_sends: u64,
 }
 
 /// 组装健康信息。
@@ -404,24 +651,34 @@ pub async fn health(pool: &SqlitePool, cfg: &RelayConfig, stats: &RelayStats) ->
     Health {
         ok: s.dead == 0,
         account: cfg.account.clone(),
+        mode: cfg.mode.as_str().to_string(),
+        transport: cfg.transport.as_str().to_string(),
+        client_connected: false,
+        upstream_connected: false,
+        self_id: None,
         pending: s.pending,
         dead: s.dead,
         forwarded: stats.forwarded.load(Ordering::Relaxed),
         failed: stats.failed.load(Ordering::Relaxed),
+        blocked_sends: stats.blocked_sends.load(Ordering::Relaxed),
     }
 }
 
 #[derive(Clone)]
-struct AppState {
+struct LocalSlot {
+    conn_id: u64,
+    tx: mpsc::Sender<String>,
+}
+
+#[derive(Clone)]
+struct SessionCtx {
     cfg: Arc<RelayConfig>,
     pool: SqlitePool,
     stats: Arc<RelayStats>,
     telemetry: Arc<RuntimeTelemetry>,
-    /// 最近一次事件里的 self_id，供 action 回包使用。
     self_id: Arc<AtomicI64>,
-    /// 当前本地连接的下行通道：上游动作帧写这里。
-    local: Arc<Mutex<Option<mpsc::Sender<String>>>>,
-    /// 本地连接的回复帧写这里，由 bridge 转给上游。
+    conn_seq: Arc<AtomicU64>,
+    local: Arc<Mutex<Option<LocalSlot>>>,
     up_tx: mpsc::Sender<String>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -429,26 +686,63 @@ struct AppState {
 /// 可优雅停止的内嵌运行态句柄。
 pub type RelayRuntime = RelayHandle;
 
-/// 内嵌 relay 运行时句柄，提供健康状态、脱敏日志与优雅停止控制。
+/// 内嵌 relay 运行时句柄，提供健康状态、遥测指标、脱敏日志与优雅停止控制。
 pub struct RelayHandle {
     cfg: Arc<RelayConfig>,
     pool: SqlitePool,
     stats: Arc<RelayStats>,
     telemetry: Arc<RuntimeTelemetry>,
+    self_id: Arc<AtomicI64>,
+    local: Arc<Mutex<Option<LocalSlot>>>,
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl RelayHandle {
-    /// 实际绑定的本地监听地址。
+    /// 实际绑定的本地监听地址（正向 WS 未绑定时为 `127.0.0.1:0` 或 `0.0.0.0:0`）。
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    /// 本地协议端是否已连入（反向 WS 有活动连接或正向 WS 已连上协议端）。
+    pub fn client_connected(&self) -> bool {
+        self.telemetry.client_connected.load(Ordering::Relaxed)
+    }
+
+    /// 服务端上游 WS 是否已连接。
+    pub fn upstream_connected(&self) -> bool {
+        self.telemetry.upstream_connected.load(Ordering::Relaxed)
+    }
+
+    /// 最近从事件中识别到的机器人自身 `self_id`。
+    pub fn self_id(&self) -> Option<String> {
+        let id = self.self_id.load(Ordering::Relaxed);
+        (id != 0).then(|| id.to_string())
+    }
+
+    /// `receive_only` 模式下累计拦截的下行发送动作计数。
+    pub fn blocked_sends(&self) -> u64 {
+        self.stats.blocked_sends.load(Ordering::Relaxed)
+    }
+
+    /// 当前运行模式。
+    pub fn mode(&self) -> RelayMode {
+        self.cfg.mode
+    }
+
+    /// 当前本地协议端传输方式。
+    pub fn transport(&self) -> RelayTransport {
+        self.cfg.transport
+    }
+
     /// 读取当前队列与转发健康状态。
     pub async fn health(&self) -> Health {
-        health(&self.pool, &self.cfg, &self.stats).await
+        let mut h = health(&self.pool, &self.cfg, &self.stats).await;
+        h.client_connected = self.client_connected();
+        h.upstream_connected = self.upstream_connected();
+        h.self_id = self.self_id();
+        h
     }
 
     /// 最近一次向服务端上报心跳成功的 Unix 毫秒时间戳。
@@ -466,6 +760,18 @@ impl RelayHandle {
         self.telemetry.recent_logs()
     }
 
+    /// 向本地协议端投递下行动作帧；`receive_only` 模式下强制拦截、累计 `blocked_sends` 并记录审计日志。
+    pub async fn try_send_downstream(&self, frame: &str) -> bool {
+        dispatch_downstream(
+            &self.local,
+            self.cfg.mode,
+            &self.stats,
+            &self.telemetry,
+            frame.to_string(),
+        )
+        .await
+    }
+
     /// 发送优雅停止信号，等待任务结束并释放监听端口与 SQLite 连接池。
     pub async fn stop(self) {
         let _ = self.shutdown_tx.send(true);
@@ -478,13 +784,64 @@ impl RelayHandle {
     }
 }
 
-/// 启动可嵌入的 relay 运行时；先绑定监听端口，再拉起服务、转发、上游桥接与心跳任务。
-pub async fn start_relay(cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
+fn derive_upstream_url(server: &str, account: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(server.trim()).ok()?;
+    let ws_scheme = match url.scheme() {
+        "http" => "ws",
+        "https" => "wss",
+        _ => return None,
+    };
+    url.set_scheme(ws_scheme).ok()?;
+    let base_path = url.path().trim_end_matches('/');
+    let next_path = format!("{base_path}/onebot/{account}");
+    url.set_path(&next_path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+fn resolve_upstream_url(cfg: &RelayConfig) -> Option<String> {
+    if cfg.mode == RelayMode::ReceiveOnly {
+        return None;
+    }
+    if let Some(u) = cfg
+        .upstream
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(u.to_string());
+    }
+    derive_upstream_url(&cfg.server, &cfg.account)
+}
+
+/// 启动可嵌入的 relay 运行时；按 `transport` 绑定本地端口或拉起正向 WS，并启动队列转发、上游桥接与心跳任务。
+pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
+    cfg.normalize();
     cfg.validate()?;
-    let listener = tokio::net::TcpListener::bind(&cfg.listen)
-        .await
-        .map_err(|e| anyhow::anyhow!("监听 {} 失败: {e}", cfg.listen))?;
-    let local_addr = listener.local_addr()?;
+
+    let listener = match cfg.transport {
+        RelayTransport::ReverseWs => Some(
+            tokio::net::TcpListener::bind(&cfg.listen)
+                .await
+                .map_err(|e| anyhow::anyhow!("监听 {} 失败: {e}", cfg.listen))?,
+        ),
+        RelayTransport::ForwardWs => {
+            if !cfg.listen.trim().is_empty() && !cfg.listen.eq_ignore_ascii_case("none") {
+                Some(
+                    tokio::net::TcpListener::bind(&cfg.listen)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("监听 {} 失败: {e}", cfg.listen))?,
+                )
+            } else {
+                None
+            }
+        }
+    };
+    let local_addr = match &listener {
+        Some(l) => l.local_addr()?,
+        None => SocketAddr::from(([127, 0, 0, 1], 0)),
+    };
 
     let pool = flash_hub_core::store::open(&cfg.db).await?;
     outbox::init(&pool).await?;
@@ -492,33 +849,40 @@ pub async fn start_relay(cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
     let cfg = Arc::new(cfg);
     let stats = Arc::new(RelayStats::default());
     let telemetry = Arc::new(RuntimeTelemetry::default());
+    let self_id = Arc::new(AtomicI64::new(0));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let (up_tx, up_rx) = mpsc::channel::<String>(256);
-    let local: Arc<Mutex<Option<mpsc::Sender<String>>>> = Arc::new(Mutex::new(None));
+    let local: Arc<Mutex<Option<LocalSlot>>> = Arc::new(Mutex::new(None));
+    let conn_seq = Arc::new(AtomicU64::new(0));
 
     let mut tasks = Vec::new();
-    tasks.push(tokio::spawn(run_forwarder_with_shutdown(
-        pool.clone(),
-        cfg.clone(),
-        stats.clone(),
-        Some(telemetry.clone()),
-        shutdown_rx.clone(),
-    )));
-
-    if let Some(url) = cfg
-        .upstream
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        tasks.push(tokio::spawn(bridge(
-            url.to_string(),
-            local.clone(),
-            up_rx,
-            telemetry.clone(),
+    // 仅 ReceiveOnly / Bidirectional 会写入 outbox 与 POST /api/ingest；SendOnly 绝不触发入库转发。
+    if cfg.mode != RelayMode::SendOnly {
+        tasks.push(tokio::spawn(run_forwarder_with_shutdown(
+            pool.clone(),
+            cfg.clone(),
+            stats.clone(),
+            Some(telemetry.clone()),
             shutdown_rx.clone(),
         )));
+    } else {
+        drop(up_tx.clone());
+    }
+
+    let resolved_upstream = resolve_upstream_url(&cfg);
+    if let Some(url) = resolved_upstream.as_ref() {
+        tasks.push(tokio::spawn(bridge(BridgeContext {
+            url: url.clone(),
+            cfg: cfg.clone(),
+            stats: stats.clone(),
+            local: local.clone(),
+            up_rx,
+            telemetry: telemetry.clone(),
+            shutdown_rx: shutdown_rx.clone(),
+        })));
+    } else {
+        drop(up_rx);
     }
 
     if let (Some(name), Some(token)) = (
@@ -535,6 +899,7 @@ pub async fn start_relay(cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
             pool: pool.clone(),
             cfg: cfg.clone(),
             stats: stats.clone(),
+            self_id: self_id.clone(),
             local_addr,
             name: name.to_string(),
             token: token.to_string(),
@@ -543,37 +908,55 @@ pub async fn start_relay(cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         })));
     }
 
-    let state = AppState {
+    let ctx = SessionCtx {
         cfg: cfg.clone(),
         pool: pool.clone(),
         stats: stats.clone(),
         telemetry: telemetry.clone(),
-        self_id: Arc::new(AtomicI64::new(0)),
-        local,
+        self_id: self_id.clone(),
+        conn_seq,
+        local: local.clone(),
         up_tx,
         shutdown_rx: shutdown_rx.clone(),
     };
-    let app = Router::new()
-        .route("/onebot/{account}", get(onebot_ws))
-        .route("/healthz", get(healthz))
-        .with_state(state);
 
-    let mut server_shutdown = shutdown_rx;
-    let server_telemetry = telemetry.clone();
-    tasks.push(tokio::spawn(async move {
-        let res = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = server_shutdown.changed().await;
-            })
-            .await;
-        if let Err(e) = res {
-            tracing::warn!("relay HTTP 服务异常退出: {e}");
-            server_telemetry.record_error(format!("HTTP 服务异常退出: {e}"));
-        }
-    }));
+    if let Some(listener) = listener {
+        let app = match cfg.transport {
+            RelayTransport::ReverseWs => Router::new()
+                .route("/onebot/{account}", get(onebot_ws_with_account))
+                .route("/", get(onebot_ws_root))
+                .route("/healthz", get(healthz))
+                .with_state(ctx.clone()),
+            RelayTransport::ForwardWs => Router::new()
+                .route("/healthz", get(healthz))
+                .with_state(ctx.clone()),
+        };
 
-    let upstream_display = cfg
-        .upstream
+        let mut server_shutdown = shutdown_rx.clone();
+        let server_telemetry = telemetry.clone();
+        tasks.push(tokio::spawn(async move {
+            let res = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = server_shutdown.changed().await;
+                })
+                .await;
+            if let Err(e) = res {
+                tracing::warn!("relay HTTP 服务异常退出: {e}");
+                server_telemetry.record_error(format!("HTTP 服务异常退出: {e}"));
+            }
+        }));
+    }
+
+    if cfg.transport == RelayTransport::ForwardWs {
+        tasks.push(tokio::spawn(run_forward_ws_client(ctx)));
+    }
+
+    let upstream_display = resolved_upstream
+        .as_deref()
+        .map(sanitize_log_text)
+        .unwrap_or_else(|| "none".into());
+    let forward_display = cfg
+        .forward_url
         .as_deref()
         .map(sanitize_log_text)
         .unwrap_or_else(|| "none".into());
@@ -582,12 +965,18 @@ pub async fn start_relay(cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         server = %cfg.server,
         db = %cfg.db.display(),
         account = %cfg.account,
+        mode = %cfg.mode.as_str(),
+        transport = %cfg.transport.as_str(),
+        forward_url = %forward_display,
         upstream = %upstream_display,
         "relay 已启动"
     );
     telemetry.push_log(format!(
-        "relay 已启动: listen={local_addr} account={} server={} upstream={upstream_display}",
-        cfg.account, cfg.server
+        "relay 已启动: listen={local_addr} account={} mode={} transport={} server={} upstream={upstream_display}",
+        cfg.account,
+        cfg.mode.as_str(),
+        cfg.transport.as_str(),
+        cfg.server
     ));
 
     Ok(RelayHandle {
@@ -595,6 +984,8 @@ pub async fn start_relay(cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         pool,
         stats,
         telemetry,
+        self_id,
+        local,
         local_addr,
         shutdown_tx,
         tasks,
@@ -605,6 +996,7 @@ struct HeartbeatContext {
     pool: SqlitePool,
     cfg: Arc<RelayConfig>,
     stats: Arc<RelayStats>,
+    self_id: Arc<AtomicI64>,
     local_addr: SocketAddr,
     name: String,
     token: String,
@@ -617,6 +1009,7 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
         pool,
         cfg,
         stats,
+        self_id,
         local_addr,
         name,
         token,
@@ -644,6 +1037,10 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
         }
 
         let h = health(&pool, &cfg, &stats).await;
+        let sid = {
+            let v = self_id.load(Ordering::Relaxed);
+            (v != 0).then(|| v.to_string())
+        };
         let status = if h.dead > 0 { "degraded" } else { "online" };
         let body = json!({
             "name": name,
@@ -655,8 +1052,16 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
                 "dead": h.dead,
                 "forwarded": h.forwarded,
                 "failed": h.failed,
+                "blocked_sends": h.blocked_sends,
                 "listen": local_addr.to_string(),
                 "account": cfg.account,
+                "mode": cfg.mode.as_str(),
+                "transport": cfg.transport.as_str(),
+                "client_connected": telemetry.client_connected.load(Ordering::Relaxed),
+                "upstream_connected": telemetry.upstream_connected.load(Ordering::Relaxed),
+                "self_id": sid,
+                "use_for_push": cfg.use_for_push,
+                "bot_enabled": cfg.bot_enabled,
             }
         });
 
@@ -688,14 +1093,51 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
     }
 }
 
-async fn healthz(State(st): State<AppState>) -> Json<Health> {
-    Json(health(&st.pool, &st.cfg, &st.stats).await)
+async fn healthz(State(st): State<SessionCtx>) -> Json<Health> {
+    let mut h = health(&st.pool, &st.cfg, &st.stats).await;
+    h.client_connected = st.telemetry.client_connected.load(Ordering::Relaxed);
+    h.upstream_connected = st.telemetry.upstream_connected.load(Ordering::Relaxed);
+    let sid = st.self_id.load(Ordering::Relaxed);
+    h.self_id = (sid != 0).then(|| sid.to_string());
+    Json(h)
 }
 
-async fn onebot_ws(
-    ws: WebSocketUpgrade,
+fn check_ws_access_token(expected: Option<&str>, headers: &HeaderMap, uri: &Uri) -> bool {
+    let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+
+    if let Some(auth_val) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth_val.trim();
+        if trimmed.len() >= 7
+            && trimmed[..7].eq_ignore_ascii_case("bearer ")
+            && trimmed[7..].trim() == expected
+        {
+            return true;
+        }
+    }
+
+    if let Some(query) = uri.query()
+        && let Ok(parsed) = reqwest::Url::parse(&format!("http://localhost/?{query}"))
+        && parsed
+            .query_pairs()
+            .any(|(k, v)| k == "access_token" && v == expected)
+    {
+        return true;
+    }
+
+    false
+}
+
+async fn onebot_ws_with_account(
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     AxumPath(account): AxumPath<String>,
-    State(st): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    State(st): State<SessionCtx>,
 ) -> impl IntoResponse {
     if account != st.cfg.account {
         tracing::warn!(%account, want = %st.cfg.account, "账号路径不匹配，拒绝接入");
@@ -703,18 +1145,171 @@ async fn onebot_ws(
             "拒绝未匹配账号接入: account={account} want={}",
             st.cfg.account
         ));
-        return axum::http::StatusCode::NOT_FOUND.into_response();
+        return StatusCode::NOT_FOUND.into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, st))
-        .into_response()
+    if !check_ws_access_token(st.cfg.access_token.as_deref(), &headers, &uri) {
+        tracing::warn!(account = %st.cfg.account, "OneBot WS access_token 校验失败");
+        st.telemetry
+            .push_log("拒绝未授权的 OneBot WS 连接 (HTTP 401)");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match ws {
+        Ok(ws) => ws
+            .on_upgrade(move |socket| handle_reverse_socket(socket, st))
+            .into_response(),
+        Err(rej) => rej.into_response(),
+    }
 }
 
-async fn handle_socket(mut socket: WebSocket, mut st: AppState) {
-    tracing::info!(account = %st.cfg.account, "协议端已连接");
-    st.telemetry
-        .push_log(format!("协议端已连接 (account={})", st.cfg.account));
-    let (down_tx, mut down_rx) = mpsc::channel::<String>(256);
-    *st.local.lock().await = Some(down_tx);
+async fn onebot_ws_root(
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    headers: HeaderMap,
+    uri: Uri,
+    State(st): State<SessionCtx>,
+) -> impl IntoResponse {
+    if !check_ws_access_token(st.cfg.access_token.as_deref(), &headers, &uri) {
+        tracing::warn!(account = %st.cfg.account, "OneBot WS access_token 校验失败");
+        st.telemetry
+            .push_log("拒绝未授权的 OneBot WS 连接 (HTTP 401)");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match ws {
+        Ok(ws) => ws
+            .on_upgrade(move |socket| handle_reverse_socket(socket, st))
+            .into_response(),
+        Err(rej) => rej.into_response(),
+    }
+}
+
+async fn register_local_connection(st: &SessionCtx) -> (u64, mpsc::Receiver<String>) {
+    let conn_id = st.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (down_tx, down_rx) = mpsc::channel::<String>(256);
+    *st.local.lock().await = Some(LocalSlot {
+        conn_id,
+        tx: down_tx,
+    });
+    st.telemetry.client_connected.store(true, Ordering::Relaxed);
+    (conn_id, down_rx)
+}
+
+async fn unregister_local_connection(st: &SessionCtx, conn_id: u64) {
+    let mut guard = st.local.lock().await;
+    if guard.as_ref().is_some_and(|slot| slot.conn_id == conn_id) {
+        *guard = None;
+        st.telemetry
+            .client_connected
+            .store(false, Ordering::Relaxed);
+    }
+}
+
+enum FrameDisposition {
+    None,
+    ReplyLocal(String),
+}
+
+async fn process_incoming_text(
+    text: String,
+    st: &SessionCtx,
+    accepted: &mut u64,
+) -> FrameDisposition {
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return FrameDisposition::None;
+    };
+
+    // 协议端发起的 action 请求：本地直接应答，避免客户端等超时。
+    if let Some(action) = v.get("action").and_then(Value::as_str) {
+        let echo = v.get("echo").cloned().unwrap_or(Value::Null);
+        let sid = st.self_id.load(Ordering::Relaxed);
+        let reply = if action == "get_login_info" {
+            json!({"status": "ok", "retcode": 0, "data": {"user_id": sid, "nickname": "relay"}, "echo": echo})
+        } else {
+            json!({"status": "ok", "retcode": 0, "data": {}, "echo": echo})
+        };
+        return FrameDisposition::ReplyLocal(reply.to_string());
+    }
+
+    // 带 echo 的响应帧：仅非 receive_only 模式回传上游动作回执。
+    if v.get("echo").is_some() {
+        if st.cfg.mode != RelayMode::ReceiveOnly {
+            let _ = st.up_tx.try_send(text);
+        }
+        return FrameDisposition::None;
+    }
+
+    match serde_json::from_str::<Event>(&text) {
+        Ok(ev) => {
+            let raw_self_id = v.get("self_id").and_then(Value::as_i64).unwrap_or(0);
+            match &ev {
+                Event::Message(me) if me.self_id != 0 => {
+                    st.self_id.store(me.self_id, Ordering::Relaxed);
+                }
+                Event::MetaEvent(m) if m.self_id != 0 => {
+                    st.self_id.store(m.self_id, Ordering::Relaxed);
+                }
+                _ if raw_self_id != 0 => {
+                    st.self_id.store(raw_self_id, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+
+            if matches!(ev, Event::Message(_)) {
+                // 硬防线：send_only 绝不写入本地 outbox，绝不触发 /api/ingest。
+                if st.cfg.mode != RelayMode::SendOnly
+                    && let Some((key, payload)) = build_ingest(&ev)
+                {
+                    match outbox::enqueue(&st.pool, &key, &payload.to_string(), now_ms()).await {
+                        Ok(true) => {
+                            *accepted += 1;
+                            tracing::debug!(%key, "事件已入队");
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(%key, "入队失败: {e}");
+                            st.telemetry.record_error(format!("入队失败 ({key}): {e}"));
+                        }
+                    }
+                }
+
+                // 可发送实例且开启机器人响应时，将消息事件实时透传至服务端触发机器人回复。
+                if st.cfg.mode != RelayMode::ReceiveOnly && st.cfg.bot_enabled {
+                    let _ = st.up_tx.try_send(text);
+                }
+            }
+        }
+        Err(e) => tracing::debug!("忽略无法解析的帧: {e}"),
+    }
+
+    FrameDisposition::None
+}
+
+async fn dispatch_downstream(
+    local: &Arc<Mutex<Option<LocalSlot>>>,
+    mode: RelayMode,
+    stats: &RelayStats,
+    telemetry: &RuntimeTelemetry,
+    frame: String,
+) -> bool {
+    if mode == RelayMode::ReceiveOnly {
+        stats.blocked_sends.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("receive_only 模式拦截下行发送帧");
+        telemetry.push_log("[AUDIT] receive_only 模式拦截一条下行发送动作帧");
+        return false;
+    }
+    let tx = local.lock().await.as_ref().map(|slot| slot.tx.clone());
+    if let Some(tx) = tx {
+        return tx.send(frame).await.is_ok();
+    }
+    false
+}
+
+async fn handle_reverse_socket(mut socket: WebSocket, mut st: SessionCtx) {
+    tracing::info!(account = %st.cfg.account, mode = %st.cfg.mode.as_str(), "协议端已连接（反向 WS）");
+    st.telemetry.push_log(format!(
+        "协议端已连接 (transport=reverse_ws account={} mode={})",
+        st.cfg.account,
+        st.cfg.mode.as_str()
+    ));
+    let (conn_id, mut down_rx) = register_local_connection(&st).await;
     let mut accepted = 0u64;
 
     loop {
@@ -738,58 +1333,18 @@ async fn handle_socket(mut socket: WebSocket, mut st: AppState) {
                     Ok(Message::Close(_)) | Err(_) => break,
                     _ => continue,
                 };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-
-                // 协议端发起的 action 请求：本地直接应答，避免客户端等超时。
-                if let Some(action) = v.get("action").and_then(Value::as_str) {
-                    let echo = v.get("echo").cloned().unwrap_or(Value::Null);
-                    let sid = st.self_id.load(Ordering::Relaxed);
-                    let reply = if action == "get_login_info" {
-                        json!({"status": "ok", "retcode": 0, "data": {"user_id": sid, "nickname": "relay"}, "echo": echo})
-                    } else {
-                        json!({"status": "ok", "retcode": 0, "data": {}, "echo": echo})
-                    };
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-
-                // 带 echo 的响应帧：属于上游动作，原样回给服务端。
-                if v.get("echo").is_some() {
-                    let _ = st.up_tx.try_send(text);
-                    continue;
-                }
-
-                match serde_json::from_str::<Event>(&text) {
-                    Ok(ev) => {
-                        match &ev {
-                            Event::Message(me) if me.self_id != 0 => {
-                                st.self_id.store(me.self_id, Ordering::Relaxed);
-                            }
-                            Event::MetaEvent(m) if m.self_id != 0 => {
-                                st.self_id.store(m.self_id, Ordering::Relaxed);
-                            }
-                            _ => {}
-                        }
-                        if let Some((key, payload)) = build_ingest(&ev) {
-                            match outbox::enqueue(&st.pool, &key, &payload.to_string(), now_ms()).await {
-                                Ok(true) => {
-                                    accepted += 1;
-                                    tracing::debug!(%key, "事件已入队");
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    tracing::warn!(%key, "入队失败: {e}");
-                                    st.telemetry.record_error(format!("入队失败 ({key}): {e}"));
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => tracing::debug!("忽略无法解析的帧: {e}"),
+                if let FrameDisposition::ReplyLocal(reply) = process_incoming_text(text, &st, &mut accepted).await
+                    && socket.send(Message::Text(reply.into())).await.is_err()
+                {
+                    break;
                 }
             }
             Some(frame) = down_rx.recv() => {
+                if st.cfg.mode == RelayMode::ReceiveOnly {
+                    st.stats.blocked_sends.fetch_add(1, Ordering::Relaxed);
+                    st.telemetry.push_log("[AUDIT] receive_only 模式拦截下行发送动作帧");
+                    continue;
+                }
                 if socket.send(Message::Text(frame.into())).await.is_err() {
                     break;
                 }
@@ -797,29 +1352,231 @@ async fn handle_socket(mut socket: WebSocket, mut st: AppState) {
         }
     }
 
-    *st.local.lock().await = None;
-    tracing::info!(accepted, "协议端断开");
-    st.telemetry
-        .push_log(format!("协议端断开 (accepted={accepted})"));
+    unregister_local_connection(&st, conn_id).await;
+    tracing::info!(accepted, "协议端断开（反向 WS）");
+    st.telemetry.push_log(format!(
+        "协议端断开 (transport=reverse_ws accepted={accepted})"
+    ));
 }
 
-/// 维持到服务端 /onebot/{account} 的上游 WS：下行转发动作，上行回传回执。
-async fn bridge(
+fn build_forward_ws_request(
+    url: &str,
+    access_token: Option<&str>,
+) -> anyhow::Result<HttpRequest<()>> {
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| anyhow::anyhow!("构造正向 WS 请求失败: {e}"))?;
+    if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+            .map_err(|e| anyhow::anyhow!("access_token 包含非法请求头字符: {e}"))?;
+        req.headers_mut()
+            .insert(axum::http::header::AUTHORIZATION, val);
+    }
+    Ok(req)
+}
+
+async fn run_forward_ws_client(mut st: SessionCtx) {
+    let Some(raw_url) = st.cfg.forward_url.clone() else {
+        st.telemetry.record_error("forward_ws 缺少 forward_url");
+        return;
+    };
+    let clean_url = sanitize_log_text(&raw_url);
+    let mut backoff_secs = 1u64;
+
+    loop {
+        if *st.shutdown_rx.borrow() {
+            break;
+        }
+        let req = match build_forward_ws_request(&raw_url, st.cfg.access_token.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                st.telemetry.record_error(format!("{e}"));
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = st.shutdown_rx.changed() => break,
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
+                continue;
+            }
+        };
+
+        let connect_fut =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(req));
+        let connect_res = tokio::select! {
+            _ = st.shutdown_rx.changed() => break,
+            res = connect_fut => res,
+        };
+
+        match connect_res {
+            Ok(Ok((ws, _))) => {
+                backoff_secs = 1;
+                st.telemetry.clear_error();
+                tracing::info!(url = %clean_url, account = %st.cfg.account, "正向 WS 已连接协议端");
+                st.telemetry.push_log(format!(
+                    "正向 WS 已连接协议端: {clean_url} (mode={})",
+                    st.cfg.mode.as_str()
+                ));
+
+                let (conn_id, mut down_rx) = register_local_connection(&st).await;
+                let (mut sink, mut stream) = ws.split();
+                let mut accepted = 0u64;
+
+                loop {
+                    if *st.shutdown_rx.borrow() {
+                        let _ = sink.send(WsMsg::Close(None)).await;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = st.shutdown_rx.changed() => {
+                            let _ = sink.send(WsMsg::Close(None)).await;
+                            break;
+                        }
+                        incoming = stream.next() => match incoming {
+                            Some(Ok(WsMsg::Text(t))) => {
+                                if let FrameDisposition::ReplyLocal(reply) = process_incoming_text(t.to_string(), &st, &mut accepted).await
+                                    && sink.send(WsMsg::Text(reply.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some(Ok(WsMsg::Binary(b))) => {
+                                if let Ok(s) = std::str::from_utf8(&b)
+                                    && let FrameDisposition::ReplyLocal(reply) = process_incoming_text(s.to_string(), &st, &mut accepted).await
+                                    && sink.send(WsMsg::Text(reply.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some(Ok(WsMsg::Ping(p))) => {
+                                if sink.send(WsMsg::Pong(p)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None | Some(Ok(WsMsg::Close(_))) | Some(Err(_)) => break,
+                            _ => {}
+                        },
+                        Some(frame) = down_rx.recv() => {
+                            if st.cfg.mode == RelayMode::ReceiveOnly {
+                                st.stats.blocked_sends.fetch_add(1, Ordering::Relaxed);
+                                st.telemetry.push_log("[AUDIT] receive_only 模式拦截下行发送动作帧");
+                                continue;
+                            }
+                            if sink.send(WsMsg::Text(frame.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                unregister_local_connection(&st, conn_id).await;
+                tracing::warn!(url = %clean_url, accepted, "正向 WS 已断开，准备退避重连");
+                st.telemetry.push_log(format!(
+                    "正向 WS 断开 (accepted={accepted})，{backoff_secs}s 后重连: {clean_url}"
+                ));
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(url = %clean_url, "正向 WS 连接失败: {e}");
+                st.telemetry
+                    .record_error(format!("正向 WS 连接失败 ({clean_url}): {e}"));
+            }
+            Err(_) => {
+                tracing::warn!(url = %clean_url, "正向 WS 握手超时");
+                st.telemetry
+                    .record_error(format!("正向 WS 握手超时 ({clean_url})"));
+            }
+        }
+
+        if *st.shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            _ = st.shutdown_rx.changed() => break,
+        }
+        backoff_secs = (backoff_secs * 2).min(30);
+    }
+}
+
+struct BridgeContext {
     url: String,
-    local: Arc<Mutex<Option<mpsc::Sender<String>>>>,
-    mut up_rx: mpsc::Receiver<String>,
+    cfg: Arc<RelayConfig>,
+    stats: Arc<RelayStats>,
+    local: Arc<Mutex<Option<LocalSlot>>>,
+    up_rx: mpsc::Receiver<String>,
     telemetry: Arc<RuntimeTelemetry>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+fn build_upstream_request(url: &str, cfg: &RelayConfig) -> anyhow::Result<HttpRequest<()>> {
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| anyhow::anyhow!("构造上游 WS 请求失败: {e}"))?;
+    let headers = req.headers_mut();
+    if let Some(tok) = cfg
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let val = HeaderValue::from_str(tok)
+            .map_err(|e| anyhow::anyhow!("collector token 包含非法字符: {e}"))?;
+        headers.insert(HeaderName::from_static("x-collector-token"), val);
+    }
+    headers.insert(
+        HeaderName::from_static("x-onebot-mode"),
+        HeaderValue::from_static(cfg.mode.as_str()),
+    );
+    headers.insert(
+        HeaderName::from_static("x-onebot-push"),
+        HeaderValue::from_static(if cfg.use_for_push { "1" } else { "0" }),
+    );
+    headers.insert(
+        HeaderName::from_static("x-onebot-bot"),
+        HeaderValue::from_static(if cfg.bot_enabled { "1" } else { "0" }),
+    );
+    if cfg.mode == RelayMode::Bidirectional {
+        headers.insert(
+            HeaderName::from_static("x-onebot-relay-ingested"),
+            HeaderValue::from_static("1"),
+        );
+    }
+    Ok(req)
+}
+
+/// 维持到服务端 /onebot/{account} 的上游 WS：下行转发动作，上行回传回执与（可选）机器人事件。
+async fn bridge(ctx: BridgeContext) {
+    let BridgeContext {
+        url,
+        cfg,
+        stats,
+        local,
+        mut up_rx,
+        telemetry,
+        mut shutdown_rx,
+    } = ctx;
+    if cfg.mode == RelayMode::ReceiveOnly {
+        return;
+    }
+
     let clean_url = sanitize_log_text(&url);
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        let connect_fut = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio_tungstenite::connect_async(&url),
-        );
+        let req = match build_upstream_request(&url, &cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                telemetry.record_error(format!("{e}"));
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    _ = shutdown_rx.changed() => break,
+                }
+                continue;
+            }
+        };
+
+        let connect_fut =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(req));
         let connect_res = tokio::select! {
             _ = shutdown_rx.changed() => break,
             res = connect_fut => res,
@@ -827,21 +1584,27 @@ async fn bridge(
 
         match connect_res {
             Ok(Ok((ws, _))) => {
-                tracing::info!(url = %clean_url, "上游已连接");
+                telemetry.upstream_connected.store(true, Ordering::Relaxed);
+                tracing::info!(url = %clean_url, mode = %cfg.mode.as_str(), "上游已连接");
                 telemetry.push_log(format!("上游已连接: {clean_url}"));
                 let (mut sink, mut stream) = ws.split();
                 loop {
                     tokio::select! {
                         _ = shutdown_rx.changed() => {
                             let _ = sink.send(WsMsg::Close(None)).await;
+                            telemetry.upstream_connected.store(false, Ordering::Relaxed);
                             return;
                         }
                         incoming = stream.next() => match incoming {
                             Some(Ok(WsMsg::Text(t))) => {
-                                let tx = local.lock().await.clone();
-                                if let Some(tx) = tx {
-                                    let _ = tx.send(t.to_string()).await;
-                                }
+                                let _ = dispatch_downstream(
+                                    &local,
+                                    cfg.mode,
+                                    &stats,
+                                    &telemetry,
+                                    t.to_string(),
+                                )
+                                .await;
                             }
                             Some(Ok(WsMsg::Ping(p))) => {
                                 let _ = sink.send(WsMsg::Pong(p)).await;
@@ -855,18 +1618,24 @@ async fn bridge(
                                     break;
                                 }
                             }
-                            None => return,
+                            None => {
+                                telemetry.upstream_connected.store(false, Ordering::Relaxed);
+                                return;
+                            }
                         },
                     }
                 }
+                telemetry.upstream_connected.store(false, Ordering::Relaxed);
                 tracing::warn!(url = %clean_url, "上游断开，准备重连");
                 telemetry.push_log(format!("上游断开，准备重连: {clean_url}"));
             }
             Ok(Err(e)) => {
+                telemetry.upstream_connected.store(false, Ordering::Relaxed);
                 tracing::warn!(url = %clean_url, "上游连接失败: {e}");
                 telemetry.record_error(format!("上游连接失败 ({clean_url}): {e}"));
             }
             Err(_) => {
+                telemetry.upstream_connected.store(false, Ordering::Relaxed);
                 tracing::warn!(url = %clean_url, "上游连接超时");
                 telemetry.record_error(format!("上游连接超时 ({clean_url})"));
             }
@@ -960,6 +1729,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_toml_deserializes_with_mode_defaults_and_aliases() {
+        let big_toml = r#"
+listen = "127.0.0.1:6198"
+db = "relay.sqlite"
+server = "https://hub.example.org:8443"
+account = "big"
+"#;
+        let big_cfg: RelayConfig = toml::from_str(big_toml).unwrap();
+        assert_eq!(big_cfg.mode, RelayMode::ReceiveOnly);
+        assert_eq!(big_cfg.transport, RelayTransport::ReverseWs);
+        assert!(!big_cfg.use_for_push);
+        assert!(!big_cfg.bot_enabled);
+
+        let small_toml = r#"
+listen = "127.0.0.1:6198"
+db = "relay.sqlite"
+server = "https://hub.example.org:8443"
+account = "small"
+"#;
+        let small_cfg: RelayConfig = toml::from_str(small_toml).unwrap();
+        assert_eq!(small_cfg.mode, RelayMode::Bidirectional);
+        assert!(small_cfg.use_for_push);
+        assert!(small_cfg.bot_enabled);
+
+        let alias_toml = r#"
+db = "relay.sqlite"
+server = "https://hub.example.org:8443"
+mode = "readonly"
+use_for_push = true
+bot_enabled = true
+"#;
+        let alias_cfg: RelayConfig = toml::from_str(alias_toml).unwrap();
+        assert_eq!(alias_cfg.mode, RelayMode::ReceiveOnly);
+        assert!(!alias_cfg.use_for_push);
+        assert!(!alias_cfg.bot_enabled);
+    }
+
+    #[test]
+    fn derive_upstream_url_maps_http_and_https() {
+        assert_eq!(
+            derive_upstream_url("https://hub.example.org:8443/", "bot-1").as_deref(),
+            Some("wss://hub.example.org:8443/onebot/bot-1")
+        );
+        assert_eq!(
+            derive_upstream_url("http://127.0.0.1:8080/sub/", "small").as_deref(),
+            Some("ws://127.0.0.1:8080/sub/onebot/small")
+        );
+    }
+
     #[tokio::test]
     async fn start_relay_serves_healthz_redacts_logs_and_stops_cleanly() {
         let nanos = SystemTime::now()
@@ -982,6 +1801,7 @@ mod tests {
             poll_secs: 60,
             upstream: Some("ws://127.0.0.1:9/ws?access_token=my-super-secret&v=1".into()),
             heartbeat_name: None,
+            ..Default::default()
         };
 
         let handle = start_relay(cfg).await.expect("start_relay succeeds");
@@ -994,6 +1814,8 @@ mod tests {
         let body: Value = resp.json().await.expect("json healthz");
         assert_eq!(body["ok"], true);
         assert_eq!(body["account"], "small");
+        assert_eq!(body["mode"], "bidirectional");
+        assert_eq!(body["transport"], "reverse_ws");
 
         let logs = handle.recent_logs();
         let joined = logs.join("\n");
@@ -1048,6 +1870,7 @@ mod tests {
             poll_secs: 60,
             upstream: Some(format!("ws://{bh_addr}/onebot/small")),
             heartbeat_name: None,
+            ..Default::default()
         };
 
         let handle = start_relay(cfg).await.expect("start_relay succeeds");

@@ -1,35 +1,58 @@
-# 采集端转存（Q5）：relay
+# 采集端通用 OneBot v11 中继（Q5）：relay
 
-协议端（SnowLuma）直连服务端的反向 WS 有一个真实的丢消息窗口：服务端重启、网络抖动、
-WSS 断线的那几秒里，OneBot 事件只推一次，错过就没了。`flash-hub-relay` 把这层接住：
-事件先落本地 SQLite，再由后台任务带退避重发到 `POST /api/ingest`（服务端按
-`external_id` + `message_id` 幂等，重发不会重复入库）。
+任意标准 OneBot v11 协议端（如 NapCat、LLOneBot、Lagrange 等任意实现）直连服务端的 WS 存在丢消息窗口：服务端重启、网络抖动、WSS 断线的几秒里，OneBot 事件只推一次，错过就没了。`flash-hub-relay` 在采集端本地接住这层：事件先落本地 SQLite `outbox`，再由后台任务带退避重发到 `POST /api/ingest`（服务端按 `external_id` + `message_id` 幂等，重发不会重复入库）。
 
-## 拓扑
+## 双传输模式
 
+- **反向 WS（`reverse_ws`，默认）**：`relay` 监听本机回环地址（`listen`），同时开放 `/onebot/{account}` 与 `/` 两个接入路径（另保留 `/healthz`），等待协议端连入。
+- **正向 WS（`forward_ws`）**：`relay` 主动以 `tokio_tungstenite` 连接协议端暴露的 `forward_url`（`ws://` 或 `wss://`，10 秒握手超时，断线按 `1s → 30s` 指数退避重连）。
+- **标准 `access_token` 鉴权**：若配置非空 `access_token`，`reverse_ws` 在 WS 升级前校验 `Authorization: Bearer <tok>` 请求头或 `?access_token=<tok>` 查询参数（不匹配返回 HTTP `401`）；`forward_ws` 主动连接时携带 `Authorization: Bearer <tok>` 请求头。日志会自动脱敏查询参数中的 `access_token=...`。
+
+## 三模式严格边界
+
+| 模式 | 入库队列（`outbox` → `/api/ingest`） | 上游 WS（推送 / 动作 / 机器人） | 关键防线 |
+| --- | --- | --- | --- |
+| `receive_only`（只收不发） | **开启** | **绝不连接** | 强行置 `use_for_push=false`、`bot_enabled=false`；拦截一切下行动作帧并累计 `blocked_sends` 与审计日志 |
+| `bidirectional`（可收可发） | **开启** | **开启** | 握手附带 `x-onebot-relay-ingested: 1` 防服务端重复入库；支持下行动作、`echo` 回执与可选上行消息透传 |
+| `send_only`（只发不收） | **绝不写入** | **开启** | 绝不写本地 `outbox` 或 `POST /api/ingest`；转发下行动作与 `echo`，`bot_enabled=true` 时实时透传消息事件触发机器人回复 |
+
+### 拓扑示例
+
+```text
+标准 OneBot v11 协议端 ◀══(reverse_ws / forward_ws, 可选 access_token)══▶ relay
+   │                                                                        │
+   │  [receive_only / bidirectional]                                        ├──▶ outbox (SQLite) ──▶ HTTPS /api/ingest
+   │  [bidirectional / send_only]                                           └──▶ wss://<server>/onebot/{account}
+                                                                                 (附带 x-collector-token / x-onebot-*)
 ```
-SnowLuma ──ws://127.0.0.1:6198/onebot/small──▶ relay ──outbox(SQLite)──▶ HTTPS /api/ingest ──▶ 服务端
-                                              ▲                                  │
-                                              └──wss://<server>/onebot/small──────┘  （动作/推送下行）
-```
 
-- **事件**：协议端 → relay → 本地队列 → 服务端，断网期间留队，恢复后按序补齐。
-- **动作**：服务端推送 / 问答仍走反向 WS，只是中间多跳 relay；relay 原样透传
-  `action` 帧与带 `echo` 的回执。
-- 协议端发起的本地 action（如 `get_login_info`）由 relay 直接应答，不占上游连接。
+- **上游握手请求头（`bidirectional` / `send_only`）**：
+  - `x-collector-token`：采集令牌（若有）
+  - `x-onebot-mode`：`bidirectional` 或 `send_only`
+  - `x-onebot-push`：`1` 或 `0`（由 `use_for_push` 决定）
+  - `x-onebot-bot`：`1` 或 `0`（由 `bot_enabled` 决定）
+  - `x-onebot-relay-ingested`：`1`（仅 `bidirectional` 附带）
+- **本地动作应答**：协议端发起的本地 `action`（如 `get_login_info`）由 `relay` 直接应答，不占用上游连接。
 
 ## 配置（`relay.toml`）
 
 | 键 | 说明 |
 | --- | --- |
-| `listen` | 本地监听，默认 `127.0.0.1:6198`（只绑本机，不对外） |
-| `db` | 队列文件，相对路径按配置文件目录解析，例如 `relay.sqlite` |
+| `listen` | `reverse_ws` 本地监听地址，默认 `127.0.0.1:6198`（只绑本机，不对外） |
+| `db` | 本地队列文件，相对路径按配置文件目录解析，例如 `relay.sqlite` |
 | `server` | 服务端根地址，例如 `https://flashhub.example.com:8443` |
 | `token` | 服务端 `x-collector-token`，内容等于服务端 `ingest.collector_token_file` 指向文件里的值 |
-| `account` | 只接受这个账号路径，默认 `small` |
-| `batch` | 单批转发条数，默认 20 |
-| `poll_secs` | 空闲轮询间隔，默认 2 秒 |
-| `upstream` | 服务端反向 WS 地址；**不填就只有入库、没有推送**。建议填 `wss://<server>/onebot/small` |
+| `account` | 实例 / 账号路径标识，默认 `small`（兼容旧版：`big` 缺省映射为 `receive_only`，其余映射为 `bidirectional`） |
+| `mode` | `receive_only` \| `bidirectional` \| `send_only`（兼容旧值 `readonly` / `interactive`） |
+| `transport` | `reverse_ws`（默认）\| `forward_ws` |
+| `forward_url` | `transport = "forward_ws"` 时必填，协议端 `ws://` 或 `wss://` 地址 |
+| `access_token` | 标准 OneBot v11 鉴权令牌（可选） |
+| `use_for_push` | 是否允许作为服务端主动推送通道（默认 `mode != receive_only`；`receive_only` 强制 `false`） |
+| `bot_enabled` | 是否将收到消息实时透传服务端触发机器人回复（默认 `mode != receive_only`；`receive_only` 强制 `false`） |
+| `batch` | 单批转发条数，默认 `20` |
+| `poll_secs` | 空闲轮询间隔，默认 `2` 秒 |
+| `upstream` | 可选服务端上游 WS 地址；`bidirectional` / `send_only` 未填时自动按 `server` 推导为 `ws(s)://<server>/onebot/{account}` |
+| `heartbeat_name` | 可选采集器心跳名；非空且 `token` 非空时每 30 秒向 `/api/collector/heartbeat` 上报遥测（含 `mode`、`transport`、`client_connected`、`upstream_connected`、`self_id`、`blocked_sends`、`use_for_push`、`bot_enabled`） |
 
 模板见 `crates/relay/relay.example.toml`。
 
@@ -38,26 +61,8 @@ SnowLuma ──ws://127.0.0.1:6198/onebot/small──▶ relay ──outbox(SQLi
 ```powershell
 cargo build --release -p flash-hub-relay
 # 产物 target/release/flash-hub-relay.exe，配置放同目录或显式传参：
-.\flash-hub-relay.exe D:\flashhub-relay\relay.toml
+.\flash-hub-relay.exe .\relay.toml
 ```
-
-开机自启：把下面写进 `.cmd` 放进 `shell:startup`，或用任务计划程序（触发器=登录时，
-「不管用户是否登录」不需要，relay 要跟 SnowLuma 同会话）：
-
-```bat
-@echo off
-cd /d D:\flashhub-relay
-start "" /min flash-hub-relay.exe relay.toml >> relay.log 2>&1
-```
-
-## 切流步骤
-
-1. 服务端确认 `ingest.collector_token_file` 存在且非空；把值抄进 `relay.toml` 的 `token`。
-2. 本机起 relay，确认 `GET http://127.0.0.1:6198/healthz` 返回 `{"ok":true,...}`。
-3. SnowLuma 的反向 WS 地址改成 `ws://127.0.0.1:6198/onebot/small`（若客户端要求 access token，随便填，
-   relay 只校验路径；本机回环不额外鉴权）。
-4. 面板看来源是否还在更新；服务端 `/api/status` 的 `onebot.small` 应显示已连接（来自 relay 的上游连接）。
-5. 回滚：把 SnowLuma 地址改回 `wss://<server>/onebot/small`，停掉 relay 即可。
 
 ## 验收（断网补投）
 
@@ -72,8 +77,7 @@ start "" /min flash-hub-relay.exe relay.toml >> relay.log 2>&1
 
 ## 死信
 
-重试 10 次（1s/5s/30s/5min 阶梯）仍失败的事件进 `state='dead'`，不再自动重发。
-排查后手动重投：
+重试 10 次（1s/5s/30s/5min 阶梯）仍失败的事件进 `state='dead'`，不再自动重发。排查后手动重投：
 
 ```sql
 UPDATE pending_ingest SET state='pending', attempts=0, next_at=0 WHERE state='dead';
@@ -83,7 +87,6 @@ UPDATE pending_ingest SET state='pending', attempts=0, next_at=0 WHERE state='de
 
 ## 限制
 
-- relay 必须与协议端同机（回环 WS），单账号；多账号需要起多个实例、各用一份 db。
-- 上游 WS 断开期间，服务端下发的动作会失败：推送侧 `retry+1>=3` 后置 `failed`，
-  问答直接无响应。事件不受影响。
+- `reverse_ws` 建议与协议端同机（本机回环 WS）；多账号/多协议端可通过多实例（桌面端多实例托管或独立 `relay.toml` + 独立 `db`）并行接入。
+- 上游 WS 断开期间，服务端下发的动作会失败：推送侧 `retry+1>=3` 后置 `failed`，问答直接无响应；`receive_only` 与 `bidirectional` 的本地事件入库不受影响。
 - 本地队列只存已归一化的 ingest 请求，不含媒体文件本体。

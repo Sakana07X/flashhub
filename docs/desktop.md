@@ -2,29 +2,38 @@
 
 ## 定位
 
-桌面端不是第二个前端，而是一个**常驻壳**：窗口里跑的就是服务器上的同一份面板（同源、同 token、同缓存语义），额外承担本机才能做的事——首次服务器引导、系统托盘、开机自启、离线健康探测与本地快照桥接、内嵌采集中心托管，以及原生自动更新。
+桌面端不是第二个前端，而是一个**常驻壳**：窗口里跑的就是服务器上的同一份面板（同源、同 token、同缓存语义），额外承担本机才能做的事——首次服务器引导、系统托盘、开机自启、离线健康探测与本地快照桥接、多实例通用 OneBot v11 采集中心托管，以及原生自动更新。
 
 当前已实现的核心能力（见 `crates/desktop/src/` 与 `crates/relay/src/lib.rs`）：
 
 - **Tauri 2 + WebView2**：窗口 1120×760（最小 900×600），深色主题；
 - **常驻与系统能力**：单实例（`tauri-plugin-single-instance`）、窗口位置与尺寸记忆（`tauri-plugin-window-state`，剥离 `VISIBLE` 位以保证 `--minimized` 静默进托盘）、开机自启（`tauri-plugin-autostart`，默认携带 `--minimized`）与系统托盘；
-- **系统托盘菜单**：`显示主窗口`、`切换服务器…`、`重新加载面板`、`在浏览器中打开`、`检查更新…`、`开机启动`、`退出 FlashHub`（关窗默认收进托盘；退出时先优雅停掉内嵌 Relay 以释放端口与 SQLite WAL）。
+- **系统托盘菜单**：`显示主窗口`、`切换服务器…`、`重新加载面板`、`在浏览器中打开`、`检查更新…`、`开机启动`、`退出 FlashHub`（关窗默认收进托盘；退出时先优雅停掉全部运行中的 OneBot 实例以释放端口与 SQLite WAL）。
 
 ## 首次引导与启动三态
 
-桌面端配置文件位于 `%APPDATA%\flashhub\desktop.json`（Linux / macOS 回落 `$XDG_CONFIG_HOME/flashhub/desktop.json` 或 `$HOME/.config/flashhub/desktop.json`），结构向后兼容旧版 `{"server": "..."}`：
+桌面端配置文件位于 `%APPDATA%\flashhub\desktop.json`（Linux / macOS 回落 `$XDG_CONFIG_HOME/flashhub/desktop.json` 或 `$HOME/.config/flashhub/desktop.json`），结构向后兼容旧版 `{"server": "..."}` 与单 `relay` 配置：
 
 ```json
 {
   "server": "https://hub.example.org:8443",
-  "relay": {
-    "enabled": true,
-    "auto_start": true,
-    "listen": "127.0.0.1:6198",
-    "account": "small",
-    "collector_token": "",
-    "upstream": ""
-  },
+  "onebot_instances": [
+    {
+      "id": "bot-main",
+      "name": "主接收实例",
+      "enabled": true,
+      "auto_start": true,
+      "mode": "receive_only",
+      "transport": "reverse_ws",
+      "listen": "127.0.0.1:6198",
+      "forward_url": "",
+      "access_token": "",
+      "collector_token": "",
+      "upstream": "",
+      "use_for_push": false,
+      "bot_enabled": false
+    }
+  ],
   "wechat": {
     "enabled": false,
     "bridge_url": "http://127.0.0.1:9000"
@@ -35,6 +44,8 @@
   }
 }
 ```
+
+> **平滑迁移**：读取旧版 `desktop.json` 时，若 `onebot_instances` 为空且旧 `relay` 存在非默认配置（如已启用、配置了 `collector_token` 或开启了 `auto_start`），桌面端会在内存中自动迁移为 1 条 `OneBotInstanceConfig`（旧 `account == "big"` 映射为 `receive_only`，其余映射为 `bidirectional`）。
 
 启动按配置状态分三态决策：
 
@@ -49,14 +60,18 @@
 - 桌面端及工作区 `reqwest` 默认启用 `system-proxy` 与 `rustls-tls-native-roots`（同时保留 `rustls-tls` 内置 webpki 兜底），自动继承 Windows / macOS / Linux 系统代理与企业/本机根证书；
 - 健康探测错误翻译优先识别远端或中间网络导致的握手/连接重置（`handshake eof`、`unexpected eof`、`connection reset`、`10054`、`broken pipe`、`强迫关闭`），准确提示检查域名/端口策略或代理设置，避免被宽泛误判为「TLS 证书校验失败」。
 
-## 本机采集中心（内嵌 QQ Relay + 微信预留槽）
+## 本机采集中心（多实例通用 OneBot v11 + 微信预留槽）
 
-桌面端通过 `flash-hub-relay` 内嵌 QQ Relay 运行态（`crates/desktop/src/collectors.rs`），与独立 CLI 共用 `crates/relay/src/lib.rs`，无需额外启动子进程：
+桌面端通过 `flash-hub-relay` 内嵌多实例通用 OneBot v11 运行态（`crates/desktop/src/collectors.rs`），适配任意标准 OneBot v11 协议端（如 NapCat、LLOneBot、Lagrange 等），与独立 CLI 共用 `crates/relay/src/lib.rs`：
 
-- **本地队列库**：`%LOCALAPPDATA%\flashhub\relay.sqlite`（Linux / macOS 为 `$XDG_DATA_HOME/flashhub/relay.sqlite`）；
-- **安全约束**：`listen` 仅允许本机回环 `SocketAddr`（默认 `127.0.0.1:6198`），`account` 仅允许 `small` / `big`；`collector_token` 仅在服务端配置的桌面端本地保存，对外配置视图仅返回脱敏摘要；最近 80 条运行日志自动脱敏 URL 中的 `access_token=...`；
-- **心跳上报**：配置 `server` 与非空 `collector_token` 启动时，以 `heartbeat_name = "win-qq-relay"` 每 30 秒向 `{server}/api/collector/heartbeat` 上报 `pending`、`dead`、`forwarded`、`failed` 等状态；
-- **自动拉起**：满足 `is_server_configured() && relay.enabled && relay.auto_start` 且令牌非空时，桌面端启动后自动拉起内嵌 Relay；
+- **独立队列库**：每个实例使用独立队列 `%LOCALAPPDATA%\flashhub\relay-<id>.sqlite`（单实例迁移且旧 `relay.sqlite` 已存在时可复用旧文件）；
+- **校验与安全边界**：
+  - `id` 必须匹配 `^[a-zA-Z0-9_-]{1,32}$`，`name` 长度为 `1..=40` 字符；
+  - `mode` 仅允许 `receive_only` / `bidirectional` / `send_only`；其中 `receive_only` 强制归一化 `use_for_push = false` 与 `bot_enabled = false`，且绝不连上游发送 WS、拦截一切下行动作帧；
+  - `transport` 仅允许 `reverse_ws`（`listen` 强制本机回环 `SocketAddr` 且不可与其它已启用反向 WS 实例撞端口）或 `forward_ws`（`forward_url` 仅允许 `ws://` / `wss://`）；
+  - `access_token` 与 `collector_token` 仅保存在本机配置，对外公开视图（`DesktopPublicConfig`）仅返回 `has_*` 与脱敏掩码；最近 80 条日志自动脱敏 `access_token=...`；
+- **心跳上报**：各实例启动时以 `heartbeat_name = "onebot-{id}"` 每 30 秒向 `{server}/api/collector/heartbeat` 上报队列、连接态、`self_id`、`blocked_sends` 等遥测；
+- **自动拉起**：满足 `is_server_configured()` 且实例 `enabled && auto_start`、令牌非空时，桌面端启动后自动拉起对应实例；
 - **微信采集插槽**：当前支持配置并探测本机 `wx-bridge`（`GET {bridge_url}/health`，404 时回落 `GET {bridge_url}/`，3 秒超时），未启用时标记为 `native-planned` 预留槽。
 
 > **许可边界**：桌面端与发行包绝不打包任何第三方 QQ / 微信专有协议端二进制。
@@ -83,20 +98,20 @@
 
 ## 精确源动态权限与安全边界
 
-- **精确源动态授权**：`crates/desktop/capabilities/default.json` 仅对 `local: true` 的 `main` 窗口开放权限；远程页面在 `ensure_remote_capability` 中通过 `CapabilityBuilder` **仅对已配置的精确 `server` origin** 动态授予受控桌面命令与 `core:event:allow-listen` / `allow-unlisten`，绝不使用 `https://*` 静态通配符；
+- **精确源动态授权**：`crates/desktop/capabilities/default.json` 仅对 `local: true` 的 `main` 窗口开放权限；远程页面在 `ensure_remote_capability` 中通过 `CapabilityBuilder` **仅对已配置的精确 `server` origin** 动态授予受控桌面命令（含 `REMOTE_DESKTOP_PERMISSIONS` 中的多实例 OneBot IPC）与 `core:event:allow-listen` / `allow-unlisten`，绝不使用 `https://*` 静态通配符；
 - **零裸露底层插件**：`tauri-plugin-updater` 与 `tauri-plugin-process` 不向前端开放原始插件权限，所有更新检查、下载安装与重启均经过 Rust 封装命令；
 - **外部链接白名单**：`open_external_url` 仅放行 `https://github.com/Sakana07X/flashhub/` 前缀或已配置的精确 `server` origin，并拒绝内嵌凭据 URL；
 - **原子落盘**：`desktop.json` 与 `offline-cache.json` 均采用 `.tmp` + `sync_all` + `rename` 原子写入；离线缓存上限为每类 200 条、总大小 ≤ 2 MiB。
 
 ## IPC 命令清单
 
-`tauri.conf.json` 已开启 `"withGlobalTauri": true`，所有命令均在 `crates/desktop/permissions/offline.toml` 与 `crates/desktop/permissions/desktop.toml` 中声明。
+`tauri.conf.json` 已开启 `"withGlobalTauri": true`，所有命令均在 `crates/desktop/permissions/offline.toml` 与 `crates/desktop/permissions/desktop.toml` 中声明，并同步授权至本地与精确远端源。
 
 ### 引导与配置
 
 | 命令 | 入参 | 返回值 | 说明 |
 | --- | --- | --- | --- |
-| `get_desktop_config` | 无 | `DesktopPublicConfig` | 读取服务器与采集器公开配置（`collector_token` 仅返回是否已配置与脱敏掩码） |
+| `get_desktop_config` | 无 | `DesktopPublicConfig` | 读取服务器与采集器公开配置（含脱敏的 `onebot_instances`） |
 | `test_server_url` | `{ url }` | `ServerProbeResult` | 规范化 URL 并请求 `GET /api/health`（5s 超时），返回服务端元数据或中文错误 |
 | `save_server_url` | `{ url }` | `Promise<string>` | 校验、原子保存 `desktop.json`、注册精确源权限并导航至 `{server}/login` |
 | `open_server_setup` | 无 | `Promise<void>` | 切回 `index.html?setup=1` 并显示主窗口 |
@@ -121,16 +136,21 @@
 | `check_update` | 无 | `Promise<DesktopUpdateStatus>` | 手动检查 GitHub Release 更新，更新缓存态并在 `manual` 发现新版时更新托盘与发送事件 |
 | `install_update` | 无 | `Promise<void>` | 下载校验并安装更新，推送 `updater-progress` 事件后重启 |
 
-### 本机采集中心
+### 本机采集中心（多实例 OneBot v11 + 微信）
 
 | 命令 | 入参 | 返回值 | 说明 |
 | --- | --- | --- | --- |
-| `get_collectors_status` | 无 | `Promise<DesktopCollectorsStatus>` | 返回 `qq_relay` 队列/心跳/错误状态与 `wechat` 探测状态 |
-| `save_collector_config` | `{ relay, wechat }` | `Promise<DesktopPublicConfig>` | 校验回环地址、`small`/`big`、`http`/`https` 并保存；Relay 运行中自动重启生效 |
-| `start_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 启动内嵌 QQ Relay（要求已配置服务器与非空 `collector_token`） |
-| `stop_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 优雅停止内嵌 QQ Relay 并释放端口与 SQLite WAL |
+| `get_collectors_status` | 无 | `Promise<DesktopCollectorsStatus>` | 返回 `onebot_instances` 列表状态（含连接态、`self_id`、`blocked_sends`、队列统计）、兼容字段 `qq_relay` 与 `wechat` 状态 |
+| `save_onebot_instance` | `{ instance: OneBotInstanceInput }` | `Promise<DesktopPublicConfig>` | 新增或按 `id` 更新 OneBot 实例；空 `collector_token`/`access_token` 保留原值（`clear_access_token: true` 显式清空）；运行中实例安全重启生效 |
+| `delete_onebot_instance` | `{ id }` | `Promise<DesktopPublicConfig>` | 先优雅停机再删除指定 OneBot 实例配置 |
+| `start_onebot_instance` | `{ id }` | `Promise<DesktopCollectorsStatus>` | 启动指定 ID 的 OneBot v11 实例 |
+| `stop_onebot_instance` | `{ id }` | `Promise<DesktopCollectorsStatus>` | 优雅停止指定 ID 的 OneBot v11 实例并释放端口与 SQLite WAL |
+| `get_onebot_logs` | `{ id }` | `Promise<string[]>` | 返回指定实例最近 80 条已脱敏的运行日志 |
+| `save_collector_config` | `{ relay, wechat }` | `Promise<DesktopPublicConfig>` | 旧版单实例保存接口（向后兼容，同步更新对应 `onebot_instances` 条目） |
+| `start_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 旧版单实例启动接口（启动首条 OneBot 实例） |
+| `stop_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 旧版单实例停止接口（停止全部运行中实例） |
 | `probe_wx_bridge` | 无 | `Promise<DesktopCollectorsStatus>` | 探测微信 `wx-bridge`（3s 超时）并更新可达性 |
-| `get_collector_logs` | 无 | `Promise<string[]>` | 返回最近 80 条已脱敏的 Relay 运行日志 |
+| `get_collector_logs` | 无 | `Promise<string[]>` | 旧版日志接口（读取首条实例最近 80 条已脱敏日志） |
 
 ## 构建与分发
 

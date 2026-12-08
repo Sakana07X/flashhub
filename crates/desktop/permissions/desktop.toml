@@ -77,3 +77,28 @@ commands.allow = ["probe_wx_bridge"]
 identifier = "allow-get-collector-logs"
 description = "允许读取已脱敏的采集运行日志"
 commands.allow = ["get_collector_logs"]
+
+[[permission]]
+identifier = "allow-save-onebot-instance"
+description = "允许保存或更新通用 OneBot v11 实例配置"
+commands.allow = ["save_onebot_instance"]
+
+[[permission]]
+identifier = "allow-delete-onebot-instance"
+description = "允许删除通用 OneBot v11 实例配置"
+commands.allow = ["delete_onebot_instance"]
+
+[[permission]]
+identifier = "allow-start-onebot-instance"
+description = "允许启动指定的通用 OneBot v11 实例"
+commands.allow = ["start_onebot_instance"]
+
+[[permission]]
+identifier = "allow-stop-onebot-instance"
+description = "允许停止指定的通用 OneBot v11 实例"
+commands.allow = ["stop_onebot_instance"]
+
+[[permission]]
+identifier = "allow-get-onebot-logs"
+description = "允许读取指定通用 OneBot v11 实例的脱敏运行日志"
+commands.allow = ["get_onebot_logs"]

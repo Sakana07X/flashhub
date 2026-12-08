@@ -26,6 +26,11 @@
     "allow-start-qq-relay",
     "allow-stop-qq-relay",
     "allow-probe-wx-bridge",
-    "allow-get-collector-logs"
+    "allow-get-collector-logs",
+    "allow-save-onebot-instance",
+    "allow-delete-onebot-instance",
+    "allow-start-onebot-instance",
+    "allow-stop-onebot-instance",
+    "allow-get-onebot-logs"
   ]
 }

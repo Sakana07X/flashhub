@@ -1,23 +1,25 @@
-//! 本机采集中心管理器：内嵌 QQ Relay 运行态生命周期与微信 `wx-bridge` 健康探测。
+//! 本机采集中心管理器：多实例通用 OneBot v11 中继生命周期托管与微信 `wx-bridge` 健康探测。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use flash_hub_relay::{RelayConfig, RelayHandle, now_ms, start_relay};
+use flash_hub_relay::{RelayConfig, RelayHandle, RelayMode, RelayTransport, now_ms, start_relay};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio::sync::Mutex;
 
 use crate::config::{
-    DesktopConfig, DesktopPublicConfig, RelayUserConfig, WechatUserConfig, load_current_config,
-    save_current_config,
+    DesktopConfig, DesktopPublicConfig, OneBotInstanceConfig, OneBotInstanceInput, RelayUserConfig,
+    WechatUserConfig, load_current_config, save_current_config, sync_legacy_relay_from_instances,
+    validate_onebot_instance,
 };
 use crate::offline::app_local_data_dir;
 
 const WX_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// QQ Relay 运行状态（与前端契约字段一致）。
+/// 旧版单实例 QQ Relay 状态（保留兼容旧视图，值取自首条 OneBot 实例或默认占位）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QqRelayStatus {
     pub running: bool,
@@ -29,6 +31,32 @@ pub struct QqRelayStatus {
     pub dead: i64,
     pub forwarded: u64,
     pub failed: u64,
+    pub last_heartbeat_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// 单条通用 OneBot v11 实例运行状态（与锁定前端/IPC 契约一致）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneBotInstanceStatus {
+    pub id: String,
+    pub name: String,
+    pub running: bool,
+    pub configured: bool,
+    pub mode: String,
+    pub transport: String,
+    pub listen: String,
+    pub forward_url: String,
+    pub ws_url: String,
+    pub use_for_push: bool,
+    pub bot_enabled: bool,
+    pub client_connected: bool,
+    pub upstream_connected: bool,
+    pub self_id: Option<String>,
+    pub pending: i64,
+    pub dead: i64,
+    pub forwarded: u64,
+    pub failed: u64,
+    pub blocked_sends: u64,
     pub last_heartbeat_at: Option<i64>,
     pub last_error: Option<String>,
 }
@@ -48,6 +76,7 @@ pub struct WechatCollectorStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopCollectorsStatus {
     pub qq_relay: QqRelayStatus,
+    pub onebot_instances: Vec<OneBotInstanceStatus>,
     pub wechat: WechatCollectorStatus,
 }
 
@@ -61,16 +90,22 @@ struct WechatProbeState {
 /// 桌面端托管的采集运行态管理器。
 #[derive(Default)]
 pub struct CollectorManager {
-    relay: Mutex<Option<RelayHandle>>,
-    relay_last_error: Mutex<Option<String>>,
-    relay_last_logs: Mutex<Vec<String>>,
+    instances: Mutex<HashMap<String, RelayHandle>>,
+    instance_errors: Mutex<HashMap<String, String>>,
+    instance_logs: Mutex<HashMap<String, Vec<String>>>,
     wechat: Mutex<WechatProbeState>,
 }
 
-fn relay_db_path() -> Result<PathBuf, String> {
-    app_local_data_dir()
-        .map(|dir| dir.join("relay.sqlite"))
-        .ok_or_else(|| "无法定位本地应用数据目录".to_string())
+fn relay_db_path_for(id: &str, total_instances: usize) -> Result<PathBuf, String> {
+    let dir = app_local_data_dir().ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
+    let per_instance = dir.join(format!("relay-{id}.sqlite"));
+    if total_instances <= 1 {
+        let legacy = dir.join("relay.sqlite");
+        if legacy.exists() && !per_instance.exists() {
+            return Ok(legacy);
+        }
+    }
+    Ok(per_instance)
 }
 
 fn normalize_bridge_url(raw: &str) -> Result<String, String> {
@@ -91,7 +126,7 @@ fn normalize_bridge_url(raw: &str) -> Result<String, String> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
-fn validate_collector_configs(
+fn validate_legacy_collector_configs(
     relay: &mut RelayUserConfig,
     wechat: &mut WechatUserConfig,
 ) -> Result<(), String> {
@@ -105,8 +140,8 @@ fn validate_collector_configs(
     }
 
     relay.account = relay.account.trim().to_string();
-    if !matches!(relay.account.as_str(), "small" | "big") {
-        return Err("Relay 账号仅允许 small 或 big".to_string());
+    if relay.account.is_empty() {
+        return Err("Relay 账号路径不能为空".to_string());
     }
 
     relay.collector_token = relay.collector_token.trim().to_string();
@@ -123,50 +158,172 @@ fn validate_collector_configs(
     Ok(())
 }
 
+/// 合并前端提交的实例输入与存量配置，保留空令牌并执行全字段校验与 `receive_only` 归一化。
+pub fn merge_onebot_input(
+    input: OneBotInstanceInput,
+    existing: Option<&OneBotInstanceConfig>,
+    others: &[OneBotInstanceConfig],
+) -> Result<OneBotInstanceConfig, String> {
+    let collector_token = if input.collector_token.trim().is_empty() {
+        existing
+            .map(|e| e.collector_token.clone())
+            .unwrap_or_default()
+    } else {
+        input.collector_token.trim().to_string()
+    };
+
+    let access_token = if input.clear_access_token {
+        String::new()
+    } else if input.access_token.trim().is_empty() {
+        existing.map(|e| e.access_token.clone()).unwrap_or_default()
+    } else {
+        input.access_token.trim().to_string()
+    };
+
+    let candidate = OneBotInstanceConfig {
+        id: input.id,
+        name: input.name,
+        enabled: input.enabled,
+        auto_start: input.auto_start,
+        mode: input.mode,
+        transport: input.transport,
+        listen: input.listen,
+        forward_url: input.forward_url,
+        access_token,
+        collector_token,
+        upstream: input.upstream,
+        use_for_push: input.use_for_push,
+        bot_enabled: input.bot_enabled,
+    };
+    validate_onebot_instance(&candidate, others)
+}
+
+fn instance_ws_url(inst: &OneBotInstanceConfig, active_listen: &str) -> String {
+    if inst.transport == "forward_ws" {
+        inst.forward_url.clone()
+    } else {
+        format!("ws://{active_listen}/onebot/{}", inst.id)
+    }
+}
+
+fn to_legacy_qq_status(
+    first: Option<&OneBotInstanceStatus>,
+    cfg: &DesktopConfig,
+    fallback_configured: bool,
+) -> QqRelayStatus {
+    if let Some(st) = first {
+        QqRelayStatus {
+            running: st.running,
+            configured: st.configured,
+            listen: st.listen.clone(),
+            account: st.id.clone(),
+            ws_url: st.ws_url.clone(),
+            pending: st.pending,
+            dead: st.dead,
+            forwarded: st.forwarded,
+            failed: st.failed,
+            last_heartbeat_at: st.last_heartbeat_at,
+            last_error: st.last_error.clone(),
+        }
+    } else {
+        let ws_url = format!("ws://{}/onebot/{}", cfg.relay.listen, cfg.relay.account);
+        QqRelayStatus {
+            running: false,
+            configured: fallback_configured,
+            listen: cfg.relay.listen.clone(),
+            account: cfg.relay.account.clone(),
+            ws_url,
+            pending: 0,
+            dead: 0,
+            forwarded: 0,
+            failed: 0,
+            last_heartbeat_at: None,
+            last_error: None,
+        }
+    }
+}
+
 impl CollectorManager {
-    /// 读取当前 QQ Relay 与微信采集聚合状态。
+    /// 读取当前所有 OneBot 实例与微信采集聚合状态。
     pub async fn status(&self) -> DesktopCollectorsStatus {
         let cfg = load_current_config();
-        let configured = cfg.is_server_configured() && !cfg.relay.collector_token.trim().is_empty();
+        let server_configured = cfg.is_server_configured();
 
-        let qq_relay = {
-            let guard = self.relay.lock().await;
-            if let Some(handle) = guard.as_ref() {
-                let h = handle.health().await;
-                let listen = handle.local_addr().to_string();
-                let ws_url = format!("ws://{listen}/onebot/{}", h.account);
-                let last_error = handle.last_error();
-                QqRelayStatus {
-                    running: true,
-                    configured,
-                    listen,
-                    account: h.account,
-                    ws_url,
-                    pending: h.pending,
-                    dead: h.dead,
-                    forwarded: h.forwarded,
-                    failed: h.failed,
-                    last_heartbeat_at: handle.last_heartbeat_at(),
-                    last_error,
-                }
-            } else {
-                let last_error = self.relay_last_error.lock().await.clone();
-                let ws_url = format!("ws://{}/onebot/{}", cfg.relay.listen, cfg.relay.account);
-                QqRelayStatus {
-                    running: false,
-                    configured,
-                    listen: cfg.relay.listen.clone(),
-                    account: cfg.relay.account.clone(),
-                    ws_url,
-                    pending: 0,
-                    dead: 0,
-                    forwarded: 0,
-                    failed: 0,
-                    last_heartbeat_at: None,
-                    last_error,
+        let mut onebot_instances = Vec::with_capacity(cfg.onebot_instances.len());
+        {
+            let guard = self.instances.lock().await;
+            let errs = self.instance_errors.lock().await;
+            for raw_inst in &cfg.onebot_instances {
+                let inst = raw_inst.normalized();
+                let configured = server_configured && !inst.collector_token.trim().is_empty();
+                let (use_for_push, bot_enabled) = if inst.mode == "receive_only" {
+                    (false, false)
+                } else {
+                    (inst.use_for_push, inst.bot_enabled)
+                };
+
+                if let Some(handle) = guard.get(&inst.id) {
+                    let h = handle.health().await;
+                    let listen = if inst.transport == "forward_ws" {
+                        inst.listen.clone()
+                    } else {
+                        handle.local_addr().to_string()
+                    };
+                    let ws_url = instance_ws_url(&inst, &listen);
+                    onebot_instances.push(OneBotInstanceStatus {
+                        id: inst.id,
+                        name: inst.name,
+                        running: true,
+                        configured,
+                        mode: h.mode,
+                        transport: h.transport,
+                        listen,
+                        forward_url: inst.forward_url,
+                        ws_url,
+                        use_for_push,
+                        bot_enabled,
+                        client_connected: h.client_connected,
+                        upstream_connected: h.upstream_connected,
+                        self_id: h.self_id,
+                        pending: h.pending,
+                        dead: h.dead,
+                        forwarded: h.forwarded,
+                        failed: h.failed,
+                        blocked_sends: h.blocked_sends,
+                        last_heartbeat_at: handle.last_heartbeat_at(),
+                        last_error: handle.last_error(),
+                    });
+                } else {
+                    let ws_url = instance_ws_url(&inst, &inst.listen);
+                    onebot_instances.push(OneBotInstanceStatus {
+                        id: inst.id.clone(),
+                        name: inst.name,
+                        running: false,
+                        configured,
+                        mode: inst.mode,
+                        transport: inst.transport,
+                        listen: inst.listen,
+                        forward_url: inst.forward_url,
+                        ws_url,
+                        use_for_push,
+                        bot_enabled,
+                        client_connected: false,
+                        upstream_connected: false,
+                        self_id: None,
+                        pending: 0,
+                        dead: 0,
+                        forwarded: 0,
+                        failed: 0,
+                        blocked_sends: 0,
+                        last_heartbeat_at: None,
+                        last_error: errs.get(&inst.id).cloned(),
+                    });
                 }
             }
-        };
+        }
+
+        let fallback_configured = server_configured && !cfg.relay.collector_token.trim().is_empty();
+        let qq_relay = to_legacy_qq_status(onebot_instances.first(), &cfg, fallback_configured);
 
         let wx_state = self.wechat.lock().await.clone();
         let mode = if cfg.wechat.enabled {
@@ -183,77 +340,146 @@ impl CollectorManager {
             last_error: wx_state.last_error,
         };
 
-        DesktopCollectorsStatus { qq_relay, wechat }
+        DesktopCollectorsStatus {
+            qq_relay,
+            onebot_instances,
+            wechat,
+        }
     }
 
-    /// 按当前配置启动内嵌 QQ Relay（若已在运行则先停再启）。
-    pub async fn start_qq_relay(&self, cfg: &DesktopConfig) -> Result<(), String> {
+    /// 启动或安全重启指定 ID 的 OneBot v11 中继实例。
+    pub async fn start_onebot_instance(&self, cfg: &DesktopConfig, id: &str) -> Result<(), String> {
         let Some(server) = cfg.effective_server() else {
             return Err("请先配置有效的 FlashHub 服务器地址".to_string());
         };
-        let token = cfg.relay.collector_token.trim().to_string();
+        let Some(raw_inst) = cfg.onebot_instances.iter().find(|x| x.id == id) else {
+            return Err(format!("未找到 OneBot 实例 `{id}`"));
+        };
+        let inst = validate_onebot_instance(raw_inst, &cfg.onebot_instances)?;
+        let token = inst.collector_token.trim().to_string();
         if token.is_empty() {
-            return Err("请先填写采集令牌（collector_token）".to_string());
+            return Err(format!(
+                "请先为实例「{}」填写采集令牌（collector_token）",
+                inst.name
+            ));
         }
 
-        let mut relay_user = cfg.relay.clone();
-        let mut wechat_user = cfg.wechat.clone();
-        validate_collector_configs(&mut relay_user, &mut wechat_user)?;
+        let mode =
+            RelayMode::parse(&inst.mode).ok_or_else(|| format!("无效的实例模式: {}", inst.mode))?;
+        let transport = RelayTransport::parse(&inst.transport)
+            .ok_or_else(|| format!("无效的传输方式: {}", inst.transport))?;
+        let db = relay_db_path_for(&inst.id, cfg.onebot_instances.len())?;
 
-        let db = relay_db_path()?;
+        // forward_ws 实例不独占用户配置的反向监听端口，避免多实例端口碰撞。
+        let listen = if transport == RelayTransport::ForwardWs {
+            "127.0.0.1:0".to_string()
+        } else {
+            inst.listen.clone()
+        };
+
         let relay_cfg = RelayConfig {
-            listen: relay_user.listen,
+            listen,
             db,
             server,
             token: Some(token),
-            account: relay_user.account,
+            account: inst.id.clone(),
             batch: 20,
             poll_secs: 2,
-            upstream: (!relay_user.upstream.is_empty()).then_some(relay_user.upstream),
-            heartbeat_name: Some("win-qq-relay".to_string()),
+            upstream: (!inst.upstream.trim().is_empty()).then(|| inst.upstream.clone()),
+            heartbeat_name: Some(format!("onebot-{}", inst.id)),
+            mode,
+            transport,
+            forward_url: (!inst.forward_url.trim().is_empty()).then(|| inst.forward_url.clone()),
+            access_token: (!inst.access_token.trim().is_empty()).then(|| inst.access_token.clone()),
+            use_for_push: inst.use_for_push,
+            bot_enabled: inst.bot_enabled,
         };
 
-        let mut guard = self.relay.lock().await;
-        if let Some(old) = guard.take() {
-            *self.relay_last_logs.lock().await = old.recent_logs();
+        let mut guard = self.instances.lock().await;
+        if let Some(old) = guard.remove(&inst.id) {
+            self.instance_logs
+                .lock()
+                .await
+                .insert(inst.id.clone(), old.recent_logs());
             old.stop().await;
         }
 
         match start_relay(relay_cfg).await {
             Ok(handle) => {
-                *self.relay_last_error.lock().await = None;
-                *guard = Some(handle);
+                self.instance_errors.lock().await.remove(&inst.id);
+                guard.insert(inst.id, handle);
                 Ok(())
             }
             Err(e) => {
-                let msg = format!("启动内嵌 QQ Relay 失败: {e}");
-                *self.relay_last_error.lock().await = Some(msg.clone());
+                let msg = format!("启动 OneBot 实例「{}」失败: {e}", inst.name);
+                self.instance_errors
+                    .lock()
+                    .await
+                    .insert(inst.id, msg.clone());
                 Err(msg)
             }
         }
     }
 
-    /// 优雅停止内嵌 QQ Relay，释放监听端口与 SQLite WAL。
-    pub async fn stop_qq_relay(&self) {
-        let old = self.relay.lock().await.take();
+    /// 优雅停止指定 ID 的 OneBot v11 中继实例，释放端口与 SQLite WAL。
+    pub async fn stop_onebot_instance(&self, id: &str) {
+        let old = self.instances.lock().await.remove(id);
         if let Some(handle) = old {
-            *self.relay_last_logs.lock().await = handle.recent_logs();
+            self.instance_logs
+                .lock()
+                .await
+                .insert(id.to_string(), handle.recent_logs());
             handle.stop().await;
         }
     }
 
-    /// 是否处于运行中。
-    pub async fn is_qq_running(&self) -> bool {
-        self.relay.lock().await.is_some()
+    /// 优雅停止全部运行中的 OneBot 实例。
+    pub async fn stop_all(&self) {
+        let drained: Vec<(String, RelayHandle)> = {
+            let mut guard = self.instances.lock().await;
+            guard.drain().collect()
+        };
+        for (id, handle) in drained {
+            self.instance_logs
+                .lock()
+                .await
+                .insert(id, handle.recent_logs());
+            handle.stop().await;
+        }
     }
 
-    /// 返回最近 80 条已脱敏的 Relay 日志。
-    pub async fn recent_logs(&self) -> Vec<String> {
-        let guard = self.relay.lock().await;
-        if let Some(handle) = guard.as_ref() {
+    /// 桌面端启动时自动拉起全部已启用且开启 `auto_start` 的实例。
+    pub async fn start_auto_instances(&self, cfg: &DesktopConfig) {
+        if !cfg.is_server_configured() {
+            return;
+        }
+        for inst in &cfg.onebot_instances {
+            if inst.enabled
+                && inst.auto_start
+                && !inst.collector_token.trim().is_empty()
+                && let Err(err) = self.start_onebot_instance(cfg, &inst.id).await
+            {
+                eprintln!("自动启动 OneBot 实例 {} 失败: {err}", inst.id);
+            }
+        }
+    }
+
+    pub async fn is_instance_running(&self, id: &str) -> bool {
+        self.instances.lock().await.contains_key(id)
+    }
+
+    /// 读取指定实例最近 80 条已脱敏的运行日志。
+    pub async fn recent_onebot_logs(&self, id: &str) -> Vec<String> {
+        let guard = self.instances.lock().await;
+        if let Some(handle) = guard.get(id) {
             handle.recent_logs()
         } else {
-            self.relay_last_logs.lock().await.clone()
+            self.instance_logs
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
@@ -304,7 +530,103 @@ pub async fn get_collectors_status(
     Ok(manager.status().await)
 }
 
-/// 保存采集配置；若前端未传新 `collector_token` 则保留既有令牌；若 Relay 运行中则自动重启生效。
+/// 新增或更新单条 OneBot v11 实例配置；运行中实例自动重启生效。
+#[tauri::command]
+pub async fn save_onebot_instance(
+    instance: OneBotInstanceInput,
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopPublicConfig, String> {
+    let mut cfg = load_current_config();
+    let target_id = instance.id.trim().to_string();
+    let existing = cfg
+        .onebot_instances
+        .iter()
+        .find(|x| x.id == target_id)
+        .cloned();
+    let validated = merge_onebot_input(instance, existing.as_ref(), &cfg.onebot_instances)?;
+
+    if let Some(slot) = cfg
+        .onebot_instances
+        .iter_mut()
+        .find(|x| x.id == validated.id)
+    {
+        *slot = validated.clone();
+    } else {
+        cfg.onebot_instances.push(validated.clone());
+    }
+    sync_legacy_relay_from_instances(&mut cfg);
+    save_current_config(&cfg)?;
+
+    if manager.is_instance_running(&validated.id).await {
+        if validated.enabled
+            && cfg.is_server_configured()
+            && !validated.collector_token.trim().is_empty()
+        {
+            manager.start_onebot_instance(&cfg, &validated.id).await?;
+        } else {
+            manager.stop_onebot_instance(&validated.id).await;
+        }
+    }
+
+    Ok(cfg.to_public())
+}
+
+/// 先停机再删除指定 OneBot v11 实例配置。
+#[tauri::command]
+pub async fn delete_onebot_instance(
+    id: String,
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopPublicConfig, String> {
+    let target_id = id.trim().to_string();
+    if target_id.is_empty() {
+        return Err("实例 ID 不能为空".to_string());
+    }
+
+    manager.stop_onebot_instance(&target_id).await;
+
+    let mut cfg = load_current_config();
+    let before = cfg.onebot_instances.len();
+    cfg.onebot_instances.retain(|x| x.id != target_id);
+    if cfg.onebot_instances.len() == before {
+        return Err(format!("未找到 OneBot 实例 `{target_id}`"));
+    }
+    sync_legacy_relay_from_instances(&mut cfg);
+    save_current_config(&cfg)?;
+
+    Ok(cfg.to_public())
+}
+
+/// 启动指定 ID 的 OneBot v11 实例。
+#[tauri::command]
+pub async fn start_onebot_instance(
+    id: String,
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopCollectorsStatus, String> {
+    let cfg = load_current_config();
+    manager.start_onebot_instance(&cfg, id.trim()).await?;
+    Ok(manager.status().await)
+}
+
+/// 停止指定 ID 的 OneBot v11 实例。
+#[tauri::command]
+pub async fn stop_onebot_instance(
+    id: String,
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopCollectorsStatus, String> {
+    manager.stop_onebot_instance(id.trim()).await;
+    Ok(manager.status().await)
+}
+
+/// 读取指定 OneBot v11 实例最近 80 条已脱敏日志。
+#[tauri::command]
+pub async fn get_onebot_logs(
+    id: String,
+    manager: State<'_, CollectorManager>,
+) -> Result<Vec<String>, String> {
+    Ok(manager.recent_onebot_logs(id.trim()).await)
+}
+
+/// 保存旧版单实例采集配置（向后兼容：同步写入首条或匹配账号的 `onebot_instances`）。
 #[tauri::command]
 pub async fn save_collector_config(
     mut relay: RelayUserConfig,
@@ -316,41 +638,80 @@ pub async fn save_collector_config(
         relay.collector_token = cfg.relay.collector_token.clone();
     }
 
-    validate_collector_configs(&mut relay, &mut wechat)?;
-    cfg.relay = relay;
+    validate_legacy_collector_configs(&mut relay, &mut wechat)?;
+    cfg.relay = relay.clone();
     cfg.wechat = wechat;
+
+    let mode = if relay.account.eq_ignore_ascii_case("big") {
+        "receive_only".to_string()
+    } else {
+        "bidirectional".to_string()
+    };
+    let allow_send = mode != "receive_only";
+    let synced = OneBotInstanceConfig {
+        id: relay.account.clone(),
+        name: if relay.account.eq_ignore_ascii_case("big") {
+            "QQ 大号（只收）".to_string()
+        } else if relay.account.eq_ignore_ascii_case("small") {
+            "QQ 小号".to_string()
+        } else {
+            format!("OneBot ({})", relay.account)
+        },
+        enabled: relay.enabled,
+        auto_start: relay.auto_start,
+        mode,
+        transport: "reverse_ws".to_string(),
+        listen: relay.listen.clone(),
+        forward_url: String::new(),
+        access_token: String::new(),
+        collector_token: relay.collector_token.clone(),
+        upstream: relay.upstream.clone(),
+        use_for_push: allow_send,
+        bot_enabled: allow_send,
+    };
+    if let Some(slot) = cfg.onebot_instances.iter_mut().find(|x| x.id == synced.id) {
+        let mut updated = synced.clone();
+        updated.access_token = slot.access_token.clone();
+        *slot = updated;
+    } else if cfg.onebot_instances.is_empty() {
+        cfg.onebot_instances.push(synced);
+    }
+
     save_current_config(&cfg)?;
 
-    if manager.is_qq_running().await {
-        if cfg.relay.enabled
-            && cfg.is_server_configured()
-            && !cfg.relay.collector_token.trim().is_empty()
-        {
-            manager.start_qq_relay(&cfg).await?;
+    let target_id = relay.account;
+    if manager.is_instance_running(&target_id).await {
+        if relay.enabled && cfg.is_server_configured() && !relay.collector_token.trim().is_empty() {
+            manager.start_onebot_instance(&cfg, &target_id).await?;
         } else {
-            manager.stop_qq_relay().await;
+            manager.stop_onebot_instance(&target_id).await;
         }
     }
 
     Ok(cfg.to_public())
 }
 
-/// 启动内嵌 QQ Relay。
+/// 启动默认 / 首条内嵌 OneBot 实例（向后兼容旧版 IPC）。
 #[tauri::command]
 pub async fn start_qq_relay(
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopCollectorsStatus, String> {
     let cfg = load_current_config();
-    manager.start_qq_relay(&cfg).await?;
+    let id = cfg
+        .onebot_instances
+        .first()
+        .map(|x| x.id.as_str())
+        .unwrap_or(cfg.relay.account.as_str());
+    manager.start_onebot_instance(&cfg, id).await?;
     Ok(manager.status().await)
 }
 
-/// 停止内嵌 QQ Relay。
+/// 停止内嵌 OneBot 实例（向后兼容旧版 IPC）。
 #[tauri::command]
 pub async fn stop_qq_relay(
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopCollectorsStatus, String> {
-    manager.stop_qq_relay().await;
+    manager.stop_all().await;
     Ok(manager.status().await)
 }
 
@@ -362,10 +723,71 @@ pub async fn probe_wx_bridge(
     manager.probe_wx_bridge().await
 }
 
-/// 返回最近 80 条已脱敏的采集运行日志。
+/// 返回最近 80 条已脱敏的采集运行日志（向后兼容旧版 IPC，取首条实例日志）。
 #[tauri::command]
 pub async fn get_collector_logs(
     manager: State<'_, CollectorManager>,
 ) -> Result<Vec<String>, String> {
-    Ok(manager.recent_logs().await)
+    let cfg = load_current_config();
+    let id = cfg
+        .onebot_instances
+        .first()
+        .map(|x| x.id.as_str())
+        .unwrap_or(cfg.relay.account.as_str());
+    Ok(manager.recent_onebot_logs(id).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_input(id: &str) -> OneBotInstanceInput {
+        OneBotInstanceInput {
+            id: id.into(),
+            name: "测试实例".into(),
+            enabled: true,
+            auto_start: false,
+            mode: "bidirectional".into(),
+            transport: "reverse_ws".into(),
+            listen: "127.0.0.1:6210".into(),
+            forward_url: String::new(),
+            access_token: String::new(),
+            clear_access_token: false,
+            collector_token: String::new(),
+            upstream: String::new(),
+            use_for_push: true,
+            bot_enabled: true,
+        }
+    }
+
+    #[test]
+    fn merge_onebot_input_preserves_tokens_and_supports_clear_access_token() {
+        let existing = OneBotInstanceConfig {
+            id: "bot1".into(),
+            name: "旧名".into(),
+            enabled: true,
+            auto_start: true,
+            mode: "bidirectional".into(),
+            transport: "reverse_ws".into(),
+            listen: "127.0.0.1:6210".into(),
+            forward_url: String::new(),
+            access_token: "old-access-secret".into(),
+            collector_token: "old-collector-secret".into(),
+            upstream: String::new(),
+            use_for_push: true,
+            bot_enabled: true,
+        };
+
+        // 空令牌默认保留原值
+        let merged = merge_onebot_input(base_input("bot1"), Some(&existing), &[]).unwrap();
+        assert_eq!(merged.access_token, "old-access-secret");
+        assert_eq!(merged.collector_token, "old-collector-secret");
+
+        // clear_access_token=true 时显式清空 access_token，仍保留未传的 collector_token
+        let mut clear_input = base_input("bot1");
+        clear_input.clear_access_token = true;
+        let cleared = merge_onebot_input(clear_input, Some(&existing), &[]).unwrap();
+        assert!(cleared.access_token.is_empty());
+        assert_eq!(cleared.collector_token, "old-collector-secret");
+    }
 }

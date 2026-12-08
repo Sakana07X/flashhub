@@ -49,6 +49,11 @@ const REMOTE_DESKTOP_PERMISSIONS: &[&str] = &[
     "allow-stop-qq-relay",
     "allow-probe-wx-bridge",
     "allow-get-collector-logs",
+    "allow-save-onebot-instance",
+    "allow-delete-onebot-instance",
+    "allow-start-onebot-instance",
+    "allow-stop-onebot-instance",
+    "allow-get-onebot-logs",
 ];
 
 #[derive(Default)]
@@ -353,6 +358,11 @@ fn main() {
             collectors::stop_qq_relay,
             collectors::probe_wx_bridge,
             collectors::get_collector_logs,
+            collectors::save_onebot_instance,
+            collectors::delete_onebot_instance,
+            collectors::start_onebot_instance,
+            collectors::stop_onebot_instance,
+            collectors::get_onebot_logs,
         ]);
 
     builder = builder.setup(move |app| {
@@ -480,7 +490,7 @@ fn main() {
                 "quit" => {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        handle.state::<CollectorManager>().stop_qq_relay().await;
+                        handle.state::<CollectorManager>().stop_all().await;
                         handle.exit(0);
                     });
                 }
@@ -515,21 +525,14 @@ fn main() {
             });
         }
 
-        if cfg.is_server_configured()
-            && cfg.relay.enabled
-            && cfg.relay.auto_start
-            && !cfg.relay.collector_token.trim().is_empty()
-        {
+        if cfg.is_server_configured() {
             let app_handle = app.handle().clone();
             let cfg_clone = cfg.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(err) = app_handle
+                app_handle
                     .state::<CollectorManager>()
-                    .start_qq_relay(&cfg_clone)
-                    .await
-                {
-                    eprintln!("自动启动内嵌 QQ Relay 失败: {err}");
-                }
+                    .start_auto_instances(&cfg_clone)
+                    .await;
             });
         }
 
@@ -549,7 +552,7 @@ fn main() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             tauri::async_runtime::block_on(async {
-                app_handle.state::<CollectorManager>().stop_qq_relay().await;
+                app_handle.state::<CollectorManager>().stop_all().await;
             });
         }
     });

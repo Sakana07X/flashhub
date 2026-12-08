@@ -1,9 +1,17 @@
-# 采集端转存配置（flash-hub-relay）
+# 通用 OneBot v11 中继配置（flash-hub-relay）
+# 兼容任意标准 OneBot v11 协议端（如 NapCat、LLOneBot、Lagrange 等）
 # 用法：flash-hub-relay relay.toml
-listen = "127.0.0.1:6198"          # 只绑本机，协议端连 ws://127.0.0.1:6198/onebot/small
-db = "relay.sqlite"                 # 相对本文件所在目录
+
+listen = "127.0.0.1:6198"              # 反向 WS 监听地址，仅绑本机（/onebot/{account} 与 /）
+db = "relay.sqlite"                     # 本地队列文件（相对本文件所在目录）
 server = "https://flashhub.example.com:8443"
-token = "REPLACE_WITH_COLLECTOR_TOKEN"   # 服务端 x-collector-token
-account = "small"                   # 只接受这个账号路径
+token = "REPLACE_WITH_COLLECTOR_TOKEN"  # 服务端 x-collector-token
+account = "small"                       # 实例标识 / 路径名（例如 small / big 或自定义 ID）
+mode = "bidirectional"                  # receive_only | bidirectional | send_only
+transport = "reverse_ws"                # reverse_ws | forward_ws
+# forward_url = "ws://127.0.0.1:3001"   # 当 transport = "forward_ws" 时填写协议端 WS 地址
+# access_token = ""                     # 标准 OneBot v11 鉴权令牌（可选）
+use_for_push = true                     # 是否允许服务端通过该实例下发主动推送（receive_only 强制 false）
+bot_enabled = true                      # 是否将消息实时透传至服务端触发机器人回复（receive_only 强制 false）
 batch = 20
 poll_secs = 2

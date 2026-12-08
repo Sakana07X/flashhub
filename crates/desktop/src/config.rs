@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,18 @@ fn default_relay_account() -> String {
     "small".to_string()
 }
 
+fn default_onebot_mode() -> String {
+    "bidirectional".to_string()
+}
+
+fn default_onebot_transport() -> String {
+    "reverse_ws".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn default_wx_bridge() -> String {
     "http://127.0.0.1:9000".to_string()
 }
@@ -35,7 +48,7 @@ fn default_update_interval_hours() -> u32 {
     DEFAULT_UPDATE_INTERVAL_HOURS
 }
 
-/// 桌面端总配置，全字段带 `#[serde(default)]`，完全兼容旧版 `{"server": "..."}`。
+/// 桌面端总配置，全字段带 `#[serde(default)]`，完全兼容旧版 `{"server": "..."}` 与单 `relay` 字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopConfig {
     #[serde(default)]
@@ -43,12 +56,14 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub relay: RelayUserConfig,
     #[serde(default)]
+    pub onebot_instances: Vec<OneBotInstanceConfig>,
+    #[serde(default)]
     pub wechat: WechatUserConfig,
     #[serde(default)]
     pub update: UpdateUserConfig,
 }
 
-/// 内嵌 QQ Relay 用户配置。
+/// 内嵌单实例旧版配置（保留兼容旧版 `desktop.json`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayUserConfig {
     #[serde(default)]
@@ -76,6 +91,86 @@ impl Default for RelayUserConfig {
             upstream: String::new(),
         }
     }
+}
+
+/// 通用 OneBot v11 多实例配置（存盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneBotInstanceConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_onebot_mode")]
+    pub mode: String,
+    #[serde(default = "default_onebot_transport")]
+    pub transport: String,
+    #[serde(default = "default_relay_listen")]
+    pub listen: String,
+    #[serde(default)]
+    pub forward_url: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub collector_token: String,
+    #[serde(default)]
+    pub upstream: String,
+    #[serde(default = "default_true")]
+    pub use_for_push: bool,
+    #[serde(default = "default_true")]
+    pub bot_enabled: bool,
+}
+
+/// 前端保存 OneBot 实例时的输入参数（空令牌默认保留原值，`clear_access_token` 可显式清空）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneBotInstanceInput {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_onebot_mode")]
+    pub mode: String,
+    #[serde(default = "default_onebot_transport")]
+    pub transport: String,
+    #[serde(default = "default_relay_listen")]
+    pub listen: String,
+    #[serde(default)]
+    pub forward_url: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub clear_access_token: bool,
+    #[serde(default)]
+    pub collector_token: String,
+    #[serde(default)]
+    pub upstream: String,
+    #[serde(default = "default_true")]
+    pub use_for_push: bool,
+    #[serde(default = "default_true")]
+    pub bot_enabled: bool,
+}
+
+/// 暴露给前端的脱敏 OneBot 实例配置（绝不含明文令牌）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneBotInstancePublicConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub auto_start: bool,
+    pub mode: String,
+    pub transport: String,
+    pub listen: String,
+    pub forward_url: String,
+    pub has_access_token: bool,
+    pub access_token_masked: String,
+    pub has_collector_token: bool,
+    pub collector_token_masked: String,
+    pub upstream: String,
+    pub use_for_push: bool,
+    pub bot_enabled: bool,
 }
 
 /// 微信采集器配置（`wx-bridge` / Q4 预留）。
@@ -143,17 +238,251 @@ pub struct RelayPublicConfig {
     pub upstream: String,
 }
 
-/// 暴露给前端的桌面端公开配置（不含明文 `collector_token`）。
+/// 暴露给前端的桌面端公开配置（不含明文 `collector_token` / `access_token`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopPublicConfig {
     pub server: Option<String>,
     pub configured: bool,
     pub relay: RelayPublicConfig,
+    pub onebot_instances: Vec<OneBotInstancePublicConfig>,
     pub wechat: WechatUserConfig,
     pub update: UpdateUserConfig,
 }
 
+pub fn is_valid_instance_id(id: &str) -> bool {
+    let len = id.len();
+    (1..=32).contains(&len)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn validate_ws_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = tauri::Url::parse(trimmed).map_err(|e| format!("{label}格式无效: {e}"))?;
+    if !matches!(parsed.scheme(), "ws" | "wss")
+        || !parsed.has_host()
+        || parsed.host_str().is_none_or(str::is_empty)
+    {
+        return Err(format!("{label}仅支持有效的 ws:// 或 wss:// 地址"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 校验并归一化单条 OneBot 实例配置；当 `mode == "receive_only"` 时强制关闭推送与机器人。
+pub fn validate_onebot_instance(
+    item: &OneBotInstanceConfig,
+    others: &[OneBotInstanceConfig],
+) -> Result<OneBotInstanceConfig, String> {
+    let id = item.id.trim().to_string();
+    if !is_valid_instance_id(&id) {
+        return Err("实例 ID 仅允许 1-32 位字母、数字、下划线或连字符".to_string());
+    }
+
+    let name = item.name.trim().to_string();
+    let name_len = name.chars().count();
+    if !(1..=40).contains(&name_len) {
+        return Err("实例名称长度必须在 1 到 40 个字符之间".to_string());
+    }
+
+    let mode = item.mode.trim().to_ascii_lowercase();
+    if !matches!(
+        mode.as_str(),
+        "receive_only" | "bidirectional" | "send_only"
+    ) {
+        return Err("工作模式仅允许 receive_only、bidirectional 或 send_only".to_string());
+    }
+
+    let transport = item.transport.trim().to_ascii_lowercase();
+    if !matches!(transport.as_str(), "reverse_ws" | "forward_ws") {
+        return Err("传输方式仅允许 reverse_ws 或 forward_ws".to_string());
+    }
+
+    let listen = item.listen.trim().to_string();
+    if transport == "reverse_ws" {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("反向 WS 监听地址格式无效（示例 127.0.0.1:6198）: {e}"))?;
+        if !addr.ip().is_loopback() {
+            return Err("反向 WS 监听地址仅允许本机回环地址（如 127.0.0.1:6198）".to_string());
+        }
+        if item.enabled {
+            for other in others {
+                if other.id != id
+                    && other.enabled
+                    && other.transport.trim().eq_ignore_ascii_case("reverse_ws")
+                    && let Ok(other_addr) = other.listen.trim().parse::<SocketAddr>()
+                    && other_addr.port() == addr.port()
+                {
+                    return Err(format!(
+                        "端口 {} 与已启用实例「{}」({}) 冲突",
+                        addr.port(),
+                        other.name,
+                        other.id
+                    ));
+                }
+            }
+        }
+    } else if !listen.is_empty() {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("监听地址格式无效: {e}"))?;
+        if !addr.ip().is_loopback() {
+            return Err("监听地址仅允许本机回环地址".to_string());
+        }
+    }
+
+    let forward_url = item.forward_url.trim().to_string();
+    if transport == "forward_ws" {
+        if forward_url.is_empty() {
+            return Err("正向 WS 模式必须填写协议端 forward_url（ws:// 或 wss://）".to_string());
+        }
+        validate_ws_url(&forward_url, "正向 WS 地址")?;
+    } else if !forward_url.is_empty() {
+        validate_ws_url(&forward_url, "正向 WS 地址")?;
+    }
+
+    let upstream = item.upstream.trim().to_string();
+    if !upstream.is_empty() {
+        validate_ws_url(&upstream, "上游 WS 地址")?;
+    }
+
+    let (use_for_push, bot_enabled) = if mode == "receive_only" {
+        (false, false)
+    } else {
+        (item.use_for_push, item.bot_enabled)
+    };
+
+    Ok(OneBotInstanceConfig {
+        id,
+        name,
+        enabled: item.enabled,
+        auto_start: item.auto_start,
+        mode,
+        transport,
+        listen,
+        forward_url,
+        access_token: item.access_token.trim().to_string(),
+        collector_token: item.collector_token.trim().to_string(),
+        upstream,
+        use_for_push,
+        bot_enabled,
+    })
+}
+
+/// 将单实例列表与兼容字段 `relay` 同步，避免删光实例后下次启动再次从旧 `relay` 复活。
+pub fn sync_legacy_relay_from_instances(cfg: &mut DesktopConfig) {
+    if let Some(first) = cfg.onebot_instances.first() {
+        cfg.relay = RelayUserConfig {
+            enabled: first.enabled,
+            auto_start: first.auto_start,
+            listen: if first.listen.trim().is_empty() {
+                default_relay_listen()
+            } else {
+                first.listen.clone()
+            },
+            account: first.id.clone(),
+            collector_token: first.collector_token.clone(),
+            upstream: first.upstream.clone(),
+        };
+    } else {
+        cfg.relay = RelayUserConfig::default();
+    }
+}
+
+impl OneBotInstanceConfig {
+    /// 归一化单条实例（用于读取磁盘配置后的安全防线）。
+    pub fn normalized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.id = copy.id.trim().to_string();
+        copy.name = copy.name.trim().to_string();
+        copy.mode = copy.mode.trim().to_ascii_lowercase();
+        copy.transport = copy.transport.trim().to_ascii_lowercase();
+        copy.listen = copy.listen.trim().to_string();
+        copy.forward_url = copy.forward_url.trim().to_string();
+        copy.access_token = copy.access_token.trim().to_string();
+        copy.collector_token = copy.collector_token.trim().to_string();
+        copy.upstream = copy.upstream.trim().to_string();
+        if copy.mode == "receive_only" {
+            copy.use_for_push = false;
+            copy.bot_enabled = false;
+        }
+        copy
+    }
+
+    pub fn to_public(&self) -> OneBotInstancePublicConfig {
+        let norm = self.normalized();
+        let access_tok = norm.access_token.trim();
+        let collector_tok = norm.collector_token.trim();
+        OneBotInstancePublicConfig {
+            id: norm.id,
+            name: norm.name,
+            enabled: norm.enabled,
+            auto_start: norm.auto_start,
+            mode: norm.mode,
+            transport: norm.transport,
+            listen: norm.listen,
+            forward_url: norm.forward_url,
+            has_access_token: !access_tok.is_empty(),
+            access_token_masked: mask_secret(access_tok),
+            has_collector_token: !collector_tok.is_empty(),
+            collector_token_masked: mask_secret(collector_tok),
+            upstream: norm.upstream,
+            use_for_push: norm.use_for_push,
+            bot_enabled: norm.bot_enabled,
+        }
+    }
+}
+
 impl DesktopConfig {
+    /// 将旧版单 `relay` 配置平滑迁移为 `onebot_instances`，并强制归一化 `receive_only` 实例。
+    pub fn migrate_legacy_relay(&mut self) {
+        if self.onebot_instances.is_empty() && self.relay != RelayUserConfig::default() {
+            let raw_acc = self.relay.account.trim();
+            let id = if is_valid_instance_id(raw_acc) {
+                raw_acc.to_string()
+            } else {
+                "small".to_string()
+            };
+            let mode = if raw_acc.eq_ignore_ascii_case("big") {
+                "receive_only".to_string()
+            } else {
+                "bidirectional".to_string()
+            };
+            let name = if raw_acc.eq_ignore_ascii_case("big") {
+                "QQ 大号（只收）".to_string()
+            } else if raw_acc.eq_ignore_ascii_case("small") {
+                "QQ 小号".to_string()
+            } else {
+                format!("OneBot ({id})")
+            };
+            let allow_send = mode != "receive_only";
+            self.onebot_instances.push(OneBotInstanceConfig {
+                id,
+                name,
+                enabled: self.relay.enabled,
+                auto_start: self.relay.auto_start,
+                mode,
+                transport: default_onebot_transport(),
+                listen: if self.relay.listen.trim().is_empty() {
+                    default_relay_listen()
+                } else {
+                    self.relay.listen.trim().to_string()
+                },
+                forward_url: String::new(),
+                access_token: String::new(),
+                collector_token: self.relay.collector_token.trim().to_string(),
+                upstream: self.relay.upstream.trim().to_string(),
+                use_for_push: allow_send,
+                bot_enabled: allow_send,
+            });
+        }
+
+        for inst in &mut self.onebot_instances {
+            *inst = inst.normalized();
+        }
+    }
+
     /// 返回规范化后的更新策略配置，文件内存在非法字段时安全回落默认区间。
     pub fn effective_update_config(&self) -> UpdateUserConfig {
         validate_update_config(&self.update).unwrap_or_else(|_| {
@@ -217,6 +546,11 @@ impl DesktopConfig {
                 collector_token_masked: mask_secret(token),
                 upstream: self.relay.upstream.clone(),
             },
+            onebot_instances: self
+                .onebot_instances
+                .iter()
+                .map(OneBotInstanceConfig::to_public)
+                .collect(),
             wechat: self.wechat.clone(),
             update: self.effective_update_config(),
         }
@@ -326,12 +660,14 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Resu
     Ok(())
 }
 
-/// 读取指定路径的配置；文件不存在或解析失败时返回默认值。
+/// 读取指定路径的配置；文件不存在或解析失败时返回默认值，并自动平滑迁移旧版单 `relay` 配置。
 pub fn load_config(path: &Path) -> DesktopConfig {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return DesktopConfig::default();
     };
-    serde_json::from_str::<DesktopConfig>(&raw).unwrap_or_default()
+    let mut cfg = serde_json::from_str::<DesktopConfig>(&raw).unwrap_or_default();
+    cfg.migrate_legacy_relay();
+    cfg
 }
 
 /// 读取当前用户桌面端配置。
@@ -366,6 +702,24 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn sample_instance(id: &str, listen: &str) -> OneBotInstanceConfig {
+        OneBotInstanceConfig {
+            id: id.into(),
+            name: format!("实例 {id}"),
+            enabled: true,
+            auto_start: true,
+            mode: "bidirectional".into(),
+            transport: "reverse_ws".into(),
+            listen: listen.into(),
+            forward_url: String::new(),
+            access_token: String::new(),
+            collector_token: "col-secret-123".into(),
+            upstream: String::new(),
+            use_for_push: true,
+            bot_enabled: true,
+        }
     }
 
     #[test]
@@ -419,24 +773,51 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trip_and_legacy_server_only_json_compatibility() {
+    fn config_round_trip_and_legacy_relay_migration() {
         let dir = unique_test_dir("roundtrip");
         let path = dir.join("desktop.json");
 
-        // 兼容旧版仅包含 server 的 JSON
+        // 兼容旧版仅包含 server 的 JSON：relay 为默认值，不应凭空生成 onebot_instances
         std::fs::write(&path, r#"{"server":"https://hub.example.org:8443"}"#).unwrap();
         let legacy = load_config(&path);
         assert!(legacy.is_server_configured());
+        assert!(legacy.onebot_instances.is_empty());
         assert_eq!(legacy.relay.listen, "127.0.0.1:6198");
         assert_eq!(legacy.relay.account, "small");
         assert_eq!(legacy.wechat.bridge_url, "http://127.0.0.1:9000");
         assert_eq!(legacy.update.mode, DEFAULT_UPDATE_MODE);
         assert_eq!(legacy.update.interval_hours, DEFAULT_UPDATE_INTERVAL_HOURS);
 
+        // 旧版包含非默认 relay（big）：自动迁移为 receive_only 且关闭推送与机器人
+        std::fs::write(
+            &path,
+            r#"{
+              "server": "https://hub.example.org:8443",
+              "relay": {
+                "enabled": true,
+                "auto_start": true,
+                "listen": "127.0.0.1:6199",
+                "account": "big",
+                "collector_token": "tok-big-123456"
+              }
+            }"#,
+        )
+        .unwrap();
+        let migrated_big = load_config(&path);
+        assert_eq!(migrated_big.onebot_instances.len(), 1);
+        let inst = &migrated_big.onebot_instances[0];
+        assert_eq!(inst.id, "big");
+        assert_eq!(inst.mode, "receive_only");
+        assert_eq!(inst.transport, "reverse_ws");
+        assert_eq!(inst.listen, "127.0.0.1:6199");
+        assert!(!inst.use_for_push);
+        assert!(!inst.bot_enabled);
+
+        // 显式保存带 access_token 与 collector_token 的配置，公开视图必须全部脱敏
         let mut updated = legacy;
-        updated.relay.enabled = true;
-        updated.relay.auto_start = true;
-        updated.relay.collector_token = "tok-123456".into();
+        let mut custom = sample_instance("bot-a", "127.0.0.1:6200");
+        custom.access_token = "acc-secret-9999".into();
+        updated.onebot_instances = vec![custom];
         updated.wechat.enabled = true;
         updated.update = UpdateUserConfig {
             mode: "auto".into(),
@@ -449,8 +830,12 @@ mod tests {
         assert_eq!(reloaded, updated);
 
         let public = reloaded.to_public();
-        assert!(public.relay.has_collector_token);
-        assert!(!public.relay.collector_token_masked.contains("123456"));
+        assert_eq!(public.onebot_instances.len(), 1);
+        let pub_inst = &public.onebot_instances[0];
+        assert!(pub_inst.has_access_token);
+        assert!(!pub_inst.access_token_masked.contains("9999"));
+        assert!(pub_inst.has_collector_token);
+        assert!(!pub_inst.collector_token_masked.contains("123"));
         assert_eq!(public.update, updated.update);
         assert_eq!(mask_secret(""), "");
         assert_eq!(mask_secret("abcde"), "*****");
@@ -458,6 +843,60 @@ mod tests {
         assert_eq!(mask_secret("abcdefg"), "ab***fg");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_onebot_instance_checks_fields_conflicts_and_receive_only_normalization() {
+        let existing = vec![sample_instance("inst-1", "127.0.0.1:6198")];
+
+        // 端口冲突检测（仅针对已启用的 reverse_ws）
+        let conflict = sample_instance("inst-2", "127.0.0.1:6198");
+        assert!(validate_onebot_instance(&conflict, &existing).is_err());
+
+        // 禁用态或 forward_ws 不与 6198 冲突
+        let mut disabled = sample_instance("inst-2", "127.0.0.1:6198");
+        disabled.enabled = false;
+        assert!(validate_onebot_instance(&disabled, &existing).is_ok());
+
+        let mut forward = sample_instance("inst-3", "127.0.0.1:6198");
+        forward.transport = "forward_ws".into();
+        forward.forward_url = "ws://127.0.0.1:3001".into();
+        assert!(validate_onebot_instance(&forward, &existing).is_ok());
+
+        // receive_only 强制归一化 use_for_push=false & bot_enabled=false
+        let mut ro = sample_instance("inst-ro", "127.0.0.1:6201");
+        ro.mode = "receive_only".into();
+        ro.use_for_push = true;
+        ro.bot_enabled = true;
+        let norm = validate_onebot_instance(&ro, &existing).unwrap();
+        assert!(!norm.use_for_push);
+        assert!(!norm.bot_enabled);
+
+        // 非法 ID / 名称 / 模式 / 传输 / 非回环地址 / 非法 forward_url
+        let mut bad_id = sample_instance("bad id!", "127.0.0.1:6202");
+        assert!(validate_onebot_instance(&bad_id, &[]).is_err());
+        bad_id.id = "a".repeat(33);
+        assert!(validate_onebot_instance(&bad_id, &[]).is_err());
+
+        let mut bad_name = sample_instance("ok-1", "127.0.0.1:6202");
+        bad_name.name = "   ".into();
+        assert!(validate_onebot_instance(&bad_name, &[]).is_err());
+        bad_name.name = "名".repeat(41);
+        assert!(validate_onebot_instance(&bad_name, &[]).is_err());
+
+        let mut bad_mode = sample_instance("ok-1", "127.0.0.1:6202");
+        bad_mode.mode = "unknown".into();
+        assert!(validate_onebot_instance(&bad_mode, &[]).is_err());
+
+        let mut bad_ip = sample_instance("ok-1", "0.0.0.0:6202");
+        assert!(validate_onebot_instance(&bad_ip, &[]).is_err());
+        bad_ip.listen = "not-an-addr".into();
+        assert!(validate_onebot_instance(&bad_ip, &[]).is_err());
+
+        let mut bad_fw = sample_instance("ok-fw", "127.0.0.1:6203");
+        bad_fw.transport = "forward_ws".into();
+        bad_fw.forward_url = "http://127.0.0.1:3001".into();
+        assert!(validate_onebot_instance(&bad_fw, &[]).is_err());
     }
 
     #[test]
