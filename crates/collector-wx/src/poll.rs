@@ -16,7 +16,7 @@ use crate::discover::{DiscoveryResult, discover_environment, file_mtime_ns, now_
 use crate::key::KeySource;
 use crate::key::manual::parse_manual_key_input;
 use crate::key::mem_scan::scan_weixin_process;
-use crate::key::verify::verify_candidates_against_dbs;
+use crate::key::verify::{collect_db_salts, verify_candidates_against_dbs};
 use crate::schema::contact::{ContactBook, load_contact_book};
 use crate::schema::{compute_initial_cursor, fetch_messages_after, inspect_message_db};
 use crate::sink::{RuntimeMetaSnapshot, WxTelemetry, enqueue_decoded_message};
@@ -67,13 +67,9 @@ impl CollectorEngine {
             return Ok(());
         };
 
-        let mut verified = self
+        let verified = self
             .collect_verified_keys(&account, &disc, force_rescan)
             .await;
-        if verified.is_empty() {
-            // 若内存缓存尚为空，尝试一次发现
-            verified = self.collect_verified_keys(&account, &disc, true).await;
-        }
 
         let key_source = *self.key_source.lock().await;
         let key_found = !verified.is_empty();
@@ -135,6 +131,9 @@ impl CollectorEngine {
         if !force_rescan && !cache.is_empty() {
             let report = verify_candidates_against_dbs(account, &disc.db_files, &[], &mut cache);
             if !report.verified_dbs.is_empty() {
+                if report.key_source != KeySource::None {
+                    *self.key_source.lock().await = report.key_source;
+                }
                 return report.verified_dbs;
             }
         }
@@ -167,10 +166,12 @@ impl CollectorEngine {
 
         // 2. 自动扫描微信进程内存 + Weixin.dll 静态常量
         if !disc.wechat_pids.is_empty() {
+            let db_salts = collect_db_salts(&disc.db_files);
             let outcome = scan_weixin_process(
                 &disc.wechat_pids,
                 disc.install_path.as_deref(),
                 disc.wechat_version.as_deref(),
+                &db_salts,
             );
             if !outcome.candidates.is_empty() {
                 let report = verify_candidates_against_dbs(

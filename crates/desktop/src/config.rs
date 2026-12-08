@@ -6,8 +6,13 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const PLACEHOLDER_HOST: &str = "flashhub.example.com";
 
@@ -68,6 +73,8 @@ pub struct DesktopConfig {
     pub relay: RelayUserConfig,
     #[serde(default)]
     pub onebot_instances: Vec<OneBotInstanceConfig>,
+    #[serde(default)]
+    pub legacy_relay_migrated: bool,
     #[serde(default)]
     pub wechat: WechatUserConfig,
     #[serde(default)]
@@ -649,7 +656,9 @@ impl OneBotInstanceConfig {
 impl DesktopConfig {
     /// 将旧版单 `relay` 配置平滑迁移为 `onebot_instances`，并强制归一化 `receive_only` 实例。
     pub fn migrate_legacy_relay(&mut self) {
-        if self.onebot_instances.is_empty() && self.relay != RelayUserConfig::default() {
+        if !self.onebot_instances.is_empty() {
+            self.legacy_relay_migrated = true;
+        } else if !self.legacy_relay_migrated && self.relay != RelayUserConfig::default() {
             let raw_acc = self.relay.account.trim();
             let id = if is_valid_instance_id(raw_acc) {
                 raw_acc.to_string()
@@ -688,6 +697,7 @@ impl DesktopConfig {
                 use_for_push: allow_send,
                 bot_enabled: allow_send,
             });
+            self.legacy_relay_migrated = true;
         }
 
         for inst in &mut self.onebot_instances {
@@ -856,12 +866,27 @@ fn config_path_from(
 }
 
 pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
+    os.push(format!(".{}.{seq}.tmp", std::process::id()));
     PathBuf::from(os)
 }
 
-/// 原子写入文件：创建父目录、写入 `.tmp` 并 `sync_all`、再原子 `rename` 替换。
+fn rename_with_retry(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+    let mut retries_left = if cfg!(windows) { 5usize } else { 0usize };
+    loop {
+        match std::fs::rename(tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries_left > 0 => {
+                retries_left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 原子写入文件：创建父目录、写入临时文件并 `sync_all`、再原子 `rename` 替换。
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -882,7 +907,7 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Resu
         return Err(format!("写入临时{label}失败: {e}"));
     }
 
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
+    if let Err(e) = rename_with_retry(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("替换{label}文件失败: {e}"));
     }
@@ -900,21 +925,33 @@ pub fn load_config(path: &Path) -> DesktopConfig {
     cfg
 }
 
-/// 读取当前用户桌面端配置。
+/// 读取当前用户桌面端配置（受进程级配置锁保护）。
 pub fn load_current_config() -> DesktopConfig {
+    let _guard = CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     config_path().map(|p| load_config(&p)).unwrap_or_default()
 }
 
-/// 原子保存配置到指定路径（`.tmp` + `sync_all` + `rename`）。
+/// 原子保存配置到指定路径（临时文件 + `sync_all` + `rename`）。
 pub fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
     write_bytes_atomic(path, &bytes, "配置")
 }
 
-/// 原子保存当前用户桌面端配置。
-pub fn save_current_config(cfg: &DesktopConfig) -> Result<(), String> {
+/// 在进程级配置锁保护下执行读-改-写原子更新，避免并发请求互相覆盖。
+pub fn update_current_config<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut DesktopConfig) -> Result<R, String>,
+{
+    let _guard = CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = config_path().ok_or_else(|| "无法定位桌面端配置目录".to_string())?;
-    save_config(&path, cfg)
+    let mut cfg = load_config(&path);
+    let out = f(&mut cfg)?;
+    save_config(&path, &cfg)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1048,6 +1085,7 @@ mod tests {
         let mut custom = sample_instance("bot-a", "127.0.0.1:6200");
         custom.access_token = "acc-secret-9999".into();
         updated.onebot_instances = vec![custom];
+        updated.legacy_relay_migrated = true;
         updated.wechat.enabled = true;
         updated.update = UpdateUserConfig {
             mode: "auto".into(),
@@ -1055,7 +1093,11 @@ mod tests {
         };
 
         save_config(&path, &updated).unwrap();
-        assert!(!temp_path_for(&path).exists());
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp);
         let reloaded = load_config(&path);
         assert_eq!(reloaded, updated);
 
@@ -1354,5 +1396,105 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn deleted_onebot_instance_does_not_resurrect_across_reloads_and_wechat_saves() {
+        let dir = unique_test_dir("delete-no-resurrect");
+        let path = dir.join("desktop.json");
+
+        // 1. 模拟完整实机 JSON（包含非默认 relay + onebot_instances: [small] + wechat + update）
+        let disk_json = r#"{
+          "server": "https://hub.example.org:8443",
+          "relay": {
+            "enabled": true,
+            "auto_start": true,
+            "listen": "127.0.0.1:6198",
+            "account": "small",
+            "collector_token": "tok-small-123456",
+            "upstream": ""
+          },
+          "onebot_instances": [
+            {
+              "id": "small",
+              "name": "QQ 小号",
+              "enabled": true,
+              "auto_start": true,
+              "mode": "bidirectional",
+              "transport": "reverse_ws",
+              "listen": "127.0.0.1:6198",
+              "forward_url": "",
+              "access_token": "",
+              "collector_token": "tok-small-123456",
+              "upstream": "",
+              "use_for_push": true,
+              "bot_enabled": true
+            }
+          ],
+          "wechat": {
+            "mode": "native",
+            "enabled": false,
+            "auto_start": false,
+            "data_dir": "",
+            "account": "",
+            "backfill_hours": 24,
+            "include_groups": true,
+            "include_private": false,
+            "allowed_chats": [],
+            "collector_token": "",
+            "bridge_url": "http://127.0.0.1:9000"
+          },
+          "update": {
+            "mode": "manual",
+            "interval_hours": 24
+          }
+        }"#;
+        std::fs::write(&path, disk_json).unwrap();
+
+        // 删除 small -> legacy_relay_migrated = true -> sync_legacy_relay_from_instances -> 保存 -> 重载
+        let mut cfg = load_config(&path);
+        assert_eq!(cfg.onebot_instances.len(), 1);
+        assert!(cfg.legacy_relay_migrated);
+        cfg.onebot_instances.retain(|x| x.id != "small");
+        cfg.legacy_relay_migrated = true;
+        sync_legacy_relay_from_instances(&mut cfg);
+        save_config(&path, &cfg).unwrap();
+
+        let reloaded = load_config(&path);
+        assert!(reloaded.onebot_instances.is_empty());
+        assert!(reloaded.legacy_relay_migrated);
+        assert_eq!(reloaded.relay, RelayUserConfig::default());
+
+        // 2. 紧接着模拟 save_wechat_config（load -> 修改 wechat -> save -> reload）
+        let mut cfg_wx = load_config(&path);
+        cfg_wx.wechat.enabled = true;
+        cfg_wx.wechat.backfill_hours = 48;
+        save_config(&path, &cfg_wx).unwrap();
+
+        let reloaded_after_wx = load_config(&path);
+        assert!(reloaded_after_wx.onebot_instances.is_empty());
+        assert!(reloaded_after_wx.legacy_relay_migrated);
+        assert!(reloaded_after_wx.wechat.enabled);
+        assert_eq!(reloaded_after_wx.wechat.backfill_hours, 48);
+
+        // 3. 即使磁盘同时包含 legacy_relay_migrated: true、onebot_instances: [] 与非默认 relay，也不得复活
+        let dirty_disk_json = r#"{
+          "server": "https://hub.example.org:8443",
+          "legacy_relay_migrated": true,
+          "relay": {
+            "enabled": true,
+            "auto_start": true,
+            "listen": "127.0.0.1:6198",
+            "account": "small",
+            "collector_token": "tok-stale-999"
+          },
+          "onebot_instances": []
+        }"#;
+        std::fs::write(&path, dirty_disk_json).unwrap();
+        let loaded_dirty = load_config(&path);
+        assert!(loaded_dirty.legacy_relay_migrated);
+        assert!(loaded_dirty.onebot_instances.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

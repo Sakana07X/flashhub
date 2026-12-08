@@ -7,7 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flash_hub_collector_wx::{
-    WxCollectorConfig, WxCollectorHandle, discover_environment, sanitize_wx_log, start_wx_collector,
+    WxCollectorConfig, WxCollectorHandle,
+    crypto::DerivedDbKeyCache,
+    discover_environment,
+    key::{
+        KeySource,
+        manual::parse_manual_key_input,
+        mem_scan::scan_weixin_process,
+        verify::{collect_db_salts, verify_candidates_against_dbs},
+    },
+    sanitize_wx_log, start_wx_collector,
 };
 use flash_hub_relay::{RelayConfig, RelayHandle, RelayMode, RelayTransport, now_ms, start_relay};
 use serde::{Deserialize, Serialize};
@@ -16,8 +25,8 @@ use tokio::sync::Mutex;
 
 use crate::config::{
     DesktopConfig, DesktopPublicConfig, OneBotInstanceConfig, OneBotInstanceInput, RelayUserConfig,
-    WechatConfigInput, WechatUserConfig, load_current_config, save_current_config,
-    sync_legacy_relay_from_instances, validate_onebot_instance, validate_wechat_input,
+    WechatConfigInput, WechatUserConfig, load_current_config, sync_legacy_relay_from_instances,
+    update_current_config, validate_onebot_instance, validate_wechat_input,
 };
 use crate::offline::app_local_data_dir;
 
@@ -123,6 +132,15 @@ struct WechatProbeState {
     last_error: Option<String>,
 }
 
+#[derive(Debug, Default, Clone)]
+struct WxProbeSnapshot {
+    key_found: bool,
+    key_source: KeySource,
+    decrypted_dbs: u32,
+    last_checked_at: Option<i64>,
+    last_error: Option<String>,
+}
+
 /// 桌面端托管的采集运行态管理器。
 #[derive(Default)]
 pub struct CollectorManager {
@@ -130,6 +148,7 @@ pub struct CollectorManager {
     instance_errors: Mutex<HashMap<String, String>>,
     instance_logs: Mutex<HashMap<String, Vec<String>>>,
     wechat: Mutex<WechatProbeState>,
+    wx_probe: Mutex<WxProbeSnapshot>,
     wx: Mutex<Option<Arc<WxCollectorHandle>>>,
     /// 仅驻留内存，绝不写入 `desktop.json` 或日志。
     wx_manual_key: Mutex<Option<String>>,
@@ -421,6 +440,7 @@ impl CollectorManager {
             }
         } else {
             let wx_state = self.wechat.lock().await.clone();
+            let wx_probe = self.wx_probe.lock().await.clone();
             let wx_err = self.wx_error.lock().await.clone();
             let data_override = (!wx_norm.data_dir.is_empty()).then_some(wx_norm.data_dir.clone());
             let acc_override = (!wx_norm.account.is_empty()).then_some(wx_norm.account.clone());
@@ -430,15 +450,29 @@ impl CollectorManager {
             .await
             .unwrap_or_default();
 
-            let (reachable, last_checked_at, last_error) = if wx_norm.mode == "wx-bridge" {
-                (
-                    wx_state.reachable,
-                    wx_state.last_checked_at,
-                    wx_state.last_error,
-                )
-            } else {
-                (disc.wechat_running, None, wx_err)
-            };
+            let (reachable, key_source, capabilities, decrypted_dbs, last_checked_at, last_error) =
+                if wx_norm.mode == "wx-bridge" {
+                    (
+                        wx_state.reachable,
+                        "none".to_string(),
+                        WechatCapabilitiesStatus::default(),
+                        0,
+                        wx_state.last_checked_at,
+                        wx_state.last_error,
+                    )
+                } else {
+                    (
+                        disc.wechat_running || wx_probe.key_found,
+                        wx_probe.key_source.as_str().to_string(),
+                        WechatCapabilitiesStatus {
+                            key_found: wx_probe.key_found,
+                            ..Default::default()
+                        },
+                        wx_probe.decrypted_dbs,
+                        wx_probe.last_checked_at,
+                        wx_err.or(wx_probe.last_error),
+                    )
+                };
 
             WechatCollectorStatus {
                 enabled: wx_norm.enabled,
@@ -452,9 +486,9 @@ impl CollectorManager {
                 wechat_version: disc.wechat_version,
                 data_dir: disc.data_dir.map(|p| p.display().to_string()),
                 account: disc.account,
-                key_source: "none".to_string(),
-                capabilities: WechatCapabilitiesStatus::default(),
-                decrypted_dbs: 0,
+                key_source,
+                capabilities,
+                decrypted_dbs,
                 pending: 0,
                 dead: 0,
                 forwarded: 0,
@@ -566,6 +600,12 @@ impl CollectorManager {
         }
     }
 
+    /// 清理已删除 OneBot 实例在内存中的错误与日志残留。
+    pub async fn clear_instance_diagnostics(&self, id: &str) {
+        self.instance_errors.lock().await.remove(id);
+        self.instance_logs.lock().await.remove(id);
+    }
+
     /// 优雅停止全部运行中的 OneBot 实例（供旧版 `stop_qq_relay` 调用）。
     pub async fn stop_all_onebot(&self) {
         let drained: Vec<(String, Arc<RelayHandle>)> = {
@@ -596,7 +636,10 @@ impl CollectorManager {
         }
         let token = cfg.effective_wechat_collector_token();
         if token.trim().is_empty() {
-            return Err("请先配置微信采集令牌（或先为任意 OneBot 实例填写采集令牌）".to_string());
+            return Err(
+                "请先配置微信采集令牌（可点击「编辑配置」填写，或先为任意 OneBot 实例填写采集令牌以自动复用）"
+                    .to_string(),
+            );
         }
 
         let data_dir_root =
@@ -664,6 +707,15 @@ impl CollectorManager {
         self.wx.lock().await.is_some()
     }
 
+    async fn push_wx_log(&self, line: impl AsRef<str>) {
+        let clean = sanitize_wx_log(line.as_ref());
+        let mut logs = self.wx_logs.lock().await;
+        if logs.len() >= 80 {
+            logs.remove(0);
+        }
+        logs.push(clean);
+    }
+
     /// 重扫微信解密密钥（可选接收仅驻留内存的 `manual_key`）。
     pub async fn rescan_wechat_keys(&self, manual_key: Option<String>) -> Result<(), String> {
         let cleaned = manual_key
@@ -671,7 +723,7 @@ impl CollectorManager {
             .filter(|s| !s.is_empty());
 
         if let Some(ref mk) = cleaned {
-            flash_hub_collector_wx::key::manual::parse_manual_key_input(mk)
+            parse_manual_key_input(mk)
                 .map_err(|e| sanitize_wx_log(&format!("手动密钥格式无效: {e}")))?;
             *self.wx_manual_key.lock().await = Some(mk.clone());
         }
@@ -682,12 +734,44 @@ impl CollectorManager {
                 .await
                 .map_err(|e| sanitize_wx_log(&format!("重扫微信密钥失败: {e}")))?;
             *self.wx_error.lock().await = None;
-        } else if cleaned.is_some() {
-            let mut logs = self.wx_logs.lock().await;
-            if logs.len() >= 80 {
-                logs.remove(0);
+        } else {
+            if cleaned.is_some() {
+                self.push_wx_log("已在内存中更新手动密钥，正在执行只读验真探测...")
+                    .await;
             }
-            logs.push("已在内存中更新手动密钥（启动微信采集器后自动验真）".to_string());
+            let wx_norm = load_current_config().wechat.normalized();
+            let data_override = (!wx_norm.data_dir.is_empty()).then_some(wx_norm.data_dir);
+            let acc_override = (!wx_norm.account.is_empty()).then_some(wx_norm.account);
+            let active_manual_key = self.wx_manual_key.lock().await.clone();
+
+            let probe = tokio::task::spawn_blocking(move || {
+                probe_wechat_keys_readonly(
+                    data_override.as_deref(),
+                    acc_override.as_deref(),
+                    active_manual_key.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("只读探测微信密钥失败: {e}"))?;
+
+            let log_line = if probe.key_found {
+                format!(
+                    "未启动态密钥探测通过 (source={} dbs={})",
+                    probe.key_source.as_str(),
+                    probe.decrypted_dbs
+                )
+            } else {
+                format!(
+                    "[ERR] {}",
+                    probe
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("未检测到有效微信解密密钥")
+                )
+            };
+            *self.wx_error.lock().await = probe.last_error.clone();
+            *self.wx_probe.lock().await = probe;
+            self.push_wx_log(log_line).await;
         }
         Ok(())
     }
@@ -786,6 +870,110 @@ impl CollectorManager {
     }
 }
 
+fn probe_wechat_keys_readonly(
+    data_override: Option<&str>,
+    account_override: Option<&str>,
+    manual_key: Option<&str>,
+) -> WxProbeSnapshot {
+    let checked_at = now_ms();
+    let disc = discover_environment(data_override, account_override);
+    let Some(account) = disc.account.clone() else {
+        let err = if disc.data_dir.is_none() {
+            "未找到微信 xwechat_files 数据目录，请手动配置 data_dir".to_string()
+        } else {
+            "未发现有效的微信账号 db_storage 目录".to_string()
+        };
+        return WxProbeSnapshot {
+            key_found: false,
+            key_source: KeySource::None,
+            decrypted_dbs: 0,
+            last_checked_at: Some(checked_at),
+            last_error: Some(err),
+        };
+    };
+
+    let mut cache = DerivedDbKeyCache::new();
+    let mut manual_failed = false;
+
+    if let Some(mk) = manual_key.map(str::trim).filter(|s| !s.is_empty()) {
+        match parse_manual_key_input(mk) {
+            Ok(cands) => {
+                let report =
+                    verify_candidates_against_dbs(&account, &disc.db_files, &cands, &mut cache);
+                if !report.verified_dbs.is_empty() {
+                    return WxProbeSnapshot {
+                        key_found: true,
+                        key_source: KeySource::Manual,
+                        decrypted_dbs: report.verified_dbs.len() as u32,
+                        last_checked_at: Some(checked_at),
+                        last_error: None,
+                    };
+                }
+                manual_failed = true;
+            }
+            Err(e) => {
+                return WxProbeSnapshot {
+                    key_found: false,
+                    key_source: KeySource::None,
+                    decrypted_dbs: 0,
+                    last_checked_at: Some(checked_at),
+                    last_error: Some(sanitize_wx_log(&format!("手动密钥格式无效: {e}"))),
+                };
+            }
+        }
+    }
+
+    if !disc.wechat_pids.is_empty() {
+        let db_salts = collect_db_salts(&disc.db_files);
+        let outcome = scan_weixin_process(
+            &disc.wechat_pids,
+            disc.install_path.as_deref(),
+            disc.wechat_version.as_deref(),
+            &db_salts,
+        );
+        if !outcome.candidates.is_empty() {
+            let report = verify_candidates_against_dbs(
+                &account,
+                &disc.db_files,
+                &outcome.candidates,
+                &mut cache,
+            );
+            if !report.verified_dbs.is_empty() {
+                return WxProbeSnapshot {
+                    key_found: true,
+                    key_source: report.key_source,
+                    decrypted_dbs: report.verified_dbs.len() as u32,
+                    last_checked_at: Some(checked_at),
+                    last_error: None,
+                };
+            }
+        }
+        return WxProbeSnapshot {
+            key_found: false,
+            key_source: KeySource::None,
+            decrypted_dbs: 0,
+            last_checked_at: Some(checked_at),
+            last_error: Some(
+                "已检测到 Weixin.exe，但未提取到通过首页 HMAC 验真的密钥（可尝试手动输入密钥）"
+                    .to_string(),
+            ),
+        };
+    }
+
+    let err = if manual_failed {
+        "手动密钥未通过任何数据库首页 HMAC 验真".to_string()
+    } else {
+        "未检测到 Weixin.exe 进程且未提供有效手动密钥".to_string()
+    };
+    WxProbeSnapshot {
+        key_found: false,
+        key_source: KeySource::None,
+        decrypted_dbs: 0,
+        last_checked_at: Some(checked_at),
+        last_error: Some(err),
+    }
+}
+
 /// 获取本机采集中心聚合状态。
 #[tauri::command]
 pub async fn get_collectors_status(
@@ -800,26 +988,28 @@ pub async fn save_onebot_instance(
     instance: OneBotInstanceInput,
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopPublicConfig, String> {
-    let mut cfg = load_current_config();
-    let target_id = instance.id.trim().to_string();
-    let existing = cfg
-        .onebot_instances
-        .iter()
-        .find(|x| x.id == target_id)
-        .cloned();
-    let validated = merge_onebot_input(instance, existing.as_ref(), &cfg.onebot_instances)?;
+    let (cfg, validated) = update_current_config(|cfg| {
+        let target_id = instance.id.trim().to_string();
+        let existing = cfg
+            .onebot_instances
+            .iter()
+            .find(|x| x.id == target_id)
+            .cloned();
+        let validated = merge_onebot_input(instance, existing.as_ref(), &cfg.onebot_instances)?;
 
-    if let Some(slot) = cfg
-        .onebot_instances
-        .iter_mut()
-        .find(|x| x.id == validated.id)
-    {
-        *slot = validated.clone();
-    } else {
-        cfg.onebot_instances.push(validated.clone());
-    }
-    sync_legacy_relay_from_instances(&mut cfg);
-    save_current_config(&cfg)?;
+        if let Some(slot) = cfg
+            .onebot_instances
+            .iter_mut()
+            .find(|x| x.id == validated.id)
+        {
+            *slot = validated.clone();
+        } else {
+            cfg.onebot_instances.push(validated.clone());
+        }
+        cfg.legacy_relay_migrated = true;
+        sync_legacy_relay_from_instances(cfg);
+        Ok((cfg.clone(), validated))
+    })?;
 
     if manager.is_instance_running(&validated.id).await {
         if validated.enabled
@@ -835,7 +1025,7 @@ pub async fn save_onebot_instance(
     Ok(cfg.to_public())
 }
 
-/// 先停机再删除指定 OneBot v11 实例配置。
+/// 先停机再删除指定 OneBot v11 实例配置，并清理运行时错误与日志残留。
 #[tauri::command]
 pub async fn delete_onebot_instance(
     id: String,
@@ -848,14 +1038,18 @@ pub async fn delete_onebot_instance(
 
     manager.stop_onebot_instance(&target_id).await;
 
-    let mut cfg = load_current_config();
-    let before = cfg.onebot_instances.len();
-    cfg.onebot_instances.retain(|x| x.id != target_id);
-    if cfg.onebot_instances.len() == before {
-        return Err(format!("未找到 OneBot 实例 `{target_id}`"));
-    }
-    sync_legacy_relay_from_instances(&mut cfg);
-    save_current_config(&cfg)?;
+    let cfg = update_current_config(|cfg| {
+        let before = cfg.onebot_instances.len();
+        cfg.onebot_instances.retain(|x| x.id != target_id);
+        if cfg.onebot_instances.len() == before {
+            return Err(format!("未找到 OneBot 实例 `{target_id}`"));
+        }
+        cfg.legacy_relay_migrated = true;
+        sync_legacy_relay_from_instances(cfg);
+        Ok(cfg.clone())
+    })?;
+
+    manager.clear_instance_diagnostics(&target_id).await;
 
     Ok(cfg.to_public())
 }
@@ -897,56 +1091,62 @@ pub async fn save_collector_config(
     mut wechat: WechatUserConfig,
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopPublicConfig, String> {
-    let mut cfg = load_current_config();
-    if relay.collector_token.trim().is_empty() && !cfg.relay.collector_token.trim().is_empty() {
-        relay.collector_token = cfg.relay.collector_token.clone();
-    }
+    let (cfg, relay_saved) = update_current_config(|cfg| {
+        if relay.collector_token.trim().is_empty() && !cfg.relay.collector_token.trim().is_empty() {
+            relay.collector_token = cfg.relay.collector_token.clone();
+        }
 
-    validate_legacy_collector_configs(&mut relay, &mut wechat)?;
-    cfg.relay = relay.clone();
-    cfg.wechat.enabled = wechat.enabled;
-    cfg.wechat.bridge_url = wechat.bridge_url;
+        validate_legacy_collector_configs(&mut relay, &mut wechat)?;
+        cfg.relay = relay.clone();
+        cfg.wechat.enabled = wechat.enabled;
+        cfg.wechat.bridge_url = wechat.bridge_url;
 
-    let mode = if relay.account.eq_ignore_ascii_case("big") {
-        "receive_only".to_string()
-    } else {
-        "bidirectional".to_string()
-    };
-    let allow_send = mode != "receive_only";
-    let synced = OneBotInstanceConfig {
-        id: relay.account.clone(),
-        name: if relay.account.eq_ignore_ascii_case("big") {
-            "QQ 大号（只收）".to_string()
-        } else if relay.account.eq_ignore_ascii_case("small") {
-            "QQ 小号".to_string()
+        let mode = if relay.account.eq_ignore_ascii_case("big") {
+            "receive_only".to_string()
         } else {
-            format!("OneBot ({})", relay.account)
-        },
-        enabled: relay.enabled,
-        auto_start: relay.auto_start,
-        mode,
-        transport: "reverse_ws".to_string(),
-        listen: relay.listen.clone(),
-        forward_url: String::new(),
-        access_token: String::new(),
-        collector_token: relay.collector_token.clone(),
-        upstream: relay.upstream.clone(),
-        use_for_push: allow_send,
-        bot_enabled: allow_send,
-    };
-    if let Some(slot) = cfg.onebot_instances.iter_mut().find(|x| x.id == synced.id) {
-        let mut updated = synced.clone();
-        updated.access_token = slot.access_token.clone();
-        *slot = updated;
-    } else if cfg.onebot_instances.is_empty() {
-        cfg.onebot_instances.push(synced);
-    }
+            "bidirectional".to_string()
+        };
+        let allow_send = mode != "receive_only";
+        let synced = OneBotInstanceConfig {
+            id: relay.account.clone(),
+            name: if relay.account.eq_ignore_ascii_case("big") {
+                "QQ 大号（只收）".to_string()
+            } else if relay.account.eq_ignore_ascii_case("small") {
+                "QQ 小号".to_string()
+            } else {
+                format!("OneBot ({})", relay.account)
+            },
+            enabled: relay.enabled,
+            auto_start: relay.auto_start,
+            mode,
+            transport: "reverse_ws".to_string(),
+            listen: relay.listen.clone(),
+            forward_url: String::new(),
+            access_token: String::new(),
+            collector_token: relay.collector_token.clone(),
+            upstream: relay.upstream.clone(),
+            use_for_push: allow_send,
+            bot_enabled: allow_send,
+        };
+        if let Some(slot) = cfg.onebot_instances.iter_mut().find(|x| x.id == synced.id) {
+            let mut updated = synced.clone();
+            updated.access_token = slot.access_token.clone();
+            *slot = updated;
+        } else if cfg.onebot_instances.is_empty() {
+            cfg.onebot_instances.push(synced);
+        }
+        if !cfg.onebot_instances.is_empty() {
+            cfg.legacy_relay_migrated = true;
+        }
+        Ok((cfg.clone(), relay))
+    })?;
 
-    save_current_config(&cfg)?;
-
-    let target_id = relay.account;
+    let target_id = relay_saved.account;
     if manager.is_instance_running(&target_id).await {
-        if relay.enabled && cfg.is_server_configured() && !relay.collector_token.trim().is_empty() {
+        if relay_saved.enabled
+            && cfg.is_server_configured()
+            && !relay_saved.collector_token.trim().is_empty()
+        {
             manager.start_onebot_instance(&cfg, &target_id).await?;
         } else {
             manager.stop_onebot_instance(&target_id).await;
@@ -994,10 +1194,11 @@ pub async fn save_wechat_config(
     config: WechatConfigInput,
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopPublicConfig, String> {
-    let mut cfg = load_current_config();
-    let validated = validate_wechat_input(config, &cfg.wechat)?;
-    cfg.wechat = validated.clone();
-    save_current_config(&cfg)?;
+    let (cfg, validated) = update_current_config(|cfg| {
+        let validated = validate_wechat_input(config, &cfg.wechat)?;
+        cfg.wechat = validated.clone();
+        Ok((cfg.clone(), validated))
+    })?;
 
     if manager.is_wechat_running().await {
         if validated.enabled
@@ -1014,13 +1215,19 @@ pub async fn save_wechat_config(
     Ok(cfg.to_public())
 }
 
-/// 启动微信原生只读采集器。
+/// 启动微信原生只读采集器（若配置原为未启用则自动将 `wechat.enabled = true` 落盘）。
 #[tauri::command]
 pub async fn start_wechat_collector(
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopCollectorsStatus, String> {
     let cfg = load_current_config();
     manager.start_wechat_collector(&cfg).await?;
+    if !cfg.wechat.enabled {
+        update_current_config(|disk_cfg| {
+            disk_cfg.wechat.enabled = true;
+            Ok(())
+        })?;
+    }
     Ok(manager.status().await)
 }
 
@@ -1135,6 +1342,32 @@ mod tests {
         assert_eq!(
             mgr.wx_manual_key.lock().await.as_deref(),
             Some(hex64.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_instance_diagnostics_and_missing_token_error_work() {
+        let mgr = CollectorManager::default();
+        mgr.instance_errors
+            .lock()
+            .await
+            .insert("small".into(), "boom".into());
+        mgr.instance_logs
+            .lock()
+            .await
+            .insert("small".into(), vec!["line1".into()]);
+        mgr.clear_instance_diagnostics("small").await;
+        assert!(!mgr.instance_errors.lock().await.contains_key("small"));
+        assert!(!mgr.instance_logs.lock().await.contains_key("small"));
+
+        let cfg = DesktopConfig {
+            server: Some("https://hub.example.org:8443".into()),
+            ..Default::default()
+        };
+        let err = mgr.start_wechat_collector(&cfg).await.unwrap_err();
+        assert_eq!(
+            err,
+            "请先配置微信采集令牌（可点击「编辑配置」填写，或先为任意 OneBot 实例填写采集令牌以自动复用）"
         );
     }
 }

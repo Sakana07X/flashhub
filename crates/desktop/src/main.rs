@@ -187,12 +187,13 @@ async fn test_server_url(url: String) -> ServerProbeResult {
 #[tauri::command]
 async fn save_server_url(app: tauri::AppHandle, url: String) -> Result<String, String> {
     let normalized = config::normalize_server_url(&url)?;
-    let mut cfg = config::load_current_config();
-    cfg.server = Some(normalized.clone());
-    if !cfg.is_server_configured() {
-        return Err("不能使用示例占位地址，请填写实际 FlashHub 服务器地址".to_string());
-    }
-    config::save_current_config(&cfg)?;
+    config::update_current_config(|cfg| {
+        cfg.server = Some(normalized.clone());
+        if !cfg.is_server_configured() {
+            return Err("不能使用示例占位地址，请填写实际 FlashHub 服务器地址".to_string());
+        }
+        Ok(())
+    })?;
 
     let login_target = format!("{normalized}/login");
     let parsed = tauri::Url::parse(&login_target).map_err(|e| format!("无效的服务器地址: {e}"))?;

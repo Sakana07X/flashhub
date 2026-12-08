@@ -46,6 +46,21 @@ fn match_per_db_map<'a>(
     entries.get(file_name)
 }
 
+/// 仅读取每个 `.db` 文件前 16 字节明文 salt（纯只读共享打开，去重后返回）。
+pub fn collect_db_salts(db_files: &[DbFileEntry]) -> Vec<[u8; SALT_SIZE]> {
+    let mut salts = Vec::new();
+    for db in db_files {
+        let Ok(mut file) = open_read_shared(&db.abs_path) else {
+            continue;
+        };
+        let mut salt = [0u8; SALT_SIZE];
+        if file.read_exact(&mut salt).is_ok() && !salts.contains(&salt) {
+            salts.push(salt);
+        }
+    }
+    salts
+}
+
 /// 对发现的所有 `.db` 文件执行首页 HMAC 验真，只保留验真通过的密钥并写入内存缓存。
 pub fn verify_candidates_against_dbs(
     account: &str,
@@ -54,7 +69,7 @@ pub fn verify_candidates_against_dbs(
     cache: &mut DerivedDbKeyCache,
 ) -> VerifyReport {
     let mut report = VerifyReport::default();
-    if db_files.is_empty() || candidates.is_empty() {
+    if db_files.is_empty() {
         return report;
     }
 
@@ -80,7 +95,16 @@ pub fn verify_candidates_against_dbs(
             report
                 .verified_dbs
                 .insert(db.rel_path.clone(), cached.clone());
+            if report.key_source == KeySource::None
+                && let Some(src) = cache.get_source(account, &db.rel_path, salt)
+            {
+                report.key_source = src;
+            }
         }
+    }
+
+    if candidates.is_empty() {
+        return report;
     }
 
     // 针对尚未命中的库逐一验真
@@ -101,7 +125,7 @@ pub fn verify_candidates_against_dbs(
                         continue;
                     }
                     if verify_page_hmac(&keys.mac_key, page1, 1) {
-                        cache.insert(account, &db.rel_path, keys.clone());
+                        cache.insert_with_source(account, &db.rel_path, keys.clone(), *source);
                         report
                             .verified_dbs
                             .insert(db.rel_path.clone(), keys.clone());
@@ -120,7 +144,7 @@ pub fn verify_candidates_against_dbs(
                         continue;
                     };
                     if verify_page_hmac(&keys.mac_key, page1, 1) {
-                        cache.insert(account, &db.rel_path, keys.clone());
+                        cache.insert_with_source(account, &db.rel_path, keys.clone(), *source);
                         report.verified_dbs.insert(db.rel_path.clone(), keys);
                         if report.key_source == KeySource::None {
                             report.key_source = *source;
@@ -140,7 +164,7 @@ pub fn verify_candidates_against_dbs(
                         continue;
                     };
                     if verify_page_hmac(&keys.mac_key, page1, 1) {
-                        cache.insert(account, &db.rel_path, keys.clone());
+                        cache.insert_with_source(account, &db.rel_path, keys.clone(), *source);
                         report.verified_dbs.insert(db.rel_path.clone(), keys);
                         if report.key_source == KeySource::None {
                             report.key_source = *source;
@@ -184,7 +208,7 @@ pub fn verify_candidates_against_dbs(
                 continue;
             };
             if verify_page_hmac(&keys.mac_key, page1, 1) {
-                cache.insert(account, &db.rel_path, keys.clone());
+                cache.insert_with_source(account, &db.rel_path, keys.clone(), source);
                 report.verified_dbs.insert(db.rel_path.clone(), keys);
                 if report.key_source == KeySource::None {
                     report.key_source = source;
@@ -194,4 +218,50 @@ pub fn verify_candidates_against_dbs(
     }
 
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::encrypt_page_for_test;
+    use std::path::PathBuf;
+
+    #[test]
+    fn verify_reuses_cached_keys_when_candidates_is_empty() {
+        let dir = std::env::temp_dir().join(format!("flashhub-wx-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let enc_key = [0x42u8; 32];
+        let salt = [0x11u8; 16];
+        let keys = derive_db_keys(enc_key, salt).unwrap();
+        let plain = [0x5au8; PAGE_SIZE];
+        let page1 = encrypt_page_for_test(&keys, &plain, 1, [0x22u8; 16]).unwrap();
+        let db_path = dir.join("contact.db");
+        std::fs::write(&db_path, page1).unwrap();
+
+        let entries = vec![DbFileEntry {
+            rel_path: "contact/contact.db".into(),
+            abs_path: db_path,
+            wal_path: PathBuf::from("contact.db-wal"),
+        }];
+        assert_eq!(collect_db_salts(&entries), vec![salt]);
+
+        let mut cache = DerivedDbKeyCache::new();
+        let cands = vec![KeyCandidate::EncKeyWithSalt {
+            enc_key,
+            salt,
+            source: KeySource::Memory,
+        }];
+        let first = verify_candidates_against_dbs("wxid_test", &entries, &cands, &mut cache);
+        assert_eq!(first.verified_dbs.len(), 1);
+        assert_eq!(first.key_source, KeySource::Memory);
+
+        // 传入空 candidates 时，必须命中内存缓存并保留 key_source
+        let cached = verify_candidates_against_dbs("wxid_test", &entries, &[], &mut cache);
+        assert_eq!(cached.verified_dbs.len(), 1);
+        assert_eq!(cached.key_source, KeySource::Memory);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

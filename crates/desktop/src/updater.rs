@@ -13,7 +13,7 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::{Mutex, Notify};
 
 use crate::config::{
-    UpdateUserConfig, load_current_config, save_current_config, validate_update_config,
+    UpdateUserConfig, load_current_config, update_current_config, validate_update_config,
 };
 
 /// GitHub Release 最新版本页面（用于手动下载回落）。
@@ -401,9 +401,10 @@ pub async fn save_update_config(
     app: tauri::AppHandle,
 ) -> Result<DesktopUpdateStatus, String> {
     let validated = validate_update_config(&config)?;
-    let mut desktop_cfg = load_current_config();
-    desktop_cfg.update = validated.clone();
-    save_current_config(&desktop_cfg)?;
+    update_current_config(|desktop_cfg| {
+        desktop_cfg.update = validated.clone();
+        Ok(())
+    })?;
 
     let status = manager.apply_config(&validated).await;
     if status.available {

@@ -145,19 +145,111 @@ pub fn scan_buffer_for_x_cipher_literals(buf: &[u8], out: &mut Vec<([u8; 32], [u
     }
 }
 
+/// 校验已解密的 99 字节是否为 `x'<96hex>'` 并提取 `(enc_key, salt)`。
+fn parse_99_x_literal(dec: &[u8; 99]) -> Option<([u8; 32], [u8; 16])> {
+    if !dec[0].eq_ignore_ascii_case(&b'x') || dec[1] != b'\'' || dec[98] != b'\'' {
+        return None;
+    }
+    let hex_slice = &dec[2..98];
+    if !hex_slice.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let raw = hex::decode(hex_slice).ok()?;
+    if raw.len() != 48 {
+        return None;
+    }
+    let mut enc = [0u8; 32];
+    let mut salt = [0u8; 16];
+    enc.copy_from_slice(&raw[..32]);
+    salt.copy_from_slice(&raw[32..48]);
+    Some((enc, salt))
+}
+
+fn try_decode_99_with_pad(raw99: &[u8; 99], pad32: &[u8; 32]) -> Option<([u8; 32], [u8; 16])> {
+    if !(raw99[0] ^ pad32[0]).eq_ignore_ascii_case(&b'x')
+        || (raw99[1] ^ pad32[1]) != b'\''
+        || (raw99[98] ^ pad32[2]) != b'\''
+    {
+        return None;
+    }
+    let mut dec = [0u8; 99];
+    for i in 0..99 {
+        dec[i] = raw99[i] ^ pad32[i % 32];
+    }
+    parse_99_x_literal(&dec)
+}
+
+/// 解码微信 4.0/4.1 明文或 4.2.x 32 字节周期异或混淆的 `x'<64hex><32hex>'`（99 字节）。
+///
+/// 当 `cached_pad` 已命中同进程 32 字节掩码时直接复用，无需遍历 `db_salts`；
+/// 否则利用磁盘 `.db` 明文前 16 字节 `salt` 的小写 32 字节 hex 推导出 `pad32` 并缓存。
+pub fn decode_xor_obfuscated_x_literal(
+    raw99: &[u8],
+    db_salts: &[[u8; 16]],
+    cached_pad: &mut Option<[u8; 32]>,
+) -> Option<([u8; 32], [u8; 16])> {
+    let raw_arr: &[u8; 99] = raw99.try_into().ok()?;
+
+    // 1. 兼容 4.0/4.1 明文 99 字节
+    if let Some(pair) = try_decode_99_with_pad(raw_arr, &[0u8; 32]) {
+        return Some(pair);
+    }
+
+    // 2. 优先复用当次进程扫描已推导出的 32B 掩码
+    if let Some(pad) = cached_pad.as_ref()
+        && let Some(pair) = try_decode_99_with_pad(raw_arr, pad)
+    {
+        return Some(pair);
+    }
+
+    // 3. 用已知各库前 16 字节 salt 的小写 32B hex 推导 pad32（明文第 66..98 字节恰好覆盖全部 32 个槽位）
+    for salt in db_salts {
+        let salt_hex_str = hex::encode(salt);
+        let salt_hex = salt_hex_str.as_bytes();
+        let mut pad32 = [0u8; 32];
+        for j in 0..32 {
+            pad32[(66 + j) % 32] = raw_arr[66 + j] ^ salt_hex[j];
+        }
+        if !(raw_arr[0] ^ pad32[0]).eq_ignore_ascii_case(&b'x')
+            || (raw_arr[1] ^ pad32[1]) != b'\''
+            || (raw_arr[98] ^ pad32[2]) != b'\''
+        {
+            continue;
+        }
+        if let Some((enc_key, dec_salt)) = try_decode_99_with_pad(raw_arr, &pad32)
+            && dec_salt == *salt
+        {
+            let mut tail_ok = true;
+            for j in 0..32 {
+                if (raw_arr[66 + j] ^ pad32[(66 + j) % 32]) != salt_hex[j] {
+                    tail_ok = false;
+                    break;
+                }
+            }
+            if tail_ok {
+                *cached_pad = Some(pad32);
+                return Some((enc_key, dec_salt));
+            }
+        }
+    }
+
+    None
+}
+
 /// 执行只读进程内存与 PE 静态特征扫描（Windows 实装，非 Windows 返回空结果）。
 pub fn scan_weixin_process(
     pids: &[u32],
     install_path: Option<&Path>,
     wechat_version: Option<&str>,
+    db_salts: &[[u8; 16]],
 ) -> MemoryScanOutcome {
     #[cfg(windows)]
     {
-        windows_impl::scan_weixin_process_win(pids, install_path, wechat_version)
+        windows_impl::scan_weixin_process_win(pids, install_path, wechat_version, db_salts)
     }
     #[cfg(not(windows))]
     {
-        let _ = (pids, install_path, wechat_version);
+        let _ = (pids, install_path, wechat_version, db_salts);
         MemoryScanOutcome::default()
     }
 }
@@ -170,7 +262,7 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
         PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
         PAGE_READWRITE, PAGE_WRITECOPY, VirtualQueryEx,
     };
@@ -179,13 +271,18 @@ mod windows_impl {
     };
 
     use super::{
-        MemoryScanOutcome, extract_pe_static_xor_constants, scan_buffer_for_x_cipher_literals,
+        MemoryScanOutcome, decode_xor_obfuscated_x_literal, extract_pe_static_xor_constants,
+        scan_buffer_for_x_cipher_literals,
     };
     use crate::key::{KeyCandidate, KeySource};
 
     const MAX_REGION_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_IMAGE_REGION_BYTES: usize = 128 * 1024 * 1024;
     const CHUNK_SIZE: usize = 4 * 1024 * 1024;
     const ANCHOR_STR: &[u8] = b"com.Tencent.WCDB.Config.Cipher";
+    const ANCHOR_LEN: u64 = ANCHOR_STR.len() as u64;
+    const USER_PTR_MIN: u64 = 0x10000;
+    const USER_PTR_MAX: u64 = 0x0000_7fff_ffff_ffff;
 
     struct ProcessHandle(HANDLE);
     impl Drop for ProcessHandle {
@@ -198,11 +295,15 @@ mod windows_impl {
         }
     }
 
-    fn is_readable_private(mbi: &MEMORY_BASIC_INFORMATION) -> bool {
-        if mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE {
+    fn is_readable_region(
+        mbi: &MEMORY_BASIC_INFORMATION,
+        expected_type: u32,
+        max_bytes: usize,
+    ) -> bool {
+        if mbi.State != MEM_COMMIT || mbi.Type != expected_type {
             return false;
         }
-        if mbi.RegionSize == 0 || mbi.RegionSize > MAX_REGION_BYTES {
+        if mbi.RegionSize == 0 || mbi.RegionSize > max_bytes {
             return false;
         }
         if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
@@ -257,16 +358,23 @@ mod windows_impl {
         None
     }
 
+    fn push_unique_literal(seen: &mut Vec<([u8; 32], [u8; 16])>, pair: ([u8; 32], [u8; 16])) {
+        if !seen.contains(&pair) {
+            seen.push(pair);
+        }
+    }
+
     pub(super) fn scan_weixin_process_win(
         pids: &[u32],
         install_path: Option<&Path>,
         wechat_version: Option<&str>,
+        db_salts: &[[u8; 16]],
     ) -> MemoryScanOutcome {
         let mut outcome = MemoryScanOutcome::default();
         let mut seen_literals: Vec<([u8; 32], [u8; 16])> = Vec::new();
         let mut seen_passphrases: HashSet<[u8; 32]> = HashSet::new();
 
-        // 若存在 Weixin.dll，先提取 4× `mov rdx, imm64` 静态 XOR 常量
+        // 若存在 Weixin.dll，先提取 4× `mov rdx, imm64` 静态 XOR 常量兜底
         let xor_constants = find_weixin_dll(install_path, wechat_version)
             .and_then(|dll| std::fs::read(dll).ok())
             .map(|bytes| extract_pe_static_xor_constants(&bytes))
@@ -274,7 +382,6 @@ mod windows_impl {
         outcome.pe_xor_hits = xor_constants.len();
 
         let anchor_finder = memchr::memmem::Finder::new(ANCHOR_STR);
-        let mut anchor_addrs: Vec<(u32, usize)> = Vec::new();
 
         for &pid in pids {
             let raw_handle =
@@ -284,6 +391,8 @@ mod windows_impl {
             }
             let proc_handle = ProcessHandle(raw_handle);
 
+            // 第一遍：仅定位 MEM_IMAGE 中的 `com.Tencent.WCDB.Config.Cipher` 锚点地址
+            let mut image_anchor_addrs: Vec<usize> = Vec::new();
             let mut addr: usize = 0;
             let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             let mut region_buf: Vec<u8> = Vec::new();
@@ -301,9 +410,8 @@ mod windows_impl {
                 let size = mbi.RegionSize;
                 let next_addr = base.saturating_add(size);
 
-                if is_readable_private(&mbi) {
+                if is_readable_region(&mbi, MEM_IMAGE, MAX_IMAGE_REGION_BYTES) {
                     outcome.scanned_regions += 1;
-                    // 分块读取并保留 128 字节重叠，避免跨块截断 99B 模式或锚点字符串
                     let mut offset = 0usize;
                     let mut overlap: Vec<u8> = Vec::new();
                     while offset < size {
@@ -321,17 +429,137 @@ mod windows_impl {
                         scan_slice.extend_from_slice(&overlap);
                         scan_slice.extend_from_slice(&region_buf[..n]);
 
-                        scan_buffer_for_x_cipher_literals(&scan_slice, &mut seen_literals);
-
                         for hit in anchor_finder.find_iter(&scan_slice) {
-                            outcome.anchor_hits += 1;
-                            let abs_hit = base + offset + hit - overlap.len();
-                            anchor_addrs.push((pid, abs_hit));
+                            let abs_hit = (base + offset + hit).saturating_sub(overlap.len());
+                            if !image_anchor_addrs.contains(&abs_hit) {
+                                outcome.anchor_hits += 1;
+                                image_anchor_addrs.push(abs_hit);
+                            }
                         }
 
-                        // 若静态 XOR 常量命中，尝试提取相邻 32 字节并做 XOR
+                        let keep = n.min(128);
+                        overlap.clear();
+                        overlap.extend_from_slice(&region_buf[n - keep..n]);
+                        offset += n;
+                    }
+                }
+
+                if next_addr <= addr {
+                    break;
+                }
+                addr = next_addr;
+            }
+
+            // 为每个 MEM_IMAGE 锚点预构造 16B 查找模式 `(anchor_ptr: u64, 30u64)`
+            let needle_pairs: Vec<([u8; 16], memchr::memmem::Finder<'static>)> = image_anchor_addrs
+                .iter()
+                .map(|&a| {
+                    let mut needle = [0u8; 16];
+                    needle[..8].copy_from_slice(&(a as u64).to_le_bytes());
+                    needle[8..16].copy_from_slice(&ANCHOR_LEN.to_le_bytes());
+                    let finder = memchr::memmem::Finder::new(&needle).into_owned();
+                    (needle, finder)
+                })
+                .collect();
+
+            // 第二遍：单次遍历 MEM_PRIVATE（明文扫描 + 4.2.1.11 WCDB::Configs 指针链 + 旧版启发式兜底）
+            let mut cached_pad: Option<[u8; 32]> = None;
+            let mut private_anchor_addrs: Vec<usize> = Vec::new();
+            let mut cfg_buf = [0u8; 256];
+            let mut raw99 = [0u8; 99];
+
+            addr = 0;
+            while unsafe {
+                VirtualQueryEx(
+                    proc_handle.0,
+                    addr as *const core::ffi::c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            } == std::mem::size_of::<MEMORY_BASIC_INFORMATION>()
+            {
+                let base = mbi.BaseAddress as usize;
+                let size = mbi.RegionSize;
+                let next_addr = base.saturating_add(size);
+
+                if is_readable_region(&mbi, MEM_PRIVATE, MAX_REGION_BYTES) {
+                    outcome.scanned_regions += 1;
+                    let mut offset = 0usize;
+                    let mut overlap: Vec<u8> = Vec::new();
+                    while offset < size {
+                        let to_read = (size - offset).min(CHUNK_SIZE);
+                        region_buf.resize(to_read, 0);
+                        let n = read_mem(proc_handle.0, base + offset, &mut region_buf);
+                        if n == 0 {
+                            overlap.clear();
+                            offset += to_read;
+                            continue;
+                        }
+                        outcome.scanned_bytes += n as u64;
+
+                        let mut scan_slice = Vec::with_capacity(overlap.len() + n);
+                        scan_slice.extend_from_slice(&overlap);
+                        scan_slice.extend_from_slice(&region_buf[..n]);
+
+                        // 保留明文 x'<96hex>' 扫描
+                        scan_buffer_for_x_cipher_literals(&scan_slice, &mut seen_literals);
+
+                        // 4.2.1.11 实机 WCDB::Configs 路径：+0=anchor_ptr, +8=30, +24=cfg_ptr
+                        for (_, finder) in &needle_pairs {
+                            for pos in finder.find_iter(&scan_slice) {
+                                let abs_pos = (base + offset + pos).saturating_sub(overlap.len());
+                                if !abs_pos.is_multiple_of(8) {
+                                    continue;
+                                }
+                                let cfg_ptr = if pos + 32 <= scan_slice.len() {
+                                    u64::from_le_bytes(
+                                        scan_slice[pos + 24..pos + 32].try_into().unwrap_or([0; 8]),
+                                    )
+                                } else {
+                                    let mut ptr8 = [0u8; 8];
+                                    if read_mem(proc_handle.0, abs_pos + 24, &mut ptr8) != 8 {
+                                        continue;
+                                    }
+                                    u64::from_le_bytes(ptr8)
+                                };
+                                if !(USER_PTR_MIN..=USER_PTR_MAX).contains(&cfg_ptr) {
+                                    continue;
+                                }
+                                let n_cfg = read_mem(proc_handle.0, cfg_ptr as usize, &mut cfg_buf);
+                                let mut j = 0usize;
+                                while j + 16 <= n_cfg {
+                                    let buf_ptr = u64::from_le_bytes(
+                                        cfg_buf[j..j + 8].try_into().unwrap_or([0; 8]),
+                                    );
+                                    let buf_len = u64::from_le_bytes(
+                                        cfg_buf[j + 8..j + 16].try_into().unwrap_or([0; 8]),
+                                    );
+                                    if buf_len == 99
+                                        && (USER_PTR_MIN..=USER_PTR_MAX).contains(&buf_ptr)
+                                        && read_mem(proc_handle.0, buf_ptr as usize, &mut raw99)
+                                            == 99
+                                        && let Some(pair) = decode_xor_obfuscated_x_literal(
+                                            &raw99,
+                                            db_salts,
+                                            &mut cached_pad,
+                                        )
+                                    {
+                                        push_unique_literal(&mut seen_literals, pair);
+                                    }
+                                    j += 8;
+                                }
+                            }
+                        }
+
+                        // 若私有堆中亦出现锚点字符串，保留旧版启发式扫描与 PE 静态 XOR 常量兜底
+                        for hit in anchor_finder.find_iter(&scan_slice) {
+                            let abs_hit = (base + offset + hit).saturating_sub(overlap.len());
+                            if !private_anchor_addrs.contains(&abs_hit) {
+                                outcome.anchor_hits += 1;
+                                private_anchor_addrs.push(abs_hit);
+                            }
+                        }
                         if !xor_constants.is_empty() && seen_literals.is_empty() {
-                            // 仅在扫描到 Config.Cipher 或指针结构体附近提取候选 32B，避免盲扫爆炸
                             for hit in anchor_finder.find_iter(&scan_slice) {
                                 let lo = hit.saturating_sub(256);
                                 let hi = (hit + 512).min(scan_slice.len());
@@ -362,27 +590,23 @@ mod windows_impl {
                 addr = next_addr;
             }
 
-            // 针对每个 Config.Cipher 锚点，按「指针 + 长度」16B 对探测邻近堆区域（4.2.1.11 实测路径）
-            if !anchor_addrs.is_empty() {
+            // 私有堆锚点周边 `(ptr, len)` 兜底探测
+            if !private_anchor_addrs.is_empty() {
                 let mut ptr_buf = vec![0u8; 4096];
                 let mut target_buf = [0u8; 128];
-                for &(hit_pid, hit_addr) in &anchor_addrs {
-                    if hit_pid != pid {
-                        continue;
-                    }
+                for &hit_addr in &private_anchor_addrs {
                     let probe_start = hit_addr.saturating_sub(2048);
                     let n = read_mem(proc_handle.0, probe_start, &mut ptr_buf);
                     if n < 16 {
                         continue;
                     }
-                    // 枚举 8 字节对齐的 `(ptr: u64, len: u64)` 对，若 len 落在 30..=128 之间，读取目标内存
                     let mut i = 0usize;
                     while i + 16 <= n {
                         let ptr_val =
                             u64::from_le_bytes(ptr_buf[i..i + 8].try_into().unwrap_or([0; 8]));
                         let len_val =
                             u64::from_le_bytes(ptr_buf[i + 8..i + 16].try_into().unwrap_or([0; 8]));
-                        if (0x10000..=0x0000_7fff_ffff_ffff).contains(&ptr_val)
+                        if (USER_PTR_MIN..=USER_PTR_MAX).contains(&ptr_val)
                             && (30..=128).contains(&len_val)
                         {
                             let tn = read_mem(
@@ -390,7 +614,15 @@ mod windows_impl {
                                 ptr_val as usize,
                                 &mut target_buf[..len_val as usize],
                             );
-                            if tn >= 99 {
+                            if tn == 99
+                                && let Some(pair) = decode_xor_obfuscated_x_literal(
+                                    &target_buf[..99],
+                                    db_salts,
+                                    &mut cached_pad,
+                                )
+                            {
+                                push_unique_literal(&mut seen_literals, pair);
+                            } else if tn >= 99 {
                                 scan_buffer_for_x_cipher_literals(
                                     &target_buf[..tn],
                                     &mut seen_literals,
@@ -478,5 +710,73 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(&found[0][0..8], &[1u8; 8]);
         assert_eq!(&found[0][24..32], &[4u8; 8]);
+    }
+
+    #[test]
+    fn decode_xor_obfuscated_x_literal_handles_plain_xor_cache_and_rejects_wrong_salt() {
+        let key1 = [0xa1u8; 32];
+        let salt1 = [0x11u8; 16];
+        let plain1 = format!("x'{}{}'", hex::encode(key1), hex::encode(salt1));
+        assert_eq!(plain1.len(), 99);
+
+        // 1. 4.0/4.1 明文 99B 直接解出（无需 cached_pad 与 db_salts）
+        let mut cached_pad = None;
+        assert_eq!(
+            decode_xor_obfuscated_x_literal(plain1.as_bytes(), &[], &mut cached_pad),
+            Some((key1, salt1))
+        );
+        assert_eq!(cached_pad, None);
+
+        // 2. 4.2.x 32B 周期 XOR 密文 99B：通过 salt1 推导 pad32 并写入 cached_pad
+        let pad32: [u8; 32] = core::array::from_fn(|i| ((i as u8).wrapping_mul(37)) ^ 0x5d);
+        let obf1: Vec<u8> = plain1
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ pad32[i % 32])
+            .collect();
+
+        // 错误 salt 必须被拒绝，且不污染 cached_pad
+        let wrong_salt = [0x99u8; 16];
+        assert_eq!(
+            decode_xor_obfuscated_x_literal(&obf1, &[wrong_salt], &mut cached_pad),
+            None
+        );
+        assert_eq!(cached_pad, None);
+
+        // 正确 salt1 命中并缓存 pad32
+        assert_eq!(
+            decode_xor_obfuscated_x_literal(&obf1, &[wrong_salt, salt1], &mut cached_pad),
+            Some((key1, salt1))
+        );
+        assert_eq!(cached_pad, Some(pad32));
+
+        // 3. 复用 cached_pad 解码第二库（即使 db_salts 为空也能零循环秒解）
+        let key2 = [0x7cu8; 32];
+        let salt2 = [0x22u8; 16];
+        let plain2 = format!("x'{}{}'", hex::encode(key2), hex::encode(salt2));
+        let obf2: Vec<u8> = plain2
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ pad32[i % 32])
+            .collect();
+        assert_eq!(
+            decode_xor_obfuscated_x_literal(&obf2, &[], &mut cached_pad),
+            Some((key2, salt2))
+        );
+
+        // 4. 非 99 字节或损坏的引号/十六进制被拒绝
+        assert_eq!(
+            decode_xor_obfuscated_x_literal(&obf2[..98], &[salt2], &mut cached_pad),
+            None
+        );
+        let mut corrupt = obf2.clone();
+        corrupt[10] ^= 0xff;
+        let mut fresh_pad = None;
+        assert_eq!(
+            decode_xor_obfuscated_x_literal(&corrupt, &[salt2], &mut fresh_pad),
+            None
+        );
     }
 }
