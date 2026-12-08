@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ArrowRight, CheckCircle2, PlugZap, Server, XCircle } from 'lucide-vue-next'
 import ThemeIcon from '../components/ThemeIcon.vue'
 import {
+  formatDesktopError,
   getAppVersion,
   getDesktopConfig,
   isTauriEnv,
@@ -82,8 +83,8 @@ async function onTest() {
       err.value = res.error || '无法连接到该服务器，请检查地址与网络'
       probeFailed.value = true
     }
-  } catch (e: any) {
-    err.value = e?.message || '连接测试失败'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '连接测试失败')
     probeFailed.value = true
   } finally {
     testing.value = false
@@ -116,8 +117,8 @@ async function onSaveAndConnect() {
       if (check.normalized_url) serverUrl.value = check.normalized_url
     }
     await saveServerUrl(serverUrl.value.trim())
-  } catch (e: any) {
-    err.value = e?.message || '保存服务器地址失败'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '保存服务器地址失败')
     probeFailed.value = true
   } finally {
     saving.value = false
@@ -136,8 +137,8 @@ async function onForceConnect() {
   err.value = ''
   try {
     await saveServerUrl(raw)
-  } catch (e: any) {
-    err.value = e?.message || '保存服务器地址失败'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '保存服务器地址失败')
     probeFailed.value = true
   } finally {
     saving.value = false

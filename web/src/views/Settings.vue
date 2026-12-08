@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
+  Bell,
   Bot,
   Check,
   Copy,
+  Cpu,
   Download,
   ExternalLink,
   Monitor,
@@ -32,6 +35,78 @@ import { setTheme, themeState as theme, type Theme } from '../theme'
 
 const DEFAULT_CATEGORIES = ['通知', '作业', '考试', '活动', '其他']
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+type SettingsTab = 'model' | 'push' | 'bot' | 'devices' | 'system'
+
+const SETTINGS_TABS: { key: SettingsTab; label: string; icon: Component }[] = [
+  { key: 'model', label: '模型与分类', icon: Cpu },
+  { key: 'push', label: '推送与过滤', icon: Bell },
+  { key: 'bot', label: '机器人策略', icon: Bot },
+  { key: 'devices', label: '设备与外观', icon: Smartphone },
+  { key: 'system', label: '版本与系统', icon: Server },
+]
+
+function parseSettingsTab(raw: unknown): SettingsTab {
+  const val = Array.isArray(raw) ? raw[0] : raw
+  if (val === 'model' || val === 'push' || val === 'bot' || val === 'devices' || val === 'system') {
+    return val
+  }
+  return 'model'
+}
+
+const route = useRoute()
+const router = useRouter()
+const activeTab = ref<SettingsTab>(parseSettingsTab(route.query.tab))
+const tabButtonRefs = ref<Record<string, HTMLButtonElement | null>>({})
+
+const showMainSaveActions = computed(
+  () => activeTab.value === 'model' || activeTab.value === 'push',
+)
+
+function setTabButtonRef(key: SettingsTab, el: unknown) {
+  tabButtonRefs.value[key] = el instanceof HTMLButtonElement ? el : null
+}
+
+function selectTab(key: SettingsTab, focusBtn = false) {
+  activeTab.value = key
+  if (route.query.tab !== key) {
+    void router.replace({ query: { ...route.query, tab: key } })
+  }
+  void nextTick(() => {
+    const btn = tabButtonRefs.value[key]
+    if (!btn) return
+    btn.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (focusBtn) btn.focus()
+  })
+}
+
+function onTabKeydown(e: KeyboardEvent, index: number) {
+  const total = SETTINGS_TABS.length
+  let nextIndex: number | null = null
+  if (e.key === 'ArrowRight') {
+    nextIndex = (index + 1) % total
+  } else if (e.key === 'ArrowLeft') {
+    nextIndex = (index - 1 + total) % total
+  } else if (e.key === 'Home') {
+    nextIndex = 0
+  } else if (e.key === 'End') {
+    nextIndex = total - 1
+  }
+  if (nextIndex !== null) {
+    e.preventDefault()
+    selectTab(SETTINGS_TABS[nextIndex].key, true)
+  }
+}
+
+watch(
+  () => route.query.tab,
+  (raw) => {
+    const next = parseSettingsTab(raw)
+    if (next !== activeTab.value) {
+      activeTab.value = next
+    }
+  },
+)
 
 const loading = ref(true)
 const saving = ref(false)
@@ -693,426 +768,249 @@ onUnmounted(() => {
 
 <template>
   <div class="mx-auto max-w-3xl space-y-3 stagger">
-    <header class="flex items-center justify-between gap-3">
+    <header class="flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
         <h1 class="text-xl font-semibold tracking-tight">设置</h1>
         <p class="text-[12px] muted">面板里改的值存数据库，保存即生效，不必重启服务</p>
       </div>
-      <div class="flex shrink-0 items-center gap-2">
-        <button class="btn" :disabled="testing" @click="testPush">
+      <div v-if="showMainSaveActions" class="flex shrink-0 items-center gap-2">
+        <button type="button" class="btn" :disabled="testing" @click="testPush">
           {{ testing ? '发送中…' : '测试推送' }}
         </button>
-        <button class="btn btn-primary" :disabled="saving || loading" @click="save">
+        <button type="button" class="btn btn-primary" :disabled="saving || loading" @click="save">
           {{ saving ? '保存中…' : '保存' }}
         </button>
       </div>
     </header>
 
-    <section class="glass px-4 py-4">
-      <h2 class="text-[13px] font-medium">外观</h2>
-      <div class="mt-3 grid grid-cols-3 gap-2">
-        <button
-          v-for="o in appearances"
-          :key="o.value"
-          class="btn justify-center gap-2"
-          :class="{ 'btn-primary': theme === o.value }"
-          @click="setTheme(o.value)"
-        >
-          <component :is="o.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{{ o.label }}</span>
-        </button>
-      </div>
-    </section>
-
-    <section class="glass space-y-4 px-4 py-4">
-      <div class="flex flex-wrap items-start justify-between gap-2">
-        <div class="min-w-0 space-y-1">
-          <div class="flex flex-wrap items-center gap-2">
-            <Server class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
-            <h2 class="text-[13px] font-medium">服务端版本与更新</h2>
-            <span v-if="serverUpdate?.current_version || info?.version" class="badge font-mono">
-              v{{ serverUpdate?.current_version || info?.version }}
-            </span>
-            <span
-              v-if="serverUpdate?.available && serverUpdate?.latest_version"
-              class="badge badge-ok font-mono"
-            >
-              有新版本 v{{ serverUpdate.latest_version }}
-            </span>
-          </div>
-          <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] muted">
-            <span>状态：{{ applyingServerUpdate ? '下载并重启中…' : serverUpdateStateLabel }}</span>
-            <span>
-              上次检查：{{
-                serverUpdate?.last_checked_at ? fmtTime(serverUpdate.last_checked_at) : '尚未检查'
-              }}
-            </span>
-          </div>
-        </div>
-        <button
-          type="button"
-          class="btn min-h-[44px] shrink-0"
-          :disabled="checkingServerUpdate || applyingServerUpdate || serverUpdateLoading"
-          @click="onCheckServerUpdate"
-        >
-          <RefreshCw
-            class="h-4 w-4 shrink-0"
-            :class="{ 'animate-spin': checkingServerUpdate }"
-            aria-hidden="true"
-          />
-          <span>{{ checkingServerUpdate ? '检查中…' : '立即检查更新' }}</span>
-        </button>
-      </div>
-
-      <div
-        v-if="serverUpdate?.last_result"
-        class="rounded-xl border px-3.5 py-2.5 text-[12px]"
-        :style="
-          serverUpdate.last_result.ok
-            ? 'border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok)'
-            : 'border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)'
-        "
+    <!-- 分组页签栏 -->
+    <div role="tablist" aria-label="设置分组" class="tab-list-scroll">
+      <button
+        v-for="(tab, idx) in SETTINGS_TABS"
+        :id="`settings-tab-${tab.key}`"
+        :key="tab.key"
+        :ref="(el) => setTabButtonRef(tab.key, el)"
+        type="button"
+        role="tab"
+        class="tab-btn"
+        :aria-selected="activeTab === tab.key ? 'true' : 'false'"
+        :aria-controls="`settings-panel-${tab.key}`"
+        :tabindex="activeTab === tab.key ? 0 : -1"
+        @click="selectTab(tab.key)"
+        @keydown="onTabKeydown($event, idx)"
       >
-        <template v-if="serverUpdate.last_result.ok">
-          上次升级成功：v{{ serverUpdate.last_result.version }}（{{
-            fmtTime(serverUpdate.last_result.finished_at)
-          }}）
-        </template>
-        <template v-else>
-          上次升级失败（已自动回滚）：{{ serverUpdate.last_result.error || '未知原因' }}（{{
-            fmtTime(serverUpdate.last_result.finished_at)
-          }}）
-        </template>
-      </div>
+        <component :is="tab.icon" class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+        <span>{{ tab.label }}</span>
+        <span
+          v-if="tab.key === 'system' && serverUpdate?.available"
+          class="inline-block h-2 w-2 shrink-0 rounded-full"
+          style="background: var(--ok)"
+          aria-hidden="true"
+        />
+        <span v-if="tab.key === 'system' && serverUpdate?.available" class="sr-only">
+          （有新版本）
+        </span>
+      </button>
+    </div>
 
-      <div class="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5">
-        <fieldset class="space-y-2">
-          <legend class="text-[12px] font-medium dim">更新方式</legend>
-          <div class="grid gap-2 sm:grid-cols-2">
-            <label class="policy-option">
-              <input
-                v-model="serverUpdateMode"
-                type="radio"
-                name="server-update-mode"
-                value="manual"
-                class="sr-only"
-                @change="serverUpdateMsg = ''"
-              />
-              <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
-                <span>手动更新（有新版本提示）</span>
-                <Check
-                  v-if="serverUpdateMode === 'manual'"
-                  class="h-4 w-4 shrink-0"
-                  style="color: var(--accent)"
-                  aria-hidden="true"
-                />
-              </span>
-              <span class="text-[11.5px] leading-4 muted">
-                发现新版本后在管理后台提示，由管理员确认升级
-              </span>
-            </label>
-            <label class="policy-option">
-              <input
-                v-model="serverUpdateMode"
-                type="radio"
-                name="server-update-mode"
-                value="auto"
-                class="sr-only"
-                @change="serverUpdateMsg = ''"
-              />
-              <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
-                <span>自动更新（按周期自动升级）</span>
-                <Check
-                  v-if="serverUpdateMode === 'auto'"
-                  class="h-4 w-4 shrink-0"
-                  style="color: var(--accent)"
-                  aria-hidden="true"
-                />
-              </span>
-              <span class="text-[11.5px] leading-4 muted">
-                按设定周期自动检查并在支持的环境执行升级重启
-              </span>
-            </label>
-          </div>
-        </fieldset>
+    <p v-if="err" role="alert" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">
+      {{ err }}
+    </p>
+    <p
+      v-if="msg"
+      role="status"
+      aria-live="polite"
+      class="glass px-4 py-3 text-[13px]"
+      style="color: var(--ok)"
+    >
+      {{ msg }}
+    </p>
+    <p v-if="warn" role="status" class="glass px-4 py-3 text-[13px]" style="color: var(--warn)">
+      {{ warn }}
+    </p>
 
-        <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
-          <label class="block flex-1">
-            <span class="text-[12px] font-medium dim">检查 / 更新周期</span>
-            <select
-              v-model.number="serverUpdateInterval"
-              class="field mt-1 min-h-[44px]"
-              @change="serverUpdateMsg = ''"
-            >
-              <option v-for="opt in serverUpdateIntervalOptions" :key="opt.value" :value="opt.value">
-                {{ opt.label }}
-              </option>
-            </select>
+    <!-- 页签 1：模型与分类 -->
+    <div
+      id="settings-panel-model"
+      role="tabpanel"
+      aria-labelledby="settings-tab-model"
+      :hidden="activeTab !== 'model'"
+      class="space-y-3"
+    >
+      <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
+      <template v-else>
+        <section class="glass space-y-3 px-4 py-4">
+          <h2 class="flex items-center gap-2 text-[13px] font-medium">
+            模型
+            <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
+            <span v-else class="badge badge-warn">未启用</span>
+          </h2>
+          <label class="block">
+            <span class="text-[11px] muted">接口地址 base_url</span>
+            <input v-model="form.llm_base_url" class="field mt-1" placeholder="https://api.example.com/v1" />
           </label>
-          <button
-            type="button"
-            class="btn btn-primary min-h-[44px] shrink-0"
-            :disabled="savingServerUpdate || applyingServerUpdate"
-            @click="onSaveServerUpdatePolicy"
-          >
-            {{ savingServerUpdate ? '保存中…' : '保存更新策略' }}
-          </button>
-        </div>
-      </div>
-
-      <!-- 发现新版本操作区 -->
-      <div
-        v-if="serverUpdate?.available"
-        role="status"
-        aria-live="polite"
-        class="space-y-3 rounded-xl border p-3.5"
-        style="border-color: var(--ok-line); background: var(--ok-bg)"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <span class="badge badge-ok">发现新版本</span>
-            <span class="font-mono text-sm font-semibold">v{{ serverUpdate.latest_version }}</span>
+          <div class="grid gap-3 md:grid-cols-2">
+            <label class="block">
+              <span class="text-[11px] muted">文本模型</span>
+              <input v-model="form.llm_text_model" class="field mt-1" placeholder="deepseek-chat" />
+            </label>
+            <label class="block">
+              <span class="text-[11px] muted">识图模型（可空）</span>
+              <input v-model="form.llm_vision_model" class="field mt-1" placeholder="留空表示不用识图" />
+            </label>
           </div>
-          <span v-if="serverUpdate.pub_date" class="text-[11px] muted">
-            {{ serverUpdate.pub_date }}
-          </span>
-        </div>
+          <label class="block">
+            <span class="text-[11px] muted">
+              API Key
+              <span v-if="info?.api_key_set" class="badge badge-ok ml-1">已配置</span>
+            </span>
+            <div class="mt-1 flex gap-2">
+              <input v-model="form.llm_api_key" type="password" class="field flex-1" placeholder="留空表示不修改" />
+              <button type="button" class="btn" :disabled="saving" @click="clearKey">清除</button>
+            </div>
+          </label>
+        </section>
 
-        <p
-          v-if="serverUpdate.notes"
-          class="max-h-40 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--field-bg)] p-2.5 text-[12px] leading-5 whitespace-pre-wrap dim"
-        >
-          {{ serverUpdate.notes }}
-        </p>
-
-        <div v-if="applyingServerUpdate" class="space-y-1.5">
-          <div class="text-[12px] dim">下载并重启中，正在等待服务端恢复上线…</div>
-          <div class="progress-track" role="progressbar" aria-label="服务端升级进度">
-            <div class="progress-fill progress-indeterminate" />
-          </div>
-        </div>
-
-        <template v-else-if="serverUpdate.can_apply">
-          <div
-            v-if="confirmApplyOpen"
-            class="space-y-2.5 rounded-xl border border-[var(--line-strong)] bg-[var(--field-bg)] p-3"
-          >
-            <p class="text-[12.5px]">
-              确认立即升级服务端至
-              <span class="font-mono font-semibold">v{{ serverUpdate.latest_version }}</span>？
-              升级期间服务将短暂重启（约 5–15 秒），失败会自动回滚。
-            </p>
-            <div class="flex flex-wrap gap-2">
+        <section class="glass space-y-3 px-4 py-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-[13px] font-medium">信息分类维度</h2>
+              <p class="mt-0.5 text-[11px] muted">
+                定义 LLM 归类与阅读端分类信息流的标签集合，保存后即时生效
+              </p>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
               <button
                 type="button"
-                class="btn btn-primary min-h-[44px]"
-                @click="onConfirmApplyServerUpdate"
+                class="btn min-h-[38px]"
+                :disabled="savingCategories"
+                @click="resetDefaultCategories"
               >
-                <Download class="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>确认升级并重启</span>
+                <RotateCcw class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>恢复默认 5 类</span>
               </button>
               <button
                 type="button"
-                class="btn min-h-[44px]"
-                @click="confirmApplyOpen = false"
+                class="btn btn-primary min-h-[38px]"
+                :disabled="savingCategories || !categories.length"
+                @click="saveCategoriesOnly"
               >
-                取消
+                {{ savingCategories ? '保存中…' : '保存分类' }}
               </button>
             </div>
           </div>
-          <div v-else class="flex flex-wrap gap-2">
-            <button
-              type="button"
-              class="btn btn-primary min-h-[44px]"
-              @click="confirmApplyOpen = true"
-            >
-              <Download class="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>立即更新服务端</span>
-            </button>
-            <a
-              v-if="serverUpdate.release_url"
-              :href="serverUpdate.release_url"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="btn min-h-[44px]"
-            >
-              <ExternalLink class="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>查看 Release</span>
-            </a>
-          </div>
-        </template>
 
-        <div v-else class="space-y-2">
-          <p class="text-[12.5px] dim">
-            当前服务器未安装 systemd 更新助手，请查看部署文档或手动下载升级。
+          <div class="flex flex-wrap gap-2" role="list" aria-label="当前分类标签">
+            <span
+              v-for="cat in categories"
+              :key="cat"
+              role="listitem"
+              class="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-[var(--line-strong)] bg-[var(--field-bg)] py-1 pr-1.5 pl-3 text-[12.5px]"
+            >
+              <span>{{ cat }}</span>
+              <button
+                type="button"
+                class="inline-flex h-6 w-6 items-center justify-center rounded-full hover:bg-[var(--glass-bg-hover)] disabled:opacity-35"
+                :disabled="categories.length <= 1"
+                :aria-label="`删除分类 ${cat}`"
+                @click="removeCategory(cat)"
+              >
+                <X class="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+
+          <form class="flex flex-col gap-2 sm:flex-row" @submit.prevent="addCategories">
+            <input
+              v-model="newCategory"
+              type="text"
+              class="field min-h-[44px] flex-1"
+              placeholder="输入新分类名称（单个 ≤16 字，最多 20 项，支持逗号分隔）"
+              aria-label="新增分类名称"
+              @input="categoryErr = ''"
+            />
+            <button type="submit" class="btn min-h-[44px] shrink-0">
+              <Plus class="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>添加分类</span>
+            </button>
+          </form>
+          <p v-if="categoryErr" role="alert" class="text-[12px]" style="color: var(--danger)">
+            {{ categoryErr }}
           </p>
-          <a
-            v-if="serverUpdate.release_url"
-            :href="serverUpdate.release_url"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="btn min-h-[44px]"
-          >
-            <ExternalLink class="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>打开 Release 页面</span>
-          </a>
-        </div>
-      </div>
+        </section>
+      </template>
+    </div>
 
-      <p
-        v-if="serverUpdateErr"
-        role="alert"
-        class="text-[12px]"
-        style="color: var(--danger)"
-      >
-        {{ serverUpdateErr }}
-      </p>
-      <p
-        v-if="serverUpdateMsg"
-        role="status"
-        aria-live="polite"
-        class="text-[12px]"
-        style="color: var(--ok)"
-      >
-        {{ serverUpdateMsg }}
-      </p>
-    </section>
+    <!-- 页签 2：推送与过滤 -->
+    <div
+      id="settings-panel-push"
+      role="tabpanel"
+      aria-labelledby="settings-tab-push"
+      :hidden="activeTab !== 'push'"
+      class="space-y-3"
+    >
+      <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
+      <template v-else>
+        <section class="glass space-y-3 px-4 py-4">
+          <h2 class="text-[13px] font-medium">主人</h2>
+          <label class="block">
+            <span class="text-[11px] muted">
+              QQ 号 <span v-if="covered('owner.qq')" class="badge ml-1">面板覆盖</span>
+            </span>
+            <input v-model="form.owner_qq" class="field mt-1" :placeholder="info?.owner_qq || '填了才会接管问答'" />
+          </label>
+          <p class="text-[11px] muted">留空表示不修改。问答只接管这个 QQ 的私聊与群消息。</p>
+        </section>
 
-    <section class="glass space-y-4 px-4 py-4">
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex min-w-0 items-center gap-2">
-          <Smartphone class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
-          <h2 class="truncate text-[13px] font-medium">设备与配对</h2>
-        </div>
-        <button
-          class="btn min-h-[44px] shrink-0"
-          type="button"
-          :disabled="devicesLoading"
-          @click="loadDevices"
-        >
-          <RefreshCw
-            class="h-3.5 w-3.5 shrink-0"
-            :class="{ 'animate-spin': devicesLoading }"
-            aria-hidden="true"
-          />
-          <span>刷新</span>
-        </button>
-      </div>
-
-      <div class="space-y-2">
-        <p class="text-[11px] muted">
-          生成一次性 6 位配对码供新设备免主令牌登录，有效期 5 分钟，使用后立即失效。
-        </p>
-        <div class="flex flex-col gap-2 sm:flex-row">
-          <input
-            v-model="pairName"
-            class="field min-h-[44px] flex-1"
-            type="text"
-            maxlength="48"
-            placeholder="建议设备名（可选，如：我的手机）"
-          />
-          <button
-            class="btn btn-primary min-h-[44px] shrink-0"
-            type="button"
-            :disabled="pairBusy"
-            @click="generatePairCode"
-          >
-            {{ pairBusy ? '生成中…' : '生成 6 位配对码' }}
-          </button>
-        </div>
-      </div>
-
-      <div
-        v-if="pairInfo"
-        class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5"
-        aria-live="polite"
-      >
-        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div class="min-w-0">
-            <div class="text-[11px] muted">一次性配对码</div>
-            <div
-              class="mt-1 font-mono text-2xl font-semibold tracking-[0.28em] tabular-nums sm:text-3xl"
-              :class="{ 'opacity-45 line-through': pairRemainingSec === 0 }"
-            >
-              {{ pairInfo.code }}
-            </div>
-            <div class="mt-1 text-[12px]">
-              <span v-if="pairRemainingSec > 0" class="muted">
-                剩余 <span class="font-mono tabular-nums dim">{{ pairCountdownText }}</span>
-              </span>
-              <span v-else style="color: var(--danger)">配对码已过期，请重新生成</span>
-            </div>
+        <section class="glass space-y-3 px-4 py-4">
+          <h2 class="text-[13px] font-medium">推送</h2>
+          <div class="grid gap-3 md:grid-cols-2">
+            <label class="block">
+              <span class="text-[11px] muted">每分钟上限</span>
+              <input v-model.number="form.push_max_per_minute" type="number" min="1" max="60" class="field mt-1" />
+            </label>
+            <label class="block">
+              <span class="text-[11px] muted">重要阈值 0-1</span>
+              <input
+                v-model.number="form.push_important_threshold"
+                type="number"
+                step="0.05"
+                min="0"
+                max="1"
+                class="field mt-1"
+              />
+            </label>
           </div>
-          <button
-            class="btn min-h-[44px] shrink-0"
-            type="button"
-            :disabled="pairRemainingSec === 0"
-            @click="copyPairCode"
-          >
-            <Check v-if="pairCopied" class="h-4 w-4 shrink-0" aria-hidden="true" />
-            <Copy v-else class="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{{ pairCopied ? '已复制' : '复制配对码' }}</span>
-          </button>
-        </div>
-      </div>
+          <label class="block">
+            <span class="text-[11px] muted">静默时段（每行一个 HH:MM-HH:MM 区间，可写多行，支持跨午夜）</span>
+            <textarea v-model="form.quietText" rows="2" class="field mt-1" placeholder="23:00-07:00"></textarea>
+          </label>
+        </section>
 
-      <p v-if="deviceErr" role="alert" class="text-[12px]" style="color: var(--danger)">
-        {{ deviceErr }}
-      </p>
-      <p v-if="deviceMsg" aria-live="polite" class="text-[12px]" style="color: var(--ok)">
-        {{ deviceMsg }}
-      </p>
+        <section class="glass space-y-3 px-4 py-4">
+          <h2 class="text-[13px] font-medium">过滤</h2>
+          <label class="block">
+            <span class="text-[11px] muted">最短长度（少于此字数直接丢弃）</span>
+            <input v-model.number="form.filter_min_length" type="number" min="0" class="field mt-1" />
+          </label>
+          <label class="block">
+            <span class="text-[11px] muted">关键词（逗号或换行分隔，命中即送判定）</span>
+            <textarea v-model="form.keywordsText" rows="3" class="field mt-1" placeholder="实验室, 作业, 报名"></textarea>
+          </label>
+        </section>
+      </template>
+    </div>
 
-      <div class="space-y-2">
-        <div class="text-[12px] font-medium dim">已配对设备</div>
-        <div v-if="devicesLoading && !devices.length" class="py-4 text-center text-[12px] muted">
-          加载设备中…
-        </div>
-        <div v-else-if="!devices.length" class="rounded-xl border border-[var(--line)] px-3 py-4 text-center text-[12px] muted">
-          暂无已配对设备，可点击上方按钮生成配对码在新设备登录
-        </div>
-        <ul v-else class="space-y-2">
-          <li
-            v-for="d in devices"
-            :key="d.id"
-            class="flex flex-col gap-2 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div class="min-w-0 space-y-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="truncate text-[13px] font-medium">{{ d.name }}</span>
-                <span v-if="d.active" class="badge badge-ok">有效</span>
-                <span v-else class="badge badge-danger">已吊销</span>
-              </div>
-              <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] muted">
-                <span>创建：{{ fmtTime(d.created_at) }}</span>
-                <span>最近活跃：{{ d.last_seen_at ? fmtTime(d.last_seen_at) : '尚未活跃' }}</span>
-                <span v-if="d.revoked_at">吊销：{{ fmtTime(d.revoked_at) }}</span>
-              </div>
-            </div>
-            <button
-              v-if="d.active"
-              class="btn btn-danger min-h-[44px] shrink-0"
-              type="button"
-              :disabled="revokingId === d.id"
-              @click="revokeDevice(d)"
-            >
-              <Trash2 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{{ revokingId === d.id ? '吊销中…' : '吊销' }}</span>
-            </button>
-          </li>
-        </ul>
-      </div>
-    </section>
-
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
-    <p v-if="msg" class="glass px-4 py-3 text-[13px]" style="color: var(--ok)">{{ msg }}</p>
-    <p v-if="warn" class="glass px-4 py-3 text-[13px]" style="color: var(--warn)">{{ warn }}</p>
-
-    <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
-
-    <template v-else>
-      <!-- 机器人与指令策略（类 AstrBot） -->
-      <section class="glass space-y-4 px-4 py-4">
+    <!-- 页签 3：机器人策略 -->
+    <div
+      id="settings-panel-bot"
+      role="tabpanel"
+      aria-labelledby="settings-tab-bot"
+      :hidden="activeTab !== 'bot'"
+      class="space-y-3"
+    >
+      <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
+      <section v-else class="glass space-y-4 px-4 py-4">
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
@@ -1286,7 +1184,7 @@ onUnmounted(() => {
             <label class="flex cursor-pointer items-start justify-between gap-3">
               <span class="min-w-0">
                 <span class="block text-[13px] font-medium">仅主人（owner_qq）可触发</span>
-                <span class="block text-[11.5px] muted">默认开启，仅响应下方配置的主人账号</span>
+                <span class="block text-[11.5px] muted">默认开启，仅响应「推送与过滤」中配置的主人账号</span>
               </span>
               <input
                 v-model="botForm.owner_only"
@@ -1351,153 +1249,421 @@ onUnmounted(() => {
           </div>
         </div>
       </section>
+    </div>
 
-      <section class="glass space-y-3 px-4 py-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 class="text-[13px] font-medium">信息分类维度</h2>
-            <p class="mt-0.5 text-[11px] muted">
-              定义 LLM 归类与阅读端分类信息流的标签集合，保存后即时生效
-            </p>
-          </div>
-          <div class="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              class="btn min-h-[38px]"
-              :disabled="savingCategories"
-              @click="resetDefaultCategories"
-            >
-              <RotateCcw class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>恢复默认 5 类</span>
-            </button>
-            <button
-              type="button"
-              class="btn btn-primary min-h-[38px]"
-              :disabled="savingCategories || !categories.length"
-              @click="saveCategoriesOnly"
-            >
-              {{ savingCategories ? '保存中…' : '保存分类' }}
-            </button>
-          </div>
-        </div>
-
-        <div class="flex flex-wrap gap-2" role="list" aria-label="当前分类标签">
-          <span
-            v-for="cat in categories"
-            :key="cat"
-            role="listitem"
-            class="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-[var(--line-strong)] bg-[var(--field-bg)] py-1 pr-1.5 pl-3 text-[12.5px]"
+    <!-- 页签 4：设备与外观 -->
+    <div
+      id="settings-panel-devices"
+      role="tabpanel"
+      aria-labelledby="settings-tab-devices"
+      :hidden="activeTab !== 'devices'"
+      class="space-y-3"
+    >
+      <section class="glass px-4 py-4">
+        <h2 class="text-[13px] font-medium">外观</h2>
+        <div class="mt-3 grid grid-cols-3 gap-2">
+          <button
+            v-for="o in appearances"
+            :key="o.value"
+            type="button"
+            class="btn justify-center gap-2"
+            :class="{ 'btn-primary': theme === o.value }"
+            :aria-pressed="theme === o.value"
+            @click="setTheme(o.value)"
           >
-            <span>{{ cat }}</span>
+            <component :is="o.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{{ o.label }}</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="glass space-y-4 px-4 py-4">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex min-w-0 items-center gap-2">
+            <Smartphone class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+            <h2 class="truncate text-[13px] font-medium">设备与配对</h2>
+          </div>
+          <button
+            class="btn min-h-[44px] shrink-0"
+            type="button"
+            :disabled="devicesLoading"
+            @click="loadDevices"
+          >
+            <RefreshCw
+              class="h-3.5 w-3.5 shrink-0"
+              :class="{ 'animate-spin': devicesLoading }"
+              aria-hidden="true"
+            />
+            <span>刷新</span>
+          </button>
+        </div>
+
+        <div class="space-y-2">
+          <p class="text-[11px] muted">
+            生成一次性 6 位配对码供新设备免主令牌登录，有效期 5 分钟，使用后立即失效。
+          </p>
+          <div class="flex flex-col gap-2 sm:flex-row">
+            <input
+              v-model="pairName"
+              class="field min-h-[44px] flex-1"
+              type="text"
+              maxlength="48"
+              placeholder="建议设备名（可选，如：我的手机）"
+            />
+            <button
+              class="btn btn-primary min-h-[44px] shrink-0"
+              type="button"
+              :disabled="pairBusy"
+              @click="generatePairCode"
+            >
+              {{ pairBusy ? '生成中…' : '生成 6 位配对码' }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="pairInfo"
+          class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5"
+          aria-live="polite"
+        >
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0">
+              <div class="text-[11px] muted">一次性配对码</div>
+              <div
+                class="mt-1 font-mono text-2xl font-semibold tracking-[0.28em] tabular-nums sm:text-3xl"
+                :class="{ 'opacity-45 line-through': pairRemainingSec === 0 }"
+              >
+                {{ pairInfo.code }}
+              </div>
+              <div class="mt-1 text-[12px]">
+                <span v-if="pairRemainingSec > 0" class="muted">
+                  剩余 <span class="font-mono tabular-nums dim">{{ pairCountdownText }}</span>
+                </span>
+                <span v-else style="color: var(--danger)">配对码已过期，请重新生成</span>
+              </div>
+            </div>
+            <button
+              class="btn min-h-[44px] shrink-0"
+              type="button"
+              :disabled="pairRemainingSec === 0"
+              @click="copyPairCode"
+            >
+              <Check v-if="pairCopied" class="h-4 w-4 shrink-0" aria-hidden="true" />
+              <Copy v-else class="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{{ pairCopied ? '已复制' : '复制配对码' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <p v-if="deviceErr" role="alert" class="text-[12px]" style="color: var(--danger)">
+          {{ deviceErr }}
+        </p>
+        <p v-if="deviceMsg" aria-live="polite" class="text-[12px]" style="color: var(--ok)">
+          {{ deviceMsg }}
+        </p>
+
+        <div class="space-y-2">
+          <div class="text-[12px] font-medium dim">已配对设备</div>
+          <div v-if="devicesLoading && !devices.length" class="py-4 text-center text-[12px] muted">
+            加载设备中…
+          </div>
+          <div v-else-if="!devices.length" class="rounded-xl border border-[var(--line)] px-3 py-4 text-center text-[12px] muted">
+            暂无已配对设备，可点击上方按钮生成配对码在新设备登录
+          </div>
+          <ul v-else class="space-y-2">
+            <li
+              v-for="d in devices"
+              :key="d.id"
+              class="flex flex-col gap-2 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="truncate text-[13px] font-medium">{{ d.name }}</span>
+                  <span v-if="d.active" class="badge badge-ok">有效</span>
+                  <span v-else class="badge badge-danger">已吊销</span>
+                </div>
+                <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] muted">
+                  <span>创建：{{ fmtTime(d.created_at) }}</span>
+                  <span>最近活跃：{{ d.last_seen_at ? fmtTime(d.last_seen_at) : '尚未活跃' }}</span>
+                  <span v-if="d.revoked_at">吊销：{{ fmtTime(d.revoked_at) }}</span>
+                </div>
+              </div>
+              <button
+                v-if="d.active"
+                class="btn btn-danger min-h-[44px] shrink-0"
+                type="button"
+                :disabled="revokingId === d.id"
+                @click="revokeDevice(d)"
+              >
+                <Trash2 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{{ revokingId === d.id ? '吊销中…' : '吊销' }}</span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </section>
+    </div>
+
+    <!-- 页签 5：版本与系统 -->
+    <div
+      id="settings-panel-system"
+      role="tabpanel"
+      aria-labelledby="settings-tab-system"
+      :hidden="activeTab !== 'system'"
+      class="space-y-3"
+    >
+      <section class="glass space-y-4 px-4 py-4">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <Server class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+              <h2 class="text-[13px] font-medium">服务端版本与更新</h2>
+              <span v-if="serverUpdate?.current_version || info?.version" class="badge font-mono">
+                v{{ serverUpdate?.current_version || info?.version }}
+              </span>
+              <span
+                v-if="serverUpdate?.available && serverUpdate?.latest_version"
+                class="badge badge-ok font-mono"
+              >
+                有新版本 v{{ serverUpdate.latest_version }}
+              </span>
+            </div>
+            <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] muted">
+              <span>状态：{{ applyingServerUpdate ? '下载并重启中…' : serverUpdateStateLabel }}</span>
+              <span>
+                上次检查：{{
+                  serverUpdate?.last_checked_at ? fmtTime(serverUpdate.last_checked_at) : '尚未检查'
+                }}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn min-h-[44px] shrink-0"
+            :disabled="checkingServerUpdate || applyingServerUpdate || serverUpdateLoading"
+            @click="onCheckServerUpdate"
+          >
+            <RefreshCw
+              class="h-4 w-4 shrink-0"
+              :class="{ 'animate-spin': checkingServerUpdate }"
+              aria-hidden="true"
+            />
+            <span>{{ checkingServerUpdate ? '检查中…' : '立即检查更新' }}</span>
+          </button>
+        </div>
+
+        <div
+          v-if="serverUpdate?.last_result"
+          class="rounded-xl border px-3.5 py-2.5 text-[12px]"
+          :style="
+            serverUpdate.last_result.ok
+              ? 'border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok)'
+              : 'border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)'
+          "
+        >
+          <template v-if="serverUpdate.last_result.ok">
+            上次升级成功：v{{ serverUpdate.last_result.version }}（{{
+              fmtTime(serverUpdate.last_result.finished_at)
+            }}）
+          </template>
+          <template v-else>
+            上次升级失败（已自动回滚）：{{ serverUpdate.last_result.error || '未知原因' }}（{{
+              fmtTime(serverUpdate.last_result.finished_at)
+            }}）
+          </template>
+        </div>
+
+        <div class="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5">
+          <fieldset class="space-y-2">
+            <legend class="text-[12px] font-medium dim">更新方式</legend>
+            <div class="grid gap-2 sm:grid-cols-2">
+              <label class="policy-option">
+                <input
+                  v-model="serverUpdateMode"
+                  type="radio"
+                  name="server-update-mode"
+                  value="manual"
+                  class="sr-only"
+                  @change="serverUpdateMsg = ''"
+                />
+                <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                  <span>手动更新（有新版本提示）</span>
+                  <Check
+                    v-if="serverUpdateMode === 'manual'"
+                    class="h-4 w-4 shrink-0"
+                    style="color: var(--accent)"
+                    aria-hidden="true"
+                  />
+                </span>
+                <span class="text-[11.5px] leading-4 muted">
+                  发现新版本后在管理后台提示，由管理员确认升级
+                </span>
+              </label>
+              <label class="policy-option">
+                <input
+                  v-model="serverUpdateMode"
+                  type="radio"
+                  name="server-update-mode"
+                  value="auto"
+                  class="sr-only"
+                  @change="serverUpdateMsg = ''"
+                />
+                <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                  <span>自动更新（按周期自动升级）</span>
+                  <Check
+                    v-if="serverUpdateMode === 'auto'"
+                    class="h-4 w-4 shrink-0"
+                    style="color: var(--accent)"
+                    aria-hidden="true"
+                  />
+                </span>
+                <span class="text-[11.5px] leading-4 muted">
+                  按设定周期自动检查并在支持的环境执行升级重启
+                </span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
+            <label class="block flex-1">
+              <span class="text-[12px] font-medium dim">检查 / 更新周期</span>
+              <select
+                v-model.number="serverUpdateInterval"
+                class="field mt-1 min-h-[44px]"
+                @change="serverUpdateMsg = ''"
+              >
+                <option v-for="opt in serverUpdateIntervalOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center rounded-full hover:bg-[var(--glass-bg-hover)] disabled:opacity-35"
-              :disabled="categories.length <= 1"
-              :aria-label="`删除分类 ${cat}`"
-              @click="removeCategory(cat)"
+              class="btn btn-primary min-h-[44px] shrink-0"
+              :disabled="savingServerUpdate || applyingServerUpdate"
+              @click="onSaveServerUpdatePolicy"
             >
-              <X class="h-3.5 w-3.5" aria-hidden="true" />
+              {{ savingServerUpdate ? '保存中…' : '保存更新策略' }}
             </button>
-          </span>
-        </div>
-
-        <form class="flex flex-col gap-2 sm:flex-row" @submit.prevent="addCategories">
-          <input
-            v-model="newCategory"
-            type="text"
-            class="field min-h-[44px] flex-1"
-            placeholder="输入新分类名称（单个 ≤16 字，最多 20 项，支持逗号分隔）"
-            aria-label="新增分类名称"
-            @input="categoryErr = ''"
-          />
-          <button type="submit" class="btn min-h-[44px] shrink-0">
-            <Plus class="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>添加分类</span>
-          </button>
-        </form>
-        <p v-if="categoryErr" role="alert" class="text-[12px]" style="color: var(--danger)">
-          {{ categoryErr }}
-        </p>
-      </section>
-
-      <section class="glass space-y-3 px-4 py-4">
-        <h2 class="flex items-center gap-2 text-[13px] font-medium">
-          模型
-          <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
-          <span v-else class="badge badge-warn">未启用</span>
-        </h2>
-        <label class="block">
-          <span class="text-[11px] muted">接口地址 base_url</span>
-          <input v-model="form.llm_base_url" class="field mt-1" placeholder="https://api.example.com/v1" />
-        </label>
-        <div class="grid gap-3 md:grid-cols-2">
-          <label class="block">
-            <span class="text-[11px] muted">文本模型</span>
-            <input v-model="form.llm_text_model" class="field mt-1" placeholder="deepseek-chat" />
-          </label>
-          <label class="block">
-            <span class="text-[11px] muted">识图模型（可空）</span>
-            <input v-model="form.llm_vision_model" class="field mt-1" placeholder="留空表示不用识图" />
-          </label>
-        </div>
-        <label class="block">
-          <span class="text-[11px] muted">
-            API Key
-            <span v-if="info?.api_key_set" class="badge badge-ok ml-1">已配置</span>
-          </span>
-          <div class="mt-1 flex gap-2">
-            <input v-model="form.llm_api_key" type="password" class="field flex-1" placeholder="留空表示不修改" />
-            <button class="btn" :disabled="saving" @click="clearKey">清除</button>
           </div>
-        </label>
-      </section>
-
-      <section class="glass space-y-3 px-4 py-4">
-        <h2 class="text-[13px] font-medium">主人</h2>
-        <label class="block">
-          <span class="text-[11px] muted">
-            QQ 号 <span v-if="covered('owner.qq')" class="badge ml-1">面板覆盖</span>
-          </span>
-          <input v-model="form.owner_qq" class="field mt-1" :placeholder="info?.owner_qq || '填了才会接管问答'" />
-        </label>
-        <p class="text-[11px] muted">留空表示不修改。问答只接管这个 QQ 的私聊与群消息。</p>
-      </section>
-
-      <section class="glass space-y-3 px-4 py-4">
-        <h2 class="text-[13px] font-medium">推送</h2>
-        <div class="grid gap-3 md:grid-cols-2">
-          <label class="block">
-            <span class="text-[11px] muted">每分钟上限</span>
-            <input v-model.number="form.push_max_per_minute" type="number" min="1" max="60" class="field mt-1" />
-          </label>
-          <label class="block">
-            <span class="text-[11px] muted">重要阈值 0-1</span>
-            <input
-              v-model.number="form.push_important_threshold"
-              type="number"
-              step="0.05"
-              min="0"
-              max="1"
-              class="field mt-1"
-            />
-          </label>
         </div>
-        <label class="block">
-          <span class="text-[11px] muted">静默时段（每行一个 HH:MM-HH:MM 区间，可写多行，支持跨午夜）</span>
-          <textarea v-model="form.quietText" rows="2" class="field mt-1" placeholder="23:00-07:00"></textarea>
-        </label>
-      </section>
 
-      <section class="glass space-y-3 px-4 py-4">
-        <h2 class="text-[13px] font-medium">过滤</h2>
-        <label class="block">
-          <span class="text-[11px] muted">最短长度（少于此字数直接丢弃）</span>
-          <input v-model.number="form.filter_min_length" type="number" min="0" class="field mt-1" />
-        </label>
-        <label class="block">
-          <span class="text-[11px] muted">关键词（逗号或换行分隔，命中即送判定）</span>
-          <textarea v-model="form.keywordsText" rows="3" class="field mt-1" placeholder="实验室, 作业, 报名"></textarea>
-        </label>
+        <!-- 发现新版本操作区 -->
+        <div
+          v-if="serverUpdate?.available"
+          role="status"
+          aria-live="polite"
+          class="space-y-3 rounded-xl border p-3.5"
+          style="border-color: var(--ok-line); background: var(--ok-bg)"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="badge badge-ok">发现新版本</span>
+              <span class="font-mono text-sm font-semibold">v{{ serverUpdate.latest_version }}</span>
+            </div>
+            <span v-if="serverUpdate.pub_date" class="text-[11px] muted">
+              {{ serverUpdate.pub_date }}
+            </span>
+          </div>
+
+          <p
+            v-if="serverUpdate.notes"
+            class="max-h-40 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--field-bg)] p-2.5 text-[12px] leading-5 whitespace-pre-wrap dim"
+          >
+            {{ serverUpdate.notes }}
+          </p>
+
+          <div v-if="applyingServerUpdate" class="space-y-1.5">
+            <div class="text-[12px] dim">下载并重启中，正在等待服务端恢复上线…</div>
+            <div class="progress-track" role="progressbar" aria-label="服务端升级进度">
+              <div class="progress-fill progress-indeterminate" />
+            </div>
+          </div>
+
+          <template v-else-if="serverUpdate.can_apply">
+            <div
+              v-if="confirmApplyOpen"
+              class="space-y-2.5 rounded-xl border border-[var(--line-strong)] bg-[var(--field-bg)] p-3"
+            >
+              <p class="text-[12.5px]">
+                确认立即升级服务端至
+                <span class="font-mono font-semibold">v{{ serverUpdate.latest_version }}</span>？
+                升级期间服务将短暂重启（约 5–15 秒），失败会自动回滚。
+              </p>
+              <div class="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  class="btn btn-primary min-h-[44px]"
+                  @click="onConfirmApplyServerUpdate"
+                >
+                  <Download class="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>确认升级并重启</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn min-h-[44px]"
+                  @click="confirmApplyOpen = false"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+            <div v-else class="flex flex-wrap gap-2">
+              <button
+                type="button"
+                class="btn btn-primary min-h-[44px]"
+                @click="confirmApplyOpen = true"
+              >
+                <Download class="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>立即更新服务端</span>
+              </button>
+              <a
+                v-if="serverUpdate.release_url"
+                :href="serverUpdate.release_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn min-h-[44px]"
+              >
+                <ExternalLink class="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>查看 Release</span>
+              </a>
+            </div>
+          </template>
+
+          <div v-else class="space-y-2">
+            <p class="text-[12.5px] dim">
+              当前服务器未安装 systemd 更新助手，请查看部署文档或手动下载升级。
+            </p>
+            <a
+              v-if="serverUpdate.release_url"
+              :href="serverUpdate.release_url"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn min-h-[44px]"
+            >
+              <ExternalLink class="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>打开 Release 页面</span>
+            </a>
+          </div>
+        </div>
+
+        <p
+          v-if="serverUpdateErr"
+          role="alert"
+          class="text-[12px]"
+          style="color: var(--danger)"
+        >
+          {{ serverUpdateErr }}
+        </p>
+        <p
+          v-if="serverUpdateMsg"
+          role="status"
+          aria-live="polite"
+          class="text-[12px]"
+          style="color: var(--ok)"
+        >
+          {{ serverUpdateMsg }}
+        </p>
       </section>
 
       <section class="glass space-y-1 px-4 py-3 text-[12px] muted">
@@ -1512,6 +1678,6 @@ onUnmounted(() => {
         <p>识图：{{ info?.vision?.mode }}（最大边 {{ info?.vision?.max_edge_px }}px）</p>
         <p v-if="Object.keys(editable).length">面板覆盖项：{{ Object.keys(editable).join('、') }}</p>
       </section>
-    </template>
+    </div>
   </div>
 </template>

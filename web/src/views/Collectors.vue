@@ -28,6 +28,7 @@ import {
 import { fmtTime } from '../api'
 import {
   deleteOneBotInstance,
+  formatDesktopError,
   getCollectorsStatus,
   getDesktopConfig,
   getOneBotLogs,
@@ -68,6 +69,7 @@ const wxProbeBusy = ref(false)
 const savingWechat = ref(false)
 const wechatConfigOpen = ref(false)
 const wechatConfigHeadingRef = ref<HTMLElement | null>(null)
+const wechatTokenInputRef = ref<HTMLInputElement | null>(null)
 const wechatFormErr = ref('')
 const wechatShowCollectorToken = ref(false)
 const manualKeyInput = ref('')
@@ -78,6 +80,7 @@ const wechatLogs = ref<string[]>([])
 const wechatLogsLoading = ref(false)
 let pollTimer: number | null = null
 let pollInFlight = false
+let syncSeq = 0
 
 const msg = ref('')
 const err = ref('')
@@ -299,9 +302,10 @@ const instances = computed<MergedInstance[]>(() => {
   const cfgMap = new Map(configInstances.value.map((c) => [c.id, c]))
   const runMap = new Map(statusInstances.value.map((r) => [r.id, r]))
   const orderedIds: string[] = []
-  for (const c of configInstances.value) orderedIds.push(c.id)
-  for (const r of statusInstances.value) {
-    if (!cfgMap.has(r.id)) orderedIds.push(r.id)
+  if (desktopConfig.value !== null) {
+    for (const c of configInstances.value) orderedIds.push(c.id)
+  } else {
+    for (const r of statusInstances.value) orderedIds.push(r.id)
   }
 
   return orderedIds.map((id) => {
@@ -523,16 +527,22 @@ async function loadAll() {
     loading.value = false
     return
   }
+  const reqSeq = ++syncSeq
   loading.value = true
   err.value = ''
   try {
     const [cfg, st] = await Promise.all([getDesktopConfig(), getCollectorsStatus()])
+    if (reqSeq !== syncSeq) return
     if (cfg) applyPublicConfig(cfg)
     if (st) status.value = st
-  } catch (e: any) {
-    err.value = e?.message || '读取采集中心状态失败'
+  } catch (e: unknown) {
+    if (reqSeq === syncSeq) {
+      err.value = formatDesktopError(e, '读取采集中心状态失败')
+    }
   } finally {
-    loading.value = false
+    if (reqSeq === syncSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -623,16 +633,18 @@ async function onSaveInstance() {
       payload.collector_token = ct
     }
 
+    syncSeq += 1
     const cfg = await saveOneBotInstance(payload)
     applyPublicConfig(cfg)
+    const refreshSeq = ++syncSeq
     const st = await getCollectorsStatus()
-    if (st) status.value = st
+    if (st && refreshSeq === syncSeq) status.value = st
     msg.value = editingId.value
       ? `已更新实例「${payload.name}」`
       : `已新增实例「${payload.name}」`
     closeEditor()
-  } catch (e: any) {
-    formErr.value = e?.message || '保存 OneBot 实例失败'
+  } catch (e: unknown) {
+    formErr.value = formatDesktopError(e, '保存 OneBot 实例失败')
   } finally {
     savingInstance.value = false
   }
@@ -643,15 +655,19 @@ async function onToggleInstance(rt: OneBotInstanceStatus) {
   busyIds.value = { ...busyIds.value, [rt.id]: true }
   err.value = ''
   msg.value = ''
+  const reqSeq = ++syncSeq
   try {
-    status.value = rt.running
+    const nextStatus = rt.running
       ? await stopOneBotInstance(rt.id)
       : await startOneBotInstance(rt.id)
-    const next = status.value.onebot_instances?.find((i) => i.id === rt.id)
+    if (reqSeq === syncSeq) {
+      status.value = nextStatus
+    }
+    const next = nextStatus.onebot_instances?.find((i) => i.id === rt.id)
     const running = next ? next.running : !rt.running
     msg.value = running ? `实例「${rt.name || rt.id}」已启动` : `实例「${rt.name || rt.id}」已停止`
-  } catch (e: any) {
-    err.value = e?.message || `操作实例「${rt.name || rt.id}」失败`
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, `操作实例「${rt.name || rt.id}」失败`)
   } finally {
     busyIds.value = { ...busyIds.value, [rt.id]: false }
   }
@@ -662,16 +678,35 @@ async function onConfirmDelete(rt: OneBotInstanceStatus) {
   deletingId.value = rt.id
   err.value = ''
   msg.value = ''
+  syncSeq += 1
   try {
     const cfg = await deleteOneBotInstance(rt.id)
     applyPublicConfig(cfg)
-    const st = await getCollectorsStatus()
-    if (st) status.value = st
+    if (status.value?.onebot_instances) {
+      status.value = {
+        ...status.value,
+        onebot_instances: status.value.onebot_instances.filter((item) => item.id !== rt.id),
+      }
+    }
+    const nextExpanded = { ...expandedLogIds.value }
+    delete nextExpanded[rt.id]
+    expandedLogIds.value = nextExpanded
+    const nextLogs = { ...instanceLogs.value }
+    delete nextLogs[rt.id]
+    instanceLogs.value = nextLogs
+    const nextLogLoading = { ...logLoadingIds.value }
+    delete nextLogLoading[rt.id]
+    logLoadingIds.value = nextLogLoading
+
     deleteConfirmId.value = null
     if (editingId.value === rt.id) closeEditor()
     msg.value = `已删除实例「${rt.name || rt.id}」`
-  } catch (e: any) {
-    err.value = e?.message || `删除实例「${rt.name || rt.id}」失败`
+
+    const refreshSeq = ++syncSeq
+    const st = await getCollectorsStatus()
+    if (st && refreshSeq === syncSeq) status.value = st
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, `删除实例「${rt.name || rt.id}」失败`)
   } finally {
     deletingId.value = null
   }
@@ -683,8 +718,8 @@ async function refreshInstanceLogs(id: string) {
   try {
     const lines = await getOneBotLogs(id)
     instanceLogs.value = { ...instanceLogs.value, [id]: lines.slice(-80) }
-  } catch (e: any) {
-    err.value = e?.message || '读取实例日志失败'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '读取实例日志失败')
   } finally {
     logLoadingIds.value = { ...logLoadingIds.value, [id]: false }
   }
@@ -744,6 +779,28 @@ async function toggleWechatConfig() {
   }
 }
 
+async function openWechatConfigForToken(guideMessage?: string) {
+  if (!wechatConfigOpen.value) {
+    syncWechatFormFromConfig(desktopConfig.value?.wechat)
+    wechatShowCollectorToken.value = false
+    wechatConfigOpen.value = true
+  }
+  if (guideMessage) {
+    wechatFormErr.value = guideMessage
+    err.value = guideMessage
+  } else {
+    wechatFormErr.value = ''
+  }
+  await nextTick()
+  if (wechatTokenInputRef.value && !wechatTokenInputRef.value.disabled) {
+    wechatTokenInputRef.value.focus()
+    wechatTokenInputRef.value.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  } else {
+    wechatConfigHeadingRef.value?.focus()
+    wechatConfigHeadingRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+}
+
 function closeWechatConfig() {
   wechatConfigOpen.value = false
   wechatFormErr.value = ''
@@ -799,15 +856,17 @@ async function onSaveWechat() {
   savingWechat.value = true
   err.value = ''
   msg.value = ''
+  syncSeq += 1
   try {
     const cfg = await saveWechatConfig(payload)
     applyPublicConfig(cfg)
+    const refreshSeq = ++syncSeq
     const st = await getCollectorsStatus()
-    if (st) status.value = st
+    if (st && refreshSeq === syncSeq) status.value = st
     msg.value = '微信采集配置已保存'
     closeWechatConfig()
-  } catch (e: any) {
-    wechatFormErr.value = e?.message || '保存微信采集配置失败'
+  } catch (e: unknown) {
+    wechatFormErr.value = formatDesktopError(e, '保存微信采集配置失败')
   } finally {
     savingWechat.value = false
   }
@@ -815,15 +874,26 @@ async function onSaveWechat() {
 
 async function onToggleWechat() {
   if (wxToggleBusy.value) return
+  const wasRunning = wechatStatus.value.running
+  if (!wasRunning && wechatStatus.value.mode === 'native' && !wechatStatus.value.configured) {
+    msg.value = ''
+    await openWechatConfigForToken(
+      '请先填写微信采集令牌（或先为任意 OneBot 实例配置采集令牌后自动复用），保存后即可启动采集。',
+    )
+    return
+  }
   wxToggleBusy.value = true
   err.value = ''
   msg.value = ''
+  const reqSeq = ++syncSeq
   try {
-    const wasRunning = wechatStatus.value.running
-    status.value = wasRunning ? await stopWechatCollector() : await startWechatCollector()
-    msg.value = wechatStatus.value.running ? '微信采集已启动' : '微信采集已停止'
-  } catch (e: any) {
-    err.value = e?.message || '切换微信采集运行态失败'
+    const nextStatus = wasRunning ? await stopWechatCollector() : await startWechatCollector()
+    if (reqSeq === syncSeq) {
+      status.value = nextStatus
+    }
+    msg.value = nextStatus.wechat.running ? '微信采集已启动' : '微信采集已停止'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '切换微信采集运行态失败')
   } finally {
     wxToggleBusy.value = false
   }
@@ -834,13 +904,17 @@ async function onRescanWechatKeys() {
   wxScanBusy.value = true
   err.value = ''
   msg.value = ''
+  const reqSeq = ++syncSeq
   try {
-    status.value = await rescanWechatKeys(null)
-    msg.value = wechatStatus.value.capabilities.key_found
-      ? `密钥扫描完成（来源：${keySourceLabel(wechatStatus.value.key_source)}）`
-      : wechatStatus.value.last_error || '已完成密钥扫描，暂未发现可用密钥'
-  } catch (e: any) {
-    err.value = e?.message || '重新扫描微信密钥失败'
+    const nextStatus = await rescanWechatKeys(null)
+    if (reqSeq === syncSeq) {
+      status.value = nextStatus
+    }
+    msg.value = nextStatus.wechat.capabilities.key_found
+      ? `密钥扫描完成（来源：${keySourceLabel(nextStatus.wechat.key_source)}）`
+      : nextStatus.wechat.last_error || '已完成密钥扫描，暂未发现可用密钥'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '重新扫描微信密钥失败')
   } finally {
     wxScanBusy.value = false
   }
@@ -860,13 +934,17 @@ async function onApplyManualKey() {
   wxScanBusy.value = true
   err.value = ''
   msg.value = ''
+  const reqSeq = ++syncSeq
   try {
-    status.value = await rescanWechatKeys(rawKey)
-    msg.value = wechatStatus.value.capabilities.key_found
+    const nextStatus = await rescanWechatKeys(rawKey)
+    if (reqSeq === syncSeq) {
+      status.value = nextStatus
+    }
+    msg.value = nextStatus.wechat.capabilities.key_found
       ? '手动密钥验真通过并已载入内存（不会写入磁盘配置）'
-      : wechatStatus.value.last_error || '手动密钥已提交验真，但尚未匹配当前数据库'
-  } catch (e: any) {
-    manualKeyErr.value = e?.message || '手动密钥验真失败'
+      : nextStatus.wechat.last_error || '手动密钥已提交验真，但尚未匹配当前数据库'
+  } catch (e: unknown) {
+    manualKeyErr.value = formatDesktopError(e, '手动密钥验真失败')
   } finally {
     wxScanBusy.value = false
   }
@@ -889,13 +967,17 @@ async function onProbeWechat() {
     }
   }
   wxProbeBusy.value = true
+  const reqSeq = ++syncSeq
   try {
-    status.value = await probeWxBridge()
-    msg.value = wechatStatus.value.reachable
+    const nextStatus = await probeWxBridge()
+    if (reqSeq === syncSeq) {
+      status.value = nextStatus
+    }
+    msg.value = nextStatus.wechat.reachable
       ? 'wx-bridge 连通正常'
-      : wechatStatus.value.last_error || 'wx-bridge 未连通'
-  } catch (e: any) {
-    err.value = e?.message || '检测微信采集桥失败'
+      : nextStatus.wechat.last_error || 'wx-bridge 未连通'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '检测微信采集桥失败')
   } finally {
     wxProbeBusy.value = false
   }
@@ -907,8 +989,8 @@ async function refreshWechatLogs() {
   try {
     const lines = await getWechatLogs()
     wechatLogs.value = lines.slice(-80)
-  } catch (e: any) {
-    err.value = e?.message || '读取微信采集日志失败'
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '读取微信采集日志失败')
   } finally {
     wechatLogsLoading.value = false
   }
@@ -925,9 +1007,10 @@ async function toggleWechatLogs() {
 async function pollStatusSilently() {
   if (!tauriDesktop || pollInFlight || document.visibilityState !== 'visible') return
   pollInFlight = true
+  const reqSeq = syncSeq
   try {
     const st = await getCollectorsStatus()
-    if (st) status.value = st
+    if (st && reqSeq === syncSeq) status.value = st
   } catch {
     /* 后台轮询静默忽略瞬时异常，避免覆盖用户提示 */
   } finally {
@@ -1056,7 +1139,7 @@ onUnmounted(() => {
           <span class="badge badge-alt tabular-nums">协议端在线 {{ connectedCount }}</span>
         </div>
         <RouterLink
-          to="/admin/settings"
+          to="/admin/settings?tab=bot"
           class="inline-flex items-center gap-1 text-[12px] dim hover:text-[var(--fg)]"
         >
           <span>管理端 → 系统设置（机器人指令与触发策略）</span>
@@ -1452,7 +1535,7 @@ onUnmounted(() => {
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-[12.5px] font-medium">本实例下行能力开关</span>
               <RouterLink
-                to="/admin/settings"
+                to="/admin/settings?tab=bot"
                 class="inline-flex items-center gap-1 text-[11.5px] dim hover:text-[var(--fg)]"
               >
                 <span>前往管理端 → 系统设置调整指令与触发开关</span>
@@ -2021,9 +2104,28 @@ onUnmounted(() => {
             <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
               仅只读本地进程内存与加密数据库 WAL 增量，不注入、不修改微信、不发送消息；解密密钥仅驻留内存，绝不写明文盘。过滤与判定规则请在
-              <RouterLink to="/admin/settings" class="underline underline-offset-2">管理端</RouterLink>
+              <RouterLink to="/admin/settings?tab=push" class="underline underline-offset-2">管理端</RouterLink>
               统一配置。
             </span>
+          </div>
+
+          <!-- 未配置采集令牌快捷引导 -->
+          <div
+            v-if="!wechatStatus.configured"
+            class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px]"
+            style="border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)"
+          >
+            <span class="min-w-0 flex-1 leading-5">
+              尚未配置微信采集令牌（也可先为任意 OneBot 实例配置采集令牌后自动复用）。完成配置并保存后即可启动采集。
+            </span>
+            <button
+              type="button"
+              class="btn min-h-[38px] shrink-0"
+              @click="openWechatConfigForToken()"
+            >
+              <KeyRound class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>去配置采集令牌</span>
+            </button>
           </div>
 
           <!-- 4 格实时队列与解密指标 -->
@@ -2368,6 +2470,7 @@ onUnmounted(() => {
                   <div class="flex gap-2">
                     <input
                       id="wechat-collector-token"
+                      ref="wechatTokenInputRef"
                       v-model="wechatForm.collector_token"
                       name="wechat_collector_token"
                       :type="wechatShowCollectorToken ? 'text' : 'password'"

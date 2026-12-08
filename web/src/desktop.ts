@@ -256,6 +256,23 @@ export function hasTauriEventApi(): boolean {
   return getListen() !== null
 }
 
+export function formatDesktopError(err: unknown, fallback: string): string {
+  if (typeof err === 'string') {
+    const trimmed = err.trim()
+    if (trimmed) return trimmed
+  } else if (err instanceof Error) {
+    const trimmed = err.message.trim()
+    if (trimmed) return trimmed
+  } else if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message
+    if (typeof msg === 'string') {
+      const trimmed = msg.trim()
+      if (trimmed) return trimmed
+    }
+  }
+  return fallback
+}
+
 function requireInvoke(): TauriInvoke {
   const invoke = getInvoke()
   if (!invoke) {

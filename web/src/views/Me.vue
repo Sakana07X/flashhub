@@ -19,6 +19,7 @@ import {
 import { api, fmtTime, setToken, type ServerUpdateStatus, type UpdateMode } from '../api'
 import {
   checkUpdate,
+  formatDesktopError,
   getAppVersion,
   getDesktopConfig,
   getUpdateStatus,
@@ -187,8 +188,8 @@ async function onSavePolicy() {
     })
     syncDesktopStatus(res)
     policyMsg.value = '更新策略已保存'
-  } catch (e: any) {
-    updateErr.value = e?.message || '保存更新策略失败'
+  } catch (e: unknown) {
+    updateErr.value = formatDesktopError(e, '保存更新策略失败')
   } finally {
     savingPolicy.value = false
   }
@@ -211,8 +212,8 @@ async function onCheckUpdate() {
   try {
     const res = await checkUpdate()
     syncDesktopStatus(res)
-  } catch (e: any) {
-    updateErr.value = e?.message || '检查更新失败，请稍后重试'
+  } catch (e: unknown) {
+    updateErr.value = formatDesktopError(e, '检查更新失败，请稍后重试')
   } finally {
     checkingUpdate.value = false
   }
@@ -238,8 +239,8 @@ async function onInstallUpdate() {
         )
       }
     })
-  } catch (e: any) {
-    updateErr.value = e?.message || '自动更新失败，请尝试前往 Release 页面手动下载安装'
+  } catch (e: unknown) {
+    updateErr.value = formatDesktopError(e, '自动更新失败，请尝试前往 Release 页面手动下载安装')
   } finally {
     installingUpdate.value = false
   }

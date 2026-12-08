@@ -240,8 +240,8 @@ function logout() {
 
     <div v-else class="relative z-10 flex min-h-dvh">
       <!-- 桌面侧栏 -->
-      <aside class="hidden w-60 shrink-0 flex-col gap-2 p-4 md:flex">
-        <div class="glass mb-2 flex items-center gap-3 px-4 py-3">
+      <aside class="hidden w-60 shrink-0 flex-col gap-2 p-4 md:sticky md:top-0 md:flex md:h-dvh md:overflow-hidden">
+        <div class="glass mb-2 flex shrink-0 items-center gap-3 px-4 py-3">
           <img src="/icon-192.png?v=4" alt="" class="h-9 w-9 shrink-0 rounded-[10px]" />
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5">
@@ -254,7 +254,7 @@ function logout() {
           </div>
         </div>
 
-        <nav class="glass flex flex-col gap-1 p-2" :aria-label="isAdmin ? '管理后台导航' : '阅读端导航'">
+        <nav class="glass flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2" :aria-label="isAdmin ? '管理后台导航' : '阅读端导航'">
           <RouterLink
             v-for="item in currentNav"
             :key="item.to"
@@ -267,7 +267,7 @@ function logout() {
           </RouterLink>
         </nav>
 
-        <div class="glass mt-auto flex flex-col gap-2 p-3">
+        <div class="glass mt-auto flex shrink-0 flex-col gap-2 p-3">
           <RouterLink
             v-if="!isAdmin"
             to="/admin/overview"
@@ -442,7 +442,7 @@ function logout() {
                 </p>
               </div>
               <div class="flex shrink-0 flex-wrap items-center gap-2">
-                <RouterLink to="/admin/settings" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
+                <RouterLink to="/admin/settings?tab=system" class="btn btn-primary min-h-[40px] shrink-0 px-3.5">
                   去更新
                 </RouterLink>
                 <button

@@ -225,6 +225,26 @@ body {
   .tab-list-3 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+  .tab-list-scroll {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scroll-snap-type: inline proximity;
+    scrollbar-width: none;
+    padding: 4px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--field-bg);
+  }
+  .tab-list-scroll::-webkit-scrollbar {
+    display: none;
+  }
+  .tab-list-scroll > .tab-btn {
+    flex: 1 0 auto;
+    scroll-snap-align: start;
+  }
   .tab-btn {
     position: relative;
     display: inline-flex;
