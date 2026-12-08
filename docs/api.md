@@ -100,18 +100,18 @@
     ws://127.0.0.1:6199/onebot/big         静态兼容大号（硬锁定 receive_only）
     ws://127.0.0.1:6199/onebot/<id>        通用动态实例（默认 receive_only）
 
-- 鉴权：
-  - 静态 `small` / `big`：若配置了 `access_token`，接受匹配的 `Authorization: Bearer <token>`、`?access_token=<token>` 或 `x-collector-token: <collector-token>`；
-  - 动态实例（非 `small` / `big`）：**必须**通过 `x-collector-token: <collector-token>` 或 `Authorization: Bearer <collector-token>` 匹配服务端 `ingest.collector_token_file`，否则返回 `401 UNAUTHORIZED`；
+- 鉴权（静态账号与动态实例权限边界）：
+  - 静态 `small` / `big`：若在 `config.toml` 配置了 `access_token`，则严格校验 `Authorization: Bearer <token>`、`?access_token=<token>` 或与 `ingest.collector_token_file` 匹配的 `x-collector-token`，否则返回 `401 UNAUTHORIZED`；若未配置 `access_token`，默认仅面向本机回环监听（`onebot.ws_bind`），**建议生产环境为静态账号显式配置 `access_token`**；
+  - 动态实例（非 `small` / `big`）：**必须**通过 `x-collector-token: <collector-token>` 或 `Authorization: Bearer <collector-token>` 匹配服务端 `ingest.collector_token_file`（且服务端未配置采集令牌时一律拒绝），否则返回 `401 UNAUTHORIZED`；动态实例默认安全模式为 `receive_only`，仅当显式声明可发送模式且具备采集令牌时才可激活发送/推送能力；
 - 连接参数（请求头优先，查询参数 `?mode=&push=&bot=&relay_ingested=` 回退）：
   - `x-onebot-mode`：`receive_only`（只收不发，兼容 `readonly`）/ `bidirectional`（可收可发，兼容 `interactive`）/ `send_only`（只发不收）；动态实例缺省 `receive_only`，静态 `small` 缺省 `bidirectional`；
   - `x-onebot-push`：布尔值（默认 `mode.can_send()`），是否参与重要消息推送路由；
   - `x-onebot-bot`：布尔值（默认 `mode.can_send()`），是否启用该实例的机器人触发；
-  - `x-onebot-relay-ingested`：布尔值（默认 `false`），设为 `1` / `true` 时表示消息已由上游采集器入库，本连接仅运行机器人引擎而不重复入库；
+  - `x-onebot-relay-ingested`：布尔值（默认 `false`），设为 `1` / `true` 时表示普通消息已由上游采集器经 `POST /api/ingest` 入库，本连接跳过 `ingest`（仅运行机器人引擎）以避免重复入库；
   - **静态只读锁定**：`big` 及 `config.toml` 中声明为 `readonly` / `receive_only` 的账号在服务端硬锁定 `mode=receive_only`、`use_for_push=false`、`bot_enabled=false`，忽略任何提权请求头或查询参数；
 - 接收 `post_type` = message / notice / meta_event；携带 `echo` 的响应自动交付当前实例 `WsSink`；
-- 幂等：`message_id` 唯一，重复投递不重复入库；`send_only` 实例硬跳过入库；
-- 机器人回复统一经由**收到该消息的同一个实例**反向 WS 发送并写入 `outbound` 审计表；推送优先路由至在线且启用推送的可发送实例。
+- 幂等与分流：`message_id` 唯一，重复投递不重复入库；`send_only` 实例硬跳过入库；**被机器人引擎（`bot::route`）命中的指令/问答消息会跳过 `ingest`（避免控制指令或提问污染 `messages` 表并误触重要推送）**，其余消息在 `!relay_ingested && mode.can_ingest()` 时才走 `ingest` → 规则过滤 → 聚合 → LLM 判定；
+- 机器人回复统一经由**收到该消息的同一个实例**反向 WS 发送并写入 `outbound` 审计表；推送优先路由至在线且启用推送的可发送实例（`Sender::Registry` 经在线 WS 发送失败且显式配置 `send = "http"` 回退时，记录 warn 后自动回退 HTTP 发送）。
 
 ### 2.2 POST /api/ingest（采集端）
 
@@ -353,7 +353,7 @@
 | `push_important_threshold` | 0-1 |
 | `filter_min_length` | ≤2000 |
 | `filter_keywords` | 去空去重后逗号拼接 |
-| `bot_enabled` / `bot_builtin_commands` / `bot_llm_qa` / `bot_allow_private` / `bot_allow_group` / `bot_send_only_allow_group` / `bot_group_require_at_or_prefix` / `bot_owner_only` | 布尔值，写入 `bot.*` 覆盖项并即时热生效 |
+| `bot_enabled` / `bot_builtin_commands` / `bot_llm_qa` / `bot_allow_private` / `bot_allow_group` / `bot_send_only_allow_group` / `bot_group_require_at_or_prefix` / `bot_owner_only` | 布尔值，写入 `bot.*` 覆盖项并即时热生效；`bot_owner_only = false` 时非主人仅能进行纯对话与私聊 `/reset`，数据库工具与敏感指令仍强制仅主人可用 |
 | `bot_command_prefix` | 长度 1-4 字符，不能包含任何空白或控制字符 |
 
 响应：
@@ -517,7 +517,7 @@
 | 项 | 说明 |
 |---|---|
 | 会话键 `conv_key` | `qq:{self_id}:private:{uid}` 或 `qq:{self_id}:group:{gid}` |
-| 机器人内置指令 | `help`、`ping`、`reset`、`ask <内容>`；仅主人：`status`、`important [N]`、`search <关键词>`、`sources`、`persona [名称或ID]` |
+| 机器人内置指令与隐私边界 | `help`、`ping`、私聊 `reset`、`ask <内容>`（非主人禁用全部数据库工具）；**始终仅主人**：`status`、`important [N]`、`search <关键词>`、`sources`、`persona [名称或ID]`、群内 `reset`；当 `bot.owner_only = false` 时，非主人发起的普通问答与 `/ask` 强制走纯对话（屏蔽 `search_messages` / `list_important` / `list_sources` 工具），绝不泄露主人私密或重要消息 |
 | 推送文本 | 单条 `🔴 重要 · 群名` + 摘要 + `截止：xxx`；多条带序号 |
 | 静默 | `quiet_hours` 支持多区间与跨午夜，`tz_offset_minutes` 默认 480 |
 | LLM 判定 | 输出 JSON：`important` / `score` / `category` / `summary` / `action` / `deadline`；解析失败计入 `llm.failed` |

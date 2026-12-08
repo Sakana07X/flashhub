@@ -359,7 +359,20 @@ impl Sender {
                 fallback_http,
             } => {
                 if let Some(sink) = registry.pick_push_sink().await {
-                    sink.send_private_msg_id(user_id, text).await
+                    match sink.send_private_msg_id(user_id, text).await {
+                        Ok(mid) => Ok(mid),
+                        Err(err) => {
+                            if let Some(h) = fallback_http {
+                                tracing::warn!(
+                                    error = %err,
+                                    "OneBot 反向 WS 私聊发送失败，回退 HTTP 发送"
+                                );
+                                h.send_private_msg_id(user_id, text).await
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
                 } else if let Some(h) = fallback_http {
                     h.send_private_msg_id(user_id, text).await
                 } else {
@@ -382,7 +395,20 @@ impl Sender {
                 fallback_http,
             } => {
                 if let Some(sink) = registry.pick_push_sink().await {
-                    sink.send_group_msg_id(group_id, text).await
+                    match sink.send_group_msg_id(group_id, text).await {
+                        Ok(mid) => Ok(mid),
+                        Err(err) => {
+                            if let Some(h) = fallback_http {
+                                tracing::warn!(
+                                    error = %err,
+                                    "OneBot 反向 WS 群聊发送失败，回退 HTTP 发送"
+                                );
+                                h.send_group_msg_id(group_id, text).await
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
                 } else if let Some(h) = fallback_http {
                     h.send_group_msg_id(group_id, text).await
                 } else {
@@ -529,5 +555,59 @@ mod tests {
         h1.abort();
         h2.abort();
         h1_new.abort();
+    }
+
+    #[tokio::test]
+    async fn registry_sender_falls_back_to_http_when_ws_send_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let payload = r#"{"status":"ok","retcode":0,"data":{"message_id":456}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let reg = OneBotRegistry::new();
+        let (tx, rx) = mpsc::channel(8);
+        // 丢掉 rx 使 WS 发送必然失败，触发 fallback_http
+        drop(rx);
+        let (_sink, conn_id) = reg
+            .register(
+                "bot-broken",
+                AccountMode::Bidirectional,
+                true,
+                true,
+                Some(tx),
+            )
+            .await;
+
+        let http = crate::onebot::api::OneBotHttp::new(format!("http://{addr}"), None).unwrap();
+        let sender = Sender::Registry {
+            registry: reg.clone(),
+            fallback_http: Some(http),
+        };
+        let mid = sender
+            .send_private_msg_id("10001", "fallback hello")
+            .await
+            .unwrap();
+        assert_eq!(mid, Some(456));
+
+        reg.unregister("bot-broken", conn_id).await;
+        http_srv.abort();
     }
 }

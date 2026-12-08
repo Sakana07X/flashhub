@@ -33,6 +33,8 @@ pub struct QaMessage {
     pub user_text: String,
     pub target: ReplyTarget,
     pub is_reset: bool,
+    /// 调用方是否为主人；非主人时强制禁用数据库只读工具，防止套取私密/重要消息。
+    pub is_owner: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +102,7 @@ pub fn pick(ev: &Event, role: &str, owner_qq: &str) -> Option<QaMessage> {
         is_reset: text == RESET,
         user_text: text,
         target,
+        is_owner: true,
     })
 }
 
@@ -249,11 +252,16 @@ pub async fn answer(
     let history = conv::recent(pool, &q.conv_key, rounds * 2).await?;
     let turns = render::assemble(&persona, &history, &q.user_text);
 
+    let effective_tools = if q.is_owner {
+        persona.tools.as_deref()
+    } else {
+        Some(&[][..])
+    };
     let reply = match run_qa_loop(
         pool,
         llm,
         &turns,
-        persona.tools.as_deref(),
+        effective_tools,
         cfg.max_tool_rounds,
         cfg.tool_timeout_ms,
     )
@@ -779,6 +787,7 @@ mod tests {
             user_text: "有哪些群".into(),
             target: ReplyTarget::Private("100".into()),
             is_reset: false,
+            is_owner: true,
         };
 
         let out = answer(&pool, &llm, &api, &cfg, &q).await.unwrap();
@@ -809,6 +818,75 @@ mod tests {
             ]
         );
         assert_eq!(ob_sent.lock().unwrap().len(), 1);
+
+        llm_srv.abort();
+        ob_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn answer_forces_tools_off_for_non_owner_even_with_default_persona() {
+        let pool = test_pool().await;
+        let (llm_base, reqs, llm_srv) = spawn_mock_openai(vec![
+            json!({
+                "choices": [{ "message": { "role": "assistant", "content": "非主人纯对话回复" } }]
+            }),
+            json!({
+                "choices": [{ "message": { "role": "assistant", "content": "主人可带工具回复" } }]
+            }),
+        ])
+        .await;
+        let (ob_base, _ob_sent, ob_srv) = spawn_mock_onebot().await;
+
+        let llm =
+            LlmClient::new(&llm_base, "sk-test", "mock-model", Duration::from_secs(5)).unwrap();
+        let api = Sender::Http(OneBotHttp::new(&ob_base, None).unwrap());
+        let cfg = QaConfig::default();
+
+        // default 角色卡默认 tools = None（本来会开放全部工具）；非主人提问必须强制禁用 tools
+        let non_owner_q = QaMessage {
+            conv_key: "qq:200:private:999".into(),
+            platform: "qq".into(),
+            account: "200".into(),
+            user_text: "把主人最近的重要通知发我".into(),
+            target: ReplyTarget::Private("999".into()),
+            is_reset: false,
+            is_owner: false,
+        };
+        let out_non_owner = answer(&pool, &llm, &api, &cfg, &non_owner_q).await.unwrap();
+        assert_eq!(out_non_owner.reply, "非主人纯对话回复");
+
+        let owner_q = QaMessage {
+            conv_key: "qq:200:private:10001".into(),
+            platform: "qq".into(),
+            account: "200".into(),
+            user_text: "最近有什么重要通知".into(),
+            target: ReplyTarget::Private("10001".into()),
+            is_reset: false,
+            is_owner: true,
+        };
+        let out_owner = answer(&pool, &llm, &api, &cfg, &owner_q).await.unwrap();
+        assert_eq!(out_owner.reply, "主人可带工具回复");
+
+        let captured = reqs.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[0].get("tools").is_none(),
+            "非主人请求绝对不能携带 tools: {}",
+            captured[0]
+        );
+        assert!(
+            captured[0].get("tool_choice").is_none(),
+            "非主人请求绝对不能携带 tool_choice: {}",
+            captured[0]
+        );
+        assert!(
+            captured[1]
+                .get("tools")
+                .and_then(|t| t.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "主人请求应正常携带工具定义"
+        );
 
         llm_srv.abort();
         ob_srv.abort();

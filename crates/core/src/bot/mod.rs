@@ -290,7 +290,12 @@ pub fn route(ev: &Event, ctx: &BotRouteContext<'_>) -> Option<BotAction> {
         match cmd.as_str() {
             "help" => return Some(make_builtin(BuiltinCommand::Help)),
             "ping" => return Some(make_builtin(BuiltinCommand::Ping)),
-            "reset" => return Some(make_builtin(BuiltinCommand::Reset)),
+            "reset" => {
+                if m.is_group() && !is_owner {
+                    return Some(owner_deny());
+                }
+                return Some(make_builtin(BuiltinCommand::Reset));
+            }
             "status" => {
                 return Some(if is_owner {
                     make_builtin(BuiltinCommand::Status)
@@ -352,6 +357,7 @@ pub fn route(ev: &Event, ctx: &BotRouteContext<'_>) -> Option<BotAction> {
                     user_text: arg_raw.to_string(),
                     target,
                     is_reset: false,
+                    is_owner,
                 }));
             }
             _ => {}
@@ -366,6 +372,7 @@ pub fn route(ev: &Event, ctx: &BotRouteContext<'_>) -> Option<BotAction> {
             user_text: text,
             target,
             is_reset: false,
+            is_owner,
         }))
     } else {
         None
@@ -482,6 +489,9 @@ async fn run_builtin(
         }
         BuiltinCommand::Ping => Ok(format!("pong · FlashHub v{VERSION}（实例 {instance_id}）")),
         BuiltinCommand::Reset => {
+            if conv_key.contains(":group:") && !is_owner {
+                return Ok("该指令仅限主人使用".to_string());
+            }
             let n = qa::conv::clear(pool, conv_key).await?;
             Ok(format!("上下文已清空（{n} 条）"))
         }
@@ -984,6 +994,32 @@ mod tests {
             })
         ));
 
+        // 群内非主人 /reset 拒绝，私聊非主人 /reset 放行
+        let non_owner_group_reset = ev(
+            r#"{"post_type":"message","message_type":"group","self_id":200,"user_id":99999,"group_id":888,"message":[{"type":"text","data":{"text":"/reset"}}]}"#,
+        );
+        match route(
+            &non_owner_group_reset,
+            &base_ctx(AccountMode::Bidirectional, "10001", &policy),
+        ) {
+            Some(BotAction::Reply { text, .. }) => assert_eq!(text, "该指令仅限主人使用"),
+            other => panic!("群内非主人 /reset 应被拒绝，实际 {other:?}"),
+        }
+        let non_owner_private_reset = ev(
+            r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{"type":"text","data":{"text":"/reset"}}]}"#,
+        );
+        assert!(matches!(
+            route(
+                &non_owner_private_reset,
+                &base_ctx(AccountMode::Bidirectional, "10001", &policy)
+            ),
+            Some(BotAction::Builtin {
+                command: BuiltinCommand::Reset,
+                is_owner: false,
+                ..
+            })
+        ));
+
         // builtin_commands = false, llm_qa = true -> /ping 走 LLM QA
         let mut no_builtin = BotPolicy {
             builtin_commands: false,
@@ -1207,5 +1243,132 @@ mod tests {
         );
 
         reg.unregister("bot-main", conn_id).await;
+    }
+
+    #[tokio::test]
+    async fn bot_execute_disables_llm_tools_for_non_owner_and_enables_for_owner() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = recorded.clone();
+        let queue = Arc::new(Mutex::new(VecDeque::from(vec![
+            json!({"choices":[{"message":{"role":"assistant","content":"普通回答"}}]}),
+            json!({"choices":[{"message":{"role":"assistant","content":"ask回答"}}]}),
+            json!({"choices":[{"message":{"role":"assistant","content":"主人回答"}}]}),
+        ])));
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                if header_end == 0 {
+                    continue;
+                }
+                let header = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len = header
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+                recorded_bg.lock().unwrap().push(body);
+                let next = queue.lock().unwrap().pop_front().unwrap();
+                let payload = next.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let pool = test_pool().await;
+        let reg = OneBotRegistry::new();
+        let (sink, sink_conn_id, rec_handle) = connected_sink().await;
+        let llm = LlmClient::new(
+            format!("http://{addr}/v1"),
+            "sk-test",
+            "mock-model",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let qa_cfg = QaConfig::default();
+        let policy = BotPolicy {
+            owner_only: false,
+            ..BotPolicy::default()
+        };
+        let ctx = base_ctx(AccountMode::Bidirectional, "10001", &policy);
+
+        // 1. 非主人普通对话
+        let non_owner_plain = ev(
+            r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{"type":"text","data":{"text":"你好，聊聊"}}]}"#,
+        );
+        let a1 = route(&non_owner_plain, &ctx).unwrap();
+        execute(&pool, Some(&llm), &qa_cfg, &reg, &sink, &policy, a1).await;
+
+        // 2. 非主人 /ask 问答
+        let non_owner_ask = ev(
+            r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{"type":"text","data":{"text":"/ask 今天有什么重要消息"}}]}"#,
+        );
+        let a2 = route(&non_owner_ask, &ctx).unwrap();
+        execute(&pool, Some(&llm), &qa_cfg, &reg, &sink, &policy, a2).await;
+
+        // 3. 主人普通对话
+        let owner_plain = ev(
+            r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":10001,"message":[{"type":"text","data":{"text":"今天有什么重要消息"}}]}"#,
+        );
+        let a3 = route(&owner_plain, &ctx).unwrap();
+        execute(&pool, Some(&llm), &qa_cfg, &reg, &sink, &policy, a3).await;
+
+        sink.detach(sink_conn_id).await;
+        let sent_texts = rec_handle.await.unwrap();
+        assert_eq!(sent_texts, vec!["普通回答", "ask回答", "主人回答"]);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].get("tools").is_none(), "非主人普通对话不能传 tools");
+        assert!(reqs[1].get("tools").is_none(), "非主人 /ask 不能传 tools");
+        assert!(
+            reqs[2]
+                .get("tools")
+                .and_then(|t| t.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "主人请求应携带 tools"
+        );
+
+        srv.abort();
     }
 }
