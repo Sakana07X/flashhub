@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use flash_hub_relay::{RelayConfig, RelayHandle, RelayMode, RelayTransport, now_ms, start_relay};
@@ -90,7 +91,7 @@ struct WechatProbeState {
 /// 桌面端托管的采集运行态管理器。
 #[derive(Default)]
 pub struct CollectorManager {
-    instances: Mutex<HashMap<String, RelayHandle>>,
+    instances: Mutex<HashMap<String, Arc<RelayHandle>>>,
     instance_errors: Mutex<HashMap<String, String>>,
     instance_logs: Mutex<HashMap<String, Vec<String>>>,
     wechat: Mutex<WechatProbeState>,
@@ -249,84 +250,92 @@ impl CollectorManager {
         let cfg = load_current_config();
         let server_configured = cfg.is_server_configured();
 
-        let mut onebot_instances = Vec::with_capacity(cfg.onebot_instances.len());
-        {
+        let (handles_snapshot, errs_snapshot) = {
             let guard = self.instances.lock().await;
             let errs = self.instance_errors.lock().await;
-            for raw_inst in &cfg.onebot_instances {
-                let inst = raw_inst.normalized();
-                let configured = server_configured && !inst.collector_token.trim().is_empty();
-                let (use_for_push, bot_enabled) = if inst.mode == "receive_only" {
-                    (false, false)
-                } else {
-                    (inst.use_for_push, inst.bot_enabled)
-                };
+            (
+                guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                    .collect::<HashMap<_, _>>(),
+                errs.clone(),
+            )
+        };
 
-                if let Some(handle) = guard.get(&inst.id) {
-                    let h = handle.health().await;
-                    let listen = if inst.transport == "forward_ws" {
-                        handle
-                            .bound_addr()
-                            .map(|a| a.to_string())
-                            .unwrap_or_default()
-                    } else {
-                        handle.local_addr().to_string()
-                    };
-                    let ws_url = instance_ws_url(&inst, &listen);
-                    onebot_instances.push(OneBotInstanceStatus {
-                        id: inst.id,
-                        name: inst.name,
-                        running: true,
-                        configured,
-                        mode: h.mode,
-                        transport: h.transport,
-                        listen,
-                        forward_url: inst.forward_url,
-                        ws_url,
-                        use_for_push,
-                        bot_enabled,
-                        client_connected: h.client_connected,
-                        upstream_connected: h.upstream_connected,
-                        self_id: h.self_id,
-                        pending: h.pending,
-                        dead: h.dead,
-                        forwarded: h.forwarded,
-                        failed: h.failed,
-                        blocked_sends: h.blocked_sends,
-                        last_heartbeat_at: handle.last_heartbeat_at(),
-                        last_error: handle.last_error(),
-                    });
+        let mut onebot_instances = Vec::with_capacity(cfg.onebot_instances.len());
+        for raw_inst in &cfg.onebot_instances {
+            let inst = raw_inst.normalized();
+            let configured = server_configured && !inst.collector_token.trim().is_empty();
+            let (use_for_push, bot_enabled) = if inst.mode == "receive_only" {
+                (false, false)
+            } else {
+                (inst.use_for_push, inst.bot_enabled)
+            };
+
+            if let Some(handle) = handles_snapshot.get(&inst.id) {
+                let h = handle.health().await;
+                let listen = if inst.transport == "forward_ws" {
+                    handle
+                        .bound_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_default()
                 } else {
-                    let listen = if inst.transport == "forward_ws" {
-                        String::new()
-                    } else {
-                        inst.listen.clone()
-                    };
-                    let ws_url = instance_ws_url(&inst, &listen);
-                    onebot_instances.push(OneBotInstanceStatus {
-                        id: inst.id.clone(),
-                        name: inst.name,
-                        running: false,
-                        configured,
-                        mode: inst.mode,
-                        transport: inst.transport,
-                        listen,
-                        forward_url: inst.forward_url,
-                        ws_url,
-                        use_for_push,
-                        bot_enabled,
-                        client_connected: false,
-                        upstream_connected: false,
-                        self_id: None,
-                        pending: 0,
-                        dead: 0,
-                        forwarded: 0,
-                        failed: 0,
-                        blocked_sends: 0,
-                        last_heartbeat_at: None,
-                        last_error: errs.get(&inst.id).cloned(),
-                    });
-                }
+                    handle.local_addr().to_string()
+                };
+                let ws_url = instance_ws_url(&inst, &listen);
+                onebot_instances.push(OneBotInstanceStatus {
+                    id: inst.id,
+                    name: inst.name,
+                    running: true,
+                    configured,
+                    mode: h.mode,
+                    transport: h.transport,
+                    listen,
+                    forward_url: inst.forward_url,
+                    ws_url,
+                    use_for_push,
+                    bot_enabled,
+                    client_connected: h.client_connected,
+                    upstream_connected: h.upstream_connected,
+                    self_id: h.self_id,
+                    pending: h.pending,
+                    dead: h.dead,
+                    forwarded: h.forwarded,
+                    failed: h.failed,
+                    blocked_sends: h.blocked_sends,
+                    last_heartbeat_at: handle.last_heartbeat_at(),
+                    last_error: handle.last_error(),
+                });
+            } else {
+                let listen = if inst.transport == "forward_ws" {
+                    String::new()
+                } else {
+                    inst.listen.clone()
+                };
+                let ws_url = instance_ws_url(&inst, &listen);
+                onebot_instances.push(OneBotInstanceStatus {
+                    id: inst.id.clone(),
+                    name: inst.name,
+                    running: false,
+                    configured,
+                    mode: inst.mode,
+                    transport: inst.transport,
+                    listen,
+                    forward_url: inst.forward_url,
+                    ws_url,
+                    use_for_push,
+                    bot_enabled,
+                    client_connected: false,
+                    upstream_connected: false,
+                    self_id: None,
+                    pending: 0,
+                    dead: 0,
+                    forwarded: 0,
+                    failed: 0,
+                    blocked_sends: 0,
+                    last_heartbeat_at: None,
+                    last_error: errs_snapshot.get(&inst.id).cloned(),
+                });
             }
         }
 
@@ -408,11 +417,12 @@ impl CollectorManager {
             guard.remove(&inst.id)
         };
         if let Some(old) = old {
+            let logs = old.recent_logs();
             self.instance_logs
                 .lock()
                 .await
-                .insert(inst.id.clone(), old.recent_logs());
-            old.stop().await;
+                .insert(inst.id.clone(), logs);
+            old.stop_graceful().await;
         }
 
         match start_relay(relay_cfg).await {
@@ -420,10 +430,10 @@ impl CollectorManager {
                 self.instance_errors.lock().await.remove(&inst.id);
                 let stale = {
                     let mut guard = self.instances.lock().await;
-                    guard.insert(inst.id, handle)
+                    guard.insert(inst.id, Arc::new(handle))
                 };
                 if let Some(stale) = stale {
-                    stale.stop().await;
+                    stale.stop_graceful().await;
                 }
                 Ok(())
             }
@@ -442,26 +452,22 @@ impl CollectorManager {
     pub async fn stop_onebot_instance(&self, id: &str) {
         let old = self.instances.lock().await.remove(id);
         if let Some(handle) = old {
-            self.instance_logs
-                .lock()
-                .await
-                .insert(id.to_string(), handle.recent_logs());
-            handle.stop().await;
+            let logs = handle.recent_logs();
+            self.instance_logs.lock().await.insert(id.to_string(), logs);
+            handle.stop_graceful().await;
         }
     }
 
     /// 优雅停止全部运行中的 OneBot 实例。
     pub async fn stop_all(&self) {
-        let drained: Vec<(String, RelayHandle)> = {
+        let drained: Vec<(String, Arc<RelayHandle>)> = {
             let mut guard = self.instances.lock().await;
             guard.drain().collect()
         };
         for (id, handle) in drained {
-            self.instance_logs
-                .lock()
-                .await
-                .insert(id, handle.recent_logs());
-            handle.stop().await;
+            let logs = handle.recent_logs();
+            self.instance_logs.lock().await.insert(id, logs);
+            handle.stop_graceful().await;
         }
     }
 
@@ -487,8 +493,8 @@ impl CollectorManager {
 
     /// 读取指定实例最近 80 条已脱敏的运行日志。
     pub async fn recent_onebot_logs(&self, id: &str) -> Vec<String> {
-        let guard = self.instances.lock().await;
-        if let Some(handle) = guard.get(id) {
+        let handle = self.instances.lock().await.get(id).cloned();
+        if let Some(handle) = handle {
             handle.recent_logs()
         } else {
             self.instance_logs

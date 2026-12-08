@@ -38,7 +38,7 @@
 
 | 键 | 说明 |
 | --- | --- |
-| `listen` | `reverse_ws` 本地监听地址，默认 `127.0.0.1:6198`（只绑本机，不对外） |
+| `listen` | `reverse_ws` 本地监听地址，默认 `127.0.0.1:6198`（只绑本机，不对外）；`forward_ws` 模式下默认省略或设 `"none"` 时跳过本地 `/healthz` 端口绑定（多实例不撞端口），CLI 用户如需 `/healthz` 监控可显式设 `"127.0.0.1:0"` 或回环端口 |
 | `db` | 本地队列文件，相对路径按配置文件目录解析，例如 `relay.sqlite` |
 | `server` | 服务端根地址，例如 `https://flashhub.example.com:8443` |
 | `token` | 服务端 `x-collector-token`，内容等于服务端 `ingest.collector_token_file` 指向文件里的值 |

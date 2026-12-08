@@ -701,7 +701,7 @@ pub struct RelayHandle {
     bound_addr: Option<SocketAddr>,
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl RelayHandle {
@@ -782,15 +782,24 @@ impl RelayHandle {
         .await
     }
 
-    /// 发送优雅停止信号，等待任务结束并释放监听端口与 SQLite 连接池。
-    pub async fn stop(self) {
+    /// 发送优雅停止信号（支持共享引用），等待任务结束并释放监听端口与 SQLite 连接池。
+    pub async fn stop_graceful(&self) {
         let _ = self.shutdown_tx.send(true);
         self.telemetry.push_log("正在停止 relay 服务...");
-        for handle in self.tasks {
+        let handles = {
+            let mut guard = self.tasks.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
             let _ = handle.await;
         }
         self.pool.close().await;
         self.telemetry.push_log("relay 已停止");
+    }
+
+    /// 发送优雅停止信号，等待任务结束并释放监听端口与 SQLite 连接池。
+    pub async fn stop(self) {
+        self.stop_graceful().await;
     }
 }
 
@@ -1003,7 +1012,7 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         bound_addr,
         local_addr,
         shutdown_tx,
-        tasks,
+        tasks: Mutex::new(tasks),
     })
 }
 
