@@ -10,12 +10,15 @@ import {
   Copy,
   Eye,
   EyeOff,
+  KeyRound,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Save,
+  ScanSearch,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Terminal,
   Trash2,
@@ -28,12 +31,16 @@ import {
   getCollectorsStatus,
   getDesktopConfig,
   getOneBotLogs,
+  getWechatLogs,
   isTauriEnv,
   probeWxBridge,
-  saveCollectorConfig,
+  rescanWechatKeys,
   saveOneBotInstance,
+  saveWechatConfig,
   startOneBotInstance,
+  startWechatCollector,
   stopOneBotInstance,
+  stopWechatCollector,
   type DesktopCollectorsStatus,
   type DesktopPublicConfig,
   type OneBotInstanceInput,
@@ -41,7 +48,11 @@ import {
   type OneBotInstanceStatus,
   type OneBotMode,
   type OneBotTransport,
-  type WechatUserConfig,
+  type WechatCapabilitiesStatus,
+  type WechatCollectorMode,
+  type WechatCollectorStatus,
+  type WechatConfigInput,
+  type WechatPublicConfig,
 } from '../desktop'
 
 const router = useRouter()
@@ -51,8 +62,22 @@ const desktopConfig = ref<DesktopPublicConfig | null>(null)
 const status = ref<DesktopCollectorsStatus | null>(null)
 const loading = ref(true)
 const savingInstance = ref(false)
-const wxBusy = ref(false)
+const wxToggleBusy = ref(false)
+const wxScanBusy = ref(false)
+const wxProbeBusy = ref(false)
 const savingWechat = ref(false)
+const wechatConfigOpen = ref(false)
+const wechatConfigHeadingRef = ref<HTMLElement | null>(null)
+const wechatFormErr = ref('')
+const wechatShowCollectorToken = ref(false)
+const manualKeyInput = ref('')
+const showManualKey = ref(false)
+const manualKeyErr = ref('')
+const wechatLogsOpen = ref(false)
+const wechatLogs = ref<string[]>([])
+const wechatLogsLoading = ref(false)
+let pollTimer: number | null = null
+let pollInFlight = false
 
 const msg = ref('')
 const err = ref('')
@@ -124,10 +149,137 @@ function defaultFormState(nextIndex = 1): InstanceFormState {
 
 const form = ref<InstanceFormState>(defaultFormState(1))
 
-const wechatForm = ref<WechatUserConfig>({
-  enabled: false,
-  bridge_url: 'http://127.0.0.1:9000',
+interface WechatFormState {
+  mode: WechatCollectorMode
+  enabled: boolean
+  auto_start: boolean
+  data_dir: string
+  account: string
+  backfill_hours: number
+  include_groups: boolean
+  include_private: boolean
+  collector_token: string
+  clear_collector_token: boolean
+  has_collector_token: boolean
+  collector_token_masked: string
+  bridge_url: string
+}
+
+function defaultWechatFormState(): WechatFormState {
+  return {
+    mode: 'native',
+    enabled: false,
+    auto_start: false,
+    data_dir: '',
+    account: '',
+    backfill_hours: 24,
+    include_groups: true,
+    include_private: true,
+    collector_token: '',
+    clear_collector_token: false,
+    has_collector_token: false,
+    collector_token_masked: '',
+    bridge_url: 'http://127.0.0.1:9000',
+  }
+}
+
+function normalizeWechatMode(mode?: string | null): WechatCollectorMode {
+  return mode === 'wx-bridge' ? 'wx-bridge' : 'native'
+}
+
+const wechatForm = ref<WechatFormState>(defaultWechatFormState())
+const wechatBackfillInput = ref('24')
+const wechatAllowedChatsText = ref('')
+
+const wechatBackfillError = computed(() => {
+  const raw = wechatBackfillInput.value.trim()
+  if (!raw) return '请填写 0–168 之间的整数小时数'
+  if (!/^\d+$/.test(raw)) return '首次回填窗口须为 0–168 之间的非负整数'
+  const n = Number(raw)
+  if (!Number.isSafeInteger(n) || n < 0 || n > 168) {
+    return '首次回填窗口须在 0–168 小时之间'
+  }
+  return ''
 })
+
+const wechatStatus = computed<WechatCollectorStatus>(() => {
+  const raw = status.value?.wechat as Partial<WechatCollectorStatus> | undefined
+  const rawCaps = raw?.capabilities as Partial<WechatCapabilitiesStatus> | undefined
+  return {
+    enabled: Boolean(raw?.enabled ?? desktopConfig.value?.wechat?.enabled ?? false),
+    auto_start: Boolean(raw?.auto_start ?? desktopConfig.value?.wechat?.auto_start ?? false),
+    running: Boolean(raw?.running ?? false),
+    configured: Boolean(raw?.configured ?? false),
+    mode: normalizeWechatMode(raw?.mode ?? desktopConfig.value?.wechat?.mode),
+    bridge_url: raw?.bridge_url || desktopConfig.value?.wechat?.bridge_url || 'http://127.0.0.1:9000',
+    reachable: Boolean(raw?.reachable ?? false),
+    wechat_running: Boolean(raw?.wechat_running ?? false),
+    wechat_version: raw?.wechat_version ?? null,
+    data_dir: raw?.data_dir ?? null,
+    account: raw?.account ?? null,
+    key_source: raw?.key_source || 'none',
+    capabilities: {
+      key_found: Boolean(rawCaps?.key_found ?? false),
+      schema_ok: Boolean(rawCaps?.schema_ok ?? false),
+      realtime: Boolean(rawCaps?.realtime ?? false),
+      history: Boolean(rawCaps?.history ?? false),
+      media: Boolean(rawCaps?.media ?? false),
+    },
+    decrypted_dbs: Number.isFinite(raw?.decrypted_dbs) ? Number(raw?.decrypted_dbs) : 0,
+    pending: Number.isFinite(raw?.pending) ? Number(raw?.pending) : 0,
+    dead: Number.isFinite(raw?.dead) ? Number(raw?.dead) : 0,
+    forwarded: Number.isFinite(raw?.forwarded) ? Number(raw?.forwarded) : 0,
+    failed: Number.isFinite(raw?.failed) ? Number(raw?.failed) : 0,
+    last_heartbeat_at: raw?.last_heartbeat_at ?? null,
+    last_checked_at: raw?.last_checked_at ?? null,
+    last_error: raw?.last_error ?? null,
+  }
+})
+
+const wechatCapabilityItems = computed(() => {
+  const caps = wechatStatus.value.capabilities
+  return [
+    { key: 'key_found', label: '密钥就绪', active: caps.key_found, phase2: false },
+    { key: 'schema_ok', label: 'Schema 适配', active: caps.schema_ok, phase2: false },
+    { key: 'realtime', label: '实时增量', active: caps.realtime, phase2: false },
+    { key: 'history', label: '历史回填', active: caps.history, phase2: false },
+    { key: 'media', label: '图片解密 · 二期', active: caps.media, phase2: true },
+  ]
+})
+
+function keySourceLabel(source?: string | null): string {
+  switch (source) {
+    case 'memory':
+      return '内存只读'
+    case 'pe_static':
+      return 'PE 静态'
+    case 'manual':
+      return '手动输入'
+    case 'none':
+    case '':
+    case null:
+    case undefined:
+      return '未获取'
+    default:
+      return source
+  }
+}
+
+function formatDataDir(raw?: string | null): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return '未检测到数据目录'
+  const masked = trimmed
+    .replace(/([A-Za-z]:\\Users\\)([^\\]+)/i, '$1***')
+    .replace(/(\/(?:Users|home)\/)([^/]+)/i, '$1***')
+  if (masked.length <= 48) return masked
+  return `${masked.slice(0, 22)}…${masked.slice(-22)}`
+}
+
+function formatWechatVersion(ver?: string | null): string {
+  const v = (ver || '').trim()
+  if (!v) return ''
+  return v.startsWith('v') || v.startsWith('V') ? v : `v${v}`
+}
 
 const configInstances = computed<OneBotInstancePublicConfig[]>(
   () => desktopConfig.value?.onebot_instances ?? [],
@@ -332,12 +484,38 @@ function closeEditor() {
   formErr.value = ''
 }
 
+function syncWechatFormFromConfig(raw?: Partial<WechatPublicConfig> | null) {
+  const hours =
+    typeof raw?.backfill_hours === 'number' &&
+    Number.isInteger(raw.backfill_hours) &&
+    raw.backfill_hours >= 0 &&
+    raw.backfill_hours <= 168
+      ? raw.backfill_hours
+      : 24
+  wechatForm.value = {
+    mode: normalizeWechatMode(raw?.mode),
+    enabled: Boolean(raw?.enabled ?? false),
+    auto_start: Boolean(raw?.auto_start ?? false),
+    data_dir: raw?.data_dir ?? '',
+    account: raw?.account ?? '',
+    backfill_hours: hours,
+    include_groups: raw?.include_groups ?? true,
+    include_private: raw?.include_private ?? true,
+    collector_token: '',
+    clear_collector_token: false,
+    has_collector_token: Boolean(raw?.has_collector_token ?? false),
+    collector_token_masked: raw?.collector_token_masked ?? '',
+    bridge_url: raw?.bridge_url || 'http://127.0.0.1:9000',
+  }
+  wechatBackfillInput.value = String(hours)
+  wechatAllowedChatsText.value = Array.isArray(raw?.allowed_chats)
+    ? raw.allowed_chats.join('\n')
+    : ''
+}
+
 function applyPublicConfig(cfg: DesktopPublicConfig) {
   desktopConfig.value = cfg
-  wechatForm.value = {
-    enabled: cfg.wechat.enabled,
-    bridge_url: cfg.wechat.bridge_url ?? 'http://127.0.0.1:9000',
-  }
+  syncWechatFormFromConfig(cfg.wechat)
 }
 
 async function loadAll() {
@@ -546,78 +724,239 @@ async function copyUrl(id: string, text: string) {
   }
 }
 
-function buildLegacyRelayPayload() {
-  const r = desktopConfig.value?.relay
-  return {
-    enabled: r?.enabled ?? false,
-    auto_start: r?.auto_start ?? false,
-    listen: r?.listen || '127.0.0.1:6198',
-    account: r?.account || 'default',
-    collector_token: '',
-    upstream: r?.upstream || '',
+async function toggleWechatConfig() {
+  const nextOpen = !wechatConfigOpen.value
+  wechatConfigOpen.value = nextOpen
+  wechatFormErr.value = ''
+  if (nextOpen) {
+    syncWechatFormFromConfig(desktopConfig.value?.wechat)
+    wechatShowCollectorToken.value = false
+    await nextTick()
+    wechatConfigHeadingRef.value?.focus()
   }
 }
 
+function closeWechatConfig() {
+  wechatConfigOpen.value = false
+  wechatFormErr.value = ''
+}
+
+function buildWechatConfigPayload(): { payload?: WechatConfigInput; error?: string } {
+  if (wechatBackfillError.value) {
+    return { error: wechatBackfillError.value }
+  }
+  const backfillHours = Number(wechatBackfillInput.value.trim())
+  const bridgeUrl = (wechatForm.value.bridge_url ?? '').trim() || 'http://127.0.0.1:9000'
+  if (wechatForm.value.mode === 'wx-bridge' && !/^https?:\/\/\S+$/i.test(bridgeUrl)) {
+    return { error: 'wx-bridge 地址须以 http:// 或 https:// 开头' }
+  }
+
+  const allowedChats = wechatAllowedChatsText.value
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+  const payload: WechatConfigInput = {
+    mode: wechatForm.value.mode,
+    enabled: wechatForm.value.enabled,
+    auto_start: wechatForm.value.auto_start,
+    data_dir: wechatForm.value.data_dir.trim(),
+    account: wechatForm.value.account.trim(),
+    backfill_hours: backfillHours,
+    include_groups: wechatForm.value.include_groups,
+    include_private: wechatForm.value.include_private,
+    allowed_chats: allowedChats,
+    bridge_url: bridgeUrl,
+  }
+
+  const token = wechatForm.value.collector_token.trim()
+  if (wechatForm.value.clear_collector_token) {
+    payload.clear_collector_token = true
+  } else if (token) {
+    payload.collector_token = token
+  }
+
+  return { payload }
+}
+
 async function onSaveWechat() {
+  wechatFormErr.value = ''
+  const { payload, error } = buildWechatConfigPayload()
+  if (error || !payload) {
+    wechatFormErr.value = error || '微信采集配置校验未通过'
+    return
+  }
+
   savingWechat.value = true
   err.value = ''
   msg.value = ''
   try {
-    const cfg = await saveCollectorConfig({
-      relay: buildLegacyRelayPayload(),
-      wechat: {
-        ...wechatForm.value,
-        bridge_url: (wechatForm.value.bridge_url ?? '').trim() || 'http://127.0.0.1:9000',
-      },
-    })
+    const cfg = await saveWechatConfig(payload)
     applyPublicConfig(cfg)
     const st = await getCollectorsStatus()
     if (st) status.value = st
     msg.value = '微信采集配置已保存'
+    closeWechatConfig()
   } catch (e: any) {
-    err.value = e?.message || '保存微信采集配置失败'
+    wechatFormErr.value = e?.message || '保存微信采集配置失败'
   } finally {
     savingWechat.value = false
   }
 }
 
-async function onProbeWechat() {
-  wxBusy.value = true
+async function onToggleWechat() {
+  if (wxToggleBusy.value) return
+  wxToggleBusy.value = true
   err.value = ''
   msg.value = ''
   try {
-    const cfg = await saveCollectorConfig({
-      relay: buildLegacyRelayPayload(),
-      wechat: {
-        ...wechatForm.value,
-        bridge_url: (wechatForm.value.bridge_url ?? '').trim() || 'http://127.0.0.1:9000',
-      },
-    })
-    applyPublicConfig(cfg)
+    const wasRunning = wechatStatus.value.running
+    status.value = wasRunning ? await stopWechatCollector() : await startWechatCollector()
+    msg.value = wechatStatus.value.running ? '微信采集已启动' : '微信采集已停止'
+  } catch (e: any) {
+    err.value = e?.message || '切换微信采集运行态失败'
+  } finally {
+    wxToggleBusy.value = false
+  }
+}
+
+async function onRescanWechatKeys() {
+  if (wxScanBusy.value) return
+  wxScanBusy.value = true
+  err.value = ''
+  msg.value = ''
+  try {
+    status.value = await rescanWechatKeys(null)
+    msg.value = wechatStatus.value.capabilities.key_found
+      ? `密钥扫描完成（来源：${keySourceLabel(wechatStatus.value.key_source)}）`
+      : wechatStatus.value.last_error || '已完成密钥扫描，暂未发现可用密钥'
+  } catch (e: any) {
+    err.value = e?.message || '重新扫描微信密钥失败'
+  } finally {
+    wxScanBusy.value = false
+  }
+}
+
+async function onApplyManualKey() {
+  manualKeyErr.value = ''
+  const rawKey = manualKeyInput.value.trim()
+  if (!rawKey) {
+    manualKeyErr.value = '请输入 64 位 / 96 位 hex、x\'...\' 或 JSON 密钥映射'
+    return
+  }
+  // 提交后立刻清空输入框，绝不保留在页面状态中
+  manualKeyInput.value = ''
+  showManualKey.value = false
+
+  wxScanBusy.value = true
+  err.value = ''
+  msg.value = ''
+  try {
+    status.value = await rescanWechatKeys(rawKey)
+    msg.value = wechatStatus.value.capabilities.key_found
+      ? '手动密钥验真通过并已载入内存（不会写入磁盘配置）'
+      : wechatStatus.value.last_error || '手动密钥已提交验真，但尚未匹配当前数据库'
+  } catch (e: any) {
+    manualKeyErr.value = e?.message || '手动密钥验真失败'
+  } finally {
+    wxScanBusy.value = false
+  }
+}
+
+async function onProbeWechat() {
+  if (wxProbeBusy.value) return
+  wxProbeBusy.value = true
+  err.value = ''
+  msg.value = ''
+  try {
+    if (wechatConfigOpen.value) {
+      const { payload, error } = buildWechatConfigPayload()
+      if (error || !payload) {
+        wechatFormErr.value = error || '请先修正 wx-bridge 配置后再测试'
+        return
+      }
+      const cfg = await saveWechatConfig(payload)
+      applyPublicConfig(cfg)
+    }
     status.value = await probeWxBridge()
-    msg.value = status.value.wechat.reachable
+    msg.value = wechatStatus.value.reachable
       ? 'wx-bridge 连通正常'
-      : status.value.wechat.last_error || 'wx-bridge 未连通'
+      : wechatStatus.value.last_error || 'wx-bridge 未连通'
   } catch (e: any) {
     err.value = e?.message || '检测微信采集桥失败'
   } finally {
-    wxBusy.value = false
+    wxProbeBusy.value = false
+  }
+}
+
+async function refreshWechatLogs() {
+  if (!tauriDesktop) return
+  wechatLogsLoading.value = true
+  try {
+    const lines = await getWechatLogs()
+    wechatLogs.value = lines.slice(-80)
+  } catch (e: any) {
+    err.value = e?.message || '读取微信采集日志失败'
+  } finally {
+    wechatLogsLoading.value = false
+  }
+}
+
+async function toggleWechatLogs() {
+  const nextOpen = !wechatLogsOpen.value
+  wechatLogsOpen.value = nextOpen
+  if (nextOpen && !wechatLogs.value.length) {
+    await refreshWechatLogs()
+  }
+}
+
+async function pollStatusSilently() {
+  if (!tauriDesktop || pollInFlight || document.visibilityState !== 'visible') return
+  pollInFlight = true
+  try {
+    const st = await getCollectorsStatus()
+    if (st) status.value = st
+  } catch {
+    /* 后台轮询静默忽略瞬时异常，避免覆盖用户提示 */
+  } finally {
+    pollInFlight = false
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    void pollStatusSilently()
   }
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && editorOpen.value && !savingInstance.value) {
-    closeEditor()
+  if (e.key === 'Escape') {
+    if (editorOpen.value && !savingInstance.value) {
+      closeEditor()
+    } else if (wechatConfigOpen.value && !savingWechat.value) {
+      closeWechatConfig()
+    }
   }
 }
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   void loadAll()
+  if (tauriDesktop) {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    pollTimer = window.setInterval(() => {
+      void pollStatusSilently()
+    }, 5000)
+  }
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
   if (copyTimer !== null) {
     window.clearTimeout(copyTimer)
     copyTimer = null
@@ -662,7 +1001,7 @@ onUnmounted(() => {
     <section v-if="!tauriDesktop" class="glass space-y-3 px-6 py-10 text-center">
       <p class="text-sm font-medium">本机采集中心仅在桌面客户端可用</p>
       <p class="text-[12px] muted">
-        当前处于普通网页浏览器中，无法管理本机通用 OneBot v11 连接实例或检测本地微信采集桥。请在 FlashHub 桌面客户端中打开此页面。
+        当前处于普通网页浏览器中，无法管理本机通用 OneBot v11 连接实例或微信原生只读采集控制台。请在 FlashHub 桌面客户端中打开此页面。
       </p>
       <div class="pt-1">
         <button
@@ -1503,100 +1842,707 @@ onUnmounted(() => {
           </article>
         </div>
 
-        <!-- 微信采集卡片（保持兼容） -->
-        <section v-if="status" class="glass space-y-4 px-4 py-4">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="min-w-0">
+        <!-- 微信 4.2.x 原生只读采集控制台 -->
+        <section v-if="status" class="glass space-y-4 px-4 py-4" aria-labelledby="wechat-console-title">
+          <!-- 顶部状态与一键操作栏 -->
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="min-w-0 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
                 <Wifi class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
-                <h2 class="text-[14px] font-semibold">微信采集（wx-bridge）</h2>
-                <span
-                  :class="
-                    !wechatForm.enabled
-                      ? 'badge'
-                      : status.wechat.reachable
-                        ? 'badge badge-ok'
-                        : 'badge badge-warn'
-                  "
-                >
-                  {{
-                    !wechatForm.enabled
-                      ? '未启用'
-                      : status.wechat.reachable
-                        ? '已连通'
-                        : '未连通'
-                  }}
+                <h2 id="wechat-console-title" class="text-[15px] font-semibold">
+                  微信采集控制台
+                </h2>
+                <span :class="wechatStatus.mode === 'native' ? 'badge badge-ok' : 'badge badge-alt'">
+                  {{ wechatStatus.mode === 'native' ? '4.2.x 原生只读增量' : 'wx-bridge 桥接' }}
+                </span>
+                <span :class="wechatStatus.running ? 'badge badge-ok' : 'badge'">
+                  {{ wechatStatus.running ? '运行中' : '已停止' }}
+                </span>
+                <span v-if="!wechatStatus.enabled" class="badge">未启用</span>
+                <span v-if="wechatStatus.mode === 'wx-bridge'" :class="wechatStatus.reachable ? 'badge badge-ok' : 'badge badge-warn'">
+                  {{ wechatStatus.reachable ? 'Bridge 已连通' : 'Bridge 未连通' }}
+                </span>
+                <span v-if="!wechatStatus.configured" class="badge badge-warn">
+                  未配置采集令牌
                 </span>
               </div>
-              <p class="mt-1 text-[11.5px] muted">
-                <template v-if="status.wechat.last_checked_at">
-                  最近检测 {{ fmtTime(status.wechat.last_checked_at) }}
-                </template>
-                <template v-else>尚未检测本地桥连通性</template>
-              </p>
+
+              <!-- 微信客户端检测 + 密钥来源 -->
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px]">
+                <span class="inline-flex items-center gap-1.5">
+                  <span
+                    class="inline-block h-2 w-2 shrink-0 rounded-full"
+                    :style="{
+                      background: wechatStatus.wechat_running ? 'var(--ok)' : 'var(--fg-mute)',
+                    }"
+                    aria-hidden="true"
+                  />
+                  <span :class="wechatStatus.wechat_running ? 'dim' : 'muted'">
+                    <template v-if="wechatStatus.wechat_running">
+                      Weixin.exe 已运行<template v-if="formatWechatVersion(wechatStatus.wechat_version)">
+                        · {{ formatWechatVersion(wechatStatus.wechat_version) }}
+                      </template>
+                    </template>
+                    <template v-else>未检测到微信运行</template>
+                  </span>
+                </span>
+
+                <span class="inline-flex items-center gap-1.5">
+                  <KeyRound class="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                  <span class="muted">
+                    密钥来源：<strong class="font-medium dim">{{ keySourceLabel(wechatStatus.key_source) }}</strong>
+                  </span>
+                </span>
+              </div>
             </div>
 
-            <button
-              type="button"
-              class="btn min-h-[44px] shrink-0"
-              :disabled="wxBusy"
-              @click="onProbeWechat"
-            >
-              <RefreshCw
-                class="h-4 w-4 shrink-0"
-                :class="{ 'animate-spin': wxBusy }"
-                aria-hidden="true"
-              />
-              <span>{{ wxBusy ? '检测中…' : '检测连通' }}</span>
-            </button>
-          </div>
-
-          <form class="space-y-3" @submit.prevent="onSaveWechat">
-            <label class="switch-row">
-              <span class="min-w-0">
-                <span class="block text-[13px] font-medium">启用本地微信采集桥</span>
-                <span class="block text-[11.5px] muted">通过本机 wx-bridge 转发微信消息</span>
-              </span>
-              <input
-                v-model="wechatForm.enabled"
-                type="checkbox"
-                role="switch"
-                :aria-checked="wechatForm.enabled ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-              />
-            </label>
-
-            <div class="flex flex-col gap-2 sm:flex-row">
-              <input
-                v-model="wechatForm.bridge_url"
-                type="url"
-                class="field min-h-[44px] flex-1 font-mono text-[13px]"
-                placeholder="http://127.0.0.1:9000"
-                aria-label="微信采集桥地址"
-              />
+            <!-- 操作按钮组 -->
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
               <button
-                type="submit"
-                class="btn btn-primary min-h-[44px] shrink-0"
-                :disabled="savingWechat"
+                type="button"
+                class="btn min-h-[40px]"
+                :class="wechatStatus.running ? 'btn-danger' : 'btn-primary'"
+                :disabled="wxToggleBusy"
+                @click="onToggleWechat"
               >
-                <Save class="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{{ savingWechat ? '保存中…' : '保存配置' }}</span>
+                <Square v-if="wechatStatus.running" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <Play v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {{
+                    wxToggleBusy
+                      ? '处理中…'
+                      : wechatStatus.running
+                        ? '停止采集'
+                        : '启动采集'
+                  }}
+                </span>
+              </button>
+
+              <button
+                v-if="wechatStatus.mode === 'native'"
+                type="button"
+                class="btn min-h-[40px]"
+                :disabled="wxScanBusy"
+                @click="onRescanWechatKeys"
+              >
+                <ScanSearch class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{{ wxScanBusy ? '扫描中…' : '重新扫描密钥' }}</span>
+              </button>
+
+              <button
+                v-if="wechatStatus.mode === 'wx-bridge' || wechatForm.mode === 'wx-bridge'"
+                type="button"
+                class="btn min-h-[40px]"
+                :disabled="wxProbeBusy"
+                @click="onProbeWechat"
+              >
+                <RefreshCw
+                  class="h-3.5 w-3.5 shrink-0"
+                  :class="{ 'animate-spin': wxProbeBusy }"
+                  aria-hidden="true"
+                />
+                <span>{{ wxProbeBusy ? '检测中…' : '测试 Bridge 连通性' }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="btn min-h-[40px]"
+                :aria-expanded="wechatLogsOpen"
+                aria-controls="wechat-logs-panel"
+                @click="toggleWechatLogs"
+              >
+                <Terminal class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>查看日志</span>
+                <ChevronUp
+                  v-if="wechatLogsOpen"
+                  class="h-3.5 w-3.5 shrink-0 muted"
+                  aria-hidden="true"
+                />
+                <ChevronDown v-else class="h-3.5 w-3.5 shrink-0 muted" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                class="btn min-h-[40px]"
+                :aria-expanded="wechatConfigOpen"
+                aria-controls="wechat-config-panel"
+                @click="toggleWechatConfig"
+              >
+                <SlidersHorizontal class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{{ wechatConfigOpen ? '收起配置' : '编辑配置' }}</span>
               </button>
             </div>
-          </form>
+          </div>
+
+          <!-- 5 项能力位徽标栏 -->
+          <div class="space-y-1.5">
+            <div class="text-[11.5px] muted">原生只读采集能力状态</div>
+            <ul class="flex flex-wrap items-center gap-2" role="list">
+              <li v-for="cap in wechatCapabilityItems" :key="cap.key">
+                <span
+                  :class="
+                    cap.active
+                      ? 'badge badge-ok inline-flex items-center gap-1'
+                      : 'badge inline-flex items-center gap-1'
+                  "
+                >
+                  <Check v-if="cap.active" class="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span
+                    v-else
+                    class="inline-block h-1.5 w-1.5 shrink-0 rounded-full opacity-55"
+                    style="background: var(--fg-mute)"
+                    aria-hidden="true"
+                  />
+                  <span>{{ cap.label }}</span>
+                  <span class="sr-only">{{ cap.active ? '：已就绪' : '：未就绪' }}</span>
+                </span>
+              </li>
+            </ul>
+          </div>
+
+          <!-- 隐私与只读安全声明 -->
+          <div
+            class="flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px] leading-5"
+            style="border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok)"
+          >
+            <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              仅只读本地进程内存与加密数据库 WAL 增量，不注入、不修改微信、不发送消息；解密密钥仅驻留内存，绝不写明文盘。过滤与判定规则请在
+              <RouterLink to="/admin/settings" class="underline underline-offset-2">管理端</RouterLink>
+              统一配置。
+            </span>
+          </div>
+
+          <!-- 4 格实时队列与解密指标 -->
+          <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3 py-2">
+              <dt class="text-[11px] muted">已解密库数</dt>
+              <dd class="mt-0.5 text-base font-semibold tabular-nums">
+                {{ wechatStatus.decrypted_dbs }}
+              </dd>
+            </div>
+            <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3 py-2">
+              <dt class="text-[11px] muted">队列待发</dt>
+              <dd class="mt-0.5 text-base font-semibold tabular-nums">
+                {{ wechatStatus.pending }}
+              </dd>
+            </div>
+            <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3 py-2">
+              <dt class="text-[11px] muted">已转发</dt>
+              <dd class="mt-0.5 text-base font-semibold tabular-nums" style="color: var(--ok)">
+                {{ wechatStatus.forwarded }}
+              </dd>
+            </div>
+            <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3 py-2">
+              <dt class="text-[11px] muted">死信队列</dt>
+              <dd class="mt-0.5 text-base font-semibold tabular-nums" style="color: var(--danger)">
+                {{ wechatStatus.dead }}
+              </dd>
+            </div>
+          </dl>
+
+          <!-- 检测到的账号、数据目录与心跳 -->
+          <div class="grid gap-2 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-2.5 text-[12px] sm:grid-cols-2">
+            <div class="min-w-0">
+              <span class="muted">检测账号：</span>
+              <span class="font-mono dim">{{ wechatStatus.account || '尚未识别' }}</span>
+            </div>
+            <div class="min-w-0 truncate">
+              <span class="muted">数据目录：</span>
+              <span class="font-mono dim">{{ formatDataDir(wechatStatus.data_dir) }}</span>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11.5px] muted">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span>
+                最近心跳：{{
+                  wechatStatus.last_heartbeat_at ? fmtTime(wechatStatus.last_heartbeat_at) : '尚未上报'
+                }}
+              </span>
+              <span v-if="wechatStatus.last_checked_at">
+                最近检测：{{ fmtTime(wechatStatus.last_checked_at) }}
+              </span>
+            </div>
+            <span v-if="wechatStatus.failed > 0" style="color: var(--warn)">
+              累计失败：{{ wechatStatus.failed }}
+            </span>
+          </div>
 
           <p
-            v-if="status.wechat.last_error"
+            v-if="wechatStatus.last_error"
+            role="alert"
             class="rounded-xl border px-3 py-2 text-[12px]"
-            style="color: var(--warn); border-color: var(--warn-line); background: var(--warn-bg)"
+            style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
           >
-            检测结果：{{ status.wechat.last_error }}
+            最近错误：{{ wechatStatus.last_error }}
           </p>
 
+          <!-- 手动密钥降级面板（可折叠原生 disclosure） -->
+          <details class="group rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-2.5">
+            <summary class="flex cursor-pointer list-none items-center justify-between gap-2 text-[12.5px] font-medium dim select-none [&::-webkit-details-marker]:hidden">
+              <span class="inline-flex items-center gap-2">
+                <KeyRound class="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                <span>手动密钥降级验真（仅驻留内存，绝不落盘）</span>
+              </span>
+              <ChevronDown class="h-4 w-4 shrink-0 muted transition-transform duration-150 group-open:rotate-180" aria-hidden="true" />
+            </summary>
+
+            <form class="mt-3 space-y-2.5 border-t border-[var(--line)] pt-3" novalidate @submit.prevent="onApplyManualKey">
+              <p
+                v-if="manualKeyErr"
+                role="alert"
+                class="rounded-lg border px-3 py-2 text-[12px]"
+                style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
+              >
+                {{ manualKeyErr }}
+              </p>
+              <div class="space-y-1">
+                <label for="wechat-manual-key" class="block text-[12px] font-medium dim">
+                  数据库解密密钥（支持 64 位 / 96 位 hex、<code>x'...'</code> 或 JSON 密钥映射）
+                </label>
+                <div class="flex flex-col gap-2 sm:flex-row">
+                  <div class="flex flex-1 gap-2">
+                    <input
+                      id="wechat-manual-key"
+                      v-model="manualKeyInput"
+                      name="manual_key"
+                      :type="showManualKey ? 'text' : 'password'"
+                      class="field min-h-[44px] flex-1 font-mono text-[13px]"
+                      placeholder="粘贴密钥后点击验真，提交后立即清空输入框"
+                      autocomplete="off"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      aria-describedby="wechat-manual-key-help"
+                      :aria-invalid="manualKeyErr ? 'true' : undefined"
+                      @input="manualKeyErr = ''"
+                    />
+                    <button
+                      type="button"
+                      class="btn min-h-[44px] shrink-0"
+                      :aria-pressed="showManualKey ? 'true' : 'false'"
+                      :aria-label="showManualKey ? '隐藏手动密钥' : '显示手动密钥'"
+                      @click="showManualKey = !showManualKey"
+                    >
+                      <EyeOff v-if="showManualKey" class="h-4 w-4" aria-hidden="true" />
+                      <Eye v-else class="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    class="btn btn-primary min-h-[44px] shrink-0"
+                    :disabled="wxScanBusy"
+                  >
+                    <ScanSearch class="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{{ wxScanBusy ? '验真中…' : '应用并验真密钥' }}</span>
+                  </button>
+                </div>
+                <p id="wechat-manual-key-help" class="text-[11.5px] leading-5 muted">
+                  自动内存扫描受系统权限或版本差异限制时，可临时粘贴密钥进行只读验真。点击提交后输入内容会立刻清空且仅存在于内存会话中，不会写入配置文件。
+                </p>
+              </div>
+            </form>
+          </details>
+
+          <!-- 微信采集配置表单 -->
           <div
-            class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-2.5 text-[12px] leading-5 muted"
+            v-if="wechatConfigOpen"
+            id="wechat-config-panel"
+            class="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-4"
           >
-            下一版（v0.2.3）将接入本机微信 4.2.x 原生只读增量采集。
+            <div class="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
+              <div>
+                <h3
+                  id="wechat-config-title"
+                  ref="wechatConfigHeadingRef"
+                  tabindex="-1"
+                  class="text-[14px] font-semibold outline-none"
+                >
+                  编辑微信采集配置
+                </h3>
+                <p class="mt-0.5 text-[11.5px] muted">
+                  本页控制本机微信采集启停、游标回填与接入凭据；消息过滤与通知判定归属管理端。
+                </p>
+              </div>
+              <button
+                type="button"
+                class="btn min-h-[38px] shrink-0"
+                :disabled="savingWechat"
+                @click="closeWechatConfig"
+              >
+                <X class="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>取消</span>
+              </button>
+            </div>
+
+            <p
+              v-if="wechatFormErr"
+              role="alert"
+              class="rounded-xl border px-3.5 py-2.5 text-[12.5px]"
+              style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
+            >
+              {{ wechatFormErr }}
+            </p>
+
+            <form
+              class="space-y-4"
+              aria-labelledby="wechat-config-title"
+              novalidate
+              @submit.prevent="onSaveWechat"
+            >
+              <!-- 采集模式二选一 -->
+              <fieldset class="space-y-2">
+                <legend class="text-[12px] font-medium dim">采集模式</legend>
+                <div class="grid gap-2.5 sm:grid-cols-2">
+                  <label class="policy-option">
+                    <input
+                      v-model="wechatForm.mode"
+                      type="radio"
+                      name="wechat-mode"
+                      value="native"
+                      class="sr-only"
+                      @change="wechatFormErr = ''"
+                    />
+                    <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                      <span>原生只读增量（推荐，支持微信 4.2.x）</span>
+                      <Check
+                        v-if="wechatForm.mode === 'native'"
+                        class="h-4 w-4 shrink-0"
+                        style="color: var(--accent)"
+                        aria-hidden="true"
+                      />
+                    </span>
+                    <span class="text-[11.5px] leading-4 muted">
+                      只读本地内存密钥与 SQLCipher WAL 增量，不注入、不修改微信客户端
+                    </span>
+                  </label>
+
+                  <label class="policy-option">
+                    <input
+                      v-model="wechatForm.mode"
+                      type="radio"
+                      name="wechat-mode"
+                      value="wx-bridge"
+                      class="sr-only"
+                      @change="wechatFormErr = ''"
+                    />
+                    <span class="flex items-center justify-between gap-2 text-[13px] font-medium">
+                      <span>外部 wx-bridge 桥接</span>
+                      <Check
+                        v-if="wechatForm.mode === 'wx-bridge'"
+                        class="h-4 w-4 shrink-0"
+                        style="color: var(--accent)"
+                        aria-hidden="true"
+                      />
+                    </span>
+                    <span class="text-[11.5px] leading-4 muted">
+                      兼容用户自行部署的外部本地 wx-bridge HTTP 桥接服务
+                    </span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <!-- 4 项全开关控制 -->
+              <div class="grid gap-2.5 sm:grid-cols-2">
+                <label class="switch-row">
+                  <span class="min-w-0">
+                    <span class="block text-[13px] font-medium">启用微信采集</span>
+                    <span class="block text-[11.5px] muted">默认关闭，需由用户显式开启</span>
+                  </span>
+                  <input
+                    v-model="wechatForm.enabled"
+                    name="wechat_enabled"
+                    type="checkbox"
+                    role="switch"
+                    :aria-checked="wechatForm.enabled ? 'true' : 'false'"
+                    class="fh-switch mt-0.5"
+                  />
+                </label>
+
+                <label class="switch-row">
+                  <span class="min-w-0">
+                    <span class="block text-[13px] font-medium">随桌面端自动启动</span>
+                    <span class="block text-[11.5px] muted">打开 FlashHub 桌面客户端时自动拉起采集</span>
+                  </span>
+                  <input
+                    v-model="wechatForm.auto_start"
+                    name="wechat_auto_start"
+                    type="checkbox"
+                    role="switch"
+                    :aria-checked="wechatForm.auto_start ? 'true' : 'false'"
+                    class="fh-switch mt-0.5"
+                  />
+                </label>
+
+                <label class="switch-row">
+                  <span class="min-w-0">
+                    <span class="block text-[13px] font-medium">采集群聊消息</span>
+                    <span class="block text-[11.5px] muted">捕获本地群聊新增文本与通知消息</span>
+                  </span>
+                  <input
+                    v-model="wechatForm.include_groups"
+                    name="wechat_include_groups"
+                    type="checkbox"
+                    role="switch"
+                    :aria-checked="wechatForm.include_groups ? 'true' : 'false'"
+                    class="fh-switch mt-0.5"
+                  />
+                </label>
+
+                <label class="switch-row">
+                  <span class="min-w-0">
+                    <span class="block text-[13px] font-medium">采集私聊消息</span>
+                    <span class="block text-[11.5px] muted">捕获本地私聊会话新增消息</span>
+                  </span>
+                  <input
+                    v-model="wechatForm.include_private"
+                    name="wechat_include_private"
+                    type="checkbox"
+                    role="switch"
+                    :aria-checked="wechatForm.include_private ? 'true' : 'false'"
+                    class="fh-switch mt-0.5"
+                  />
+                </label>
+              </div>
+
+              <!-- 参数区：回填窗口 + 采集令牌 -->
+              <div class="grid gap-3 sm:grid-cols-2">
+                <div class="space-y-1">
+                  <label for="wechat-backfill-hours" class="block text-[12px] font-medium dim">
+                    首次回填窗口（小时，0–168）
+                  </label>
+                  <input
+                    id="wechat-backfill-hours"
+                    v-model="wechatBackfillInput"
+                    name="backfill_hours"
+                    type="text"
+                    inputmode="numeric"
+                    class="field min-h-[44px] font-mono text-[13px]"
+                    placeholder="24"
+                    :aria-describedby="
+                      wechatBackfillError
+                        ? 'wechat-backfill-err wechat-backfill-help'
+                        : 'wechat-backfill-help'
+                    "
+                    :aria-invalid="wechatBackfillError ? 'true' : undefined"
+                    @input="wechatFormErr = ''"
+                  />
+                  <p
+                    v-if="wechatBackfillError"
+                    id="wechat-backfill-err"
+                    role="alert"
+                    class="text-[11.5px]"
+                    style="color: var(--danger)"
+                  >
+                    {{ wechatBackfillError }}
+                  </p>
+                  <p id="wechat-backfill-help" class="text-[11.5px] leading-4 muted">
+                    仅用于首次启动初始化游标，避免一次性导入海量历史记录（默认 24 小时，填 0 表示仅从启动时刻起采集）。
+                  </p>
+                </div>
+
+                <div class="space-y-1.5">
+                  <label for="wechat-collector-token" class="block text-[12px] font-medium dim">
+                    采集令牌（collector_token，选填）
+                    <span
+                      v-if="wechatForm.has_collector_token && !wechatForm.clear_collector_token"
+                      class="badge badge-ok ml-1"
+                    >
+                      已配置 {{ wechatForm.collector_token_masked || '****' }}
+                    </span>
+                  </label>
+                  <div class="flex gap-2">
+                    <input
+                      id="wechat-collector-token"
+                      v-model="wechatForm.collector_token"
+                      name="wechat_collector_token"
+                      :type="wechatShowCollectorToken ? 'text' : 'password'"
+                      :disabled="wechatForm.clear_collector_token"
+                      class="field min-h-[44px] flex-1 font-mono text-[13px] disabled:opacity-50"
+                      :placeholder="
+                        wechatForm.has_collector_token
+                          ? '留空保留已保存令牌'
+                          : '留空将自动复用首条 OneBot 实例令牌'
+                      "
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                    />
+                    <button
+                      type="button"
+                      class="btn min-h-[44px] shrink-0"
+                      :aria-pressed="wechatShowCollectorToken ? 'true' : 'false'"
+                      :aria-label="wechatShowCollectorToken ? '隐藏微信采集令牌' : '显示微信采集令牌'"
+                      @click="wechatShowCollectorToken = !wechatShowCollectorToken"
+                    >
+                      <EyeOff v-if="wechatShowCollectorToken" class="h-4 w-4" aria-hidden="true" />
+                      <Eye v-else class="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <label
+                    v-if="wechatForm.has_collector_token"
+                    class="inline-flex min-h-[32px] cursor-pointer items-center gap-2 text-[12px] muted"
+                  >
+                    <input
+                      v-model="wechatForm.clear_collector_token"
+                      type="checkbox"
+                      class="h-4 w-4 accent-[var(--danger)]"
+                    />
+                    <span>清除单独令牌（改回复用首条 OneBot 令牌）</span>
+                  </label>
+                  <p v-else class="text-[11.5px] leading-4 muted">
+                    留空时自动复用首条 OneBot 采集令牌；也可在此单独指定。
+                  </p>
+                </div>
+              </div>
+
+              <!-- wx-bridge 地址（仅桥接模式显示） -->
+              <div v-if="wechatForm.mode === 'wx-bridge'" class="space-y-1">
+                <label for="wechat-bridge-url" class="block text-[12px] font-medium dim">
+                  wx-bridge 服务地址 <span style="color: var(--danger)">*</span>
+                </label>
+                <input
+                  id="wechat-bridge-url"
+                  v-model="wechatForm.bridge_url"
+                  name="bridge_url"
+                  type="url"
+                  required
+                  class="field min-h-[44px] font-mono text-[13px]"
+                  placeholder="http://127.0.0.1:9000"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  @input="wechatFormErr = ''"
+                />
+                <p class="text-[11.5px] muted">
+                  请填写以 <code>http://</code> 或 <code>https://</code> 开头的本机 wx-bridge 地址。
+                </p>
+              </div>
+
+              <!-- 可选高级覆写（折叠） -->
+              <details class="group rounded-xl border border-[var(--line)] px-3.5 py-2.5">
+                <summary class="flex cursor-pointer list-none items-center justify-between gap-2 text-[12px] font-medium dim select-none [&::-webkit-details-marker]:hidden">
+                  <span>高级目录与会话白名单覆写（选填，通常留空自动探测）</span>
+                  <ChevronDown class="h-4 w-4 shrink-0 muted transition-transform duration-150 group-open:rotate-180" aria-hidden="true" />
+                </summary>
+
+                <div class="mt-3 space-y-3 border-t border-[var(--line)] pt-3">
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <div class="space-y-1">
+                      <label for="wechat-data-dir" class="block text-[12px] font-medium dim">
+                        自定义数据根目录（data_dir）
+                      </label>
+                      <input
+                        id="wechat-data-dir"
+                        v-model="wechatForm.data_dir"
+                        name="data_dir"
+                        type="text"
+                        class="field min-h-[44px] font-mono text-[13px]"
+                        placeholder="留空自动探测 xwechat_files 目录"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label for="wechat-account" class="block text-[12px] font-medium dim">
+                        指定账号目录（account）
+                      </label>
+                      <input
+                        id="wechat-account"
+                        v-model="wechatForm.account"
+                        name="account"
+                        type="text"
+                        class="field min-h-[44px] font-mono text-[13px]"
+                        placeholder="留空自动选择活跃账号目录"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="space-y-1">
+                    <label for="wechat-allowed-chats" class="block text-[12px] font-medium dim">
+                      本机会话白名单（allowed_chats，选填）
+                    </label>
+                    <textarea
+                      id="wechat-allowed-chats"
+                      v-model="wechatAllowedChatsText"
+                      name="allowed_chats"
+                      rows="3"
+                      class="field font-mono text-[12.5px] leading-5"
+                      placeholder="每行填写一个 wxid 或群 ID（例如 1234567890@chatroom），留空则由服务端来源审核控制"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                    />
+                    <p class="text-[11.5px] muted">
+                      每行一个 wxid / 群 ID；留空表示不做本机预过滤，统一由服务端来源审核与规则控制。
+                    </p>
+                  </div>
+                </div>
+              </details>
+
+              <div class="flex flex-wrap justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  class="btn min-h-[44px]"
+                  :disabled="savingWechat"
+                  @click="closeWechatConfig"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  class="btn btn-primary min-h-[44px]"
+                  :disabled="savingWechat"
+                >
+                  <Save class="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{{ savingWechat ? '保存中…' : '保存微信配置' }}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- 脱敏运行日志抽屉 -->
+          <div
+            v-if="wechatLogsOpen"
+            id="wechat-logs-panel"
+            class="border-t border-[var(--line)] pt-3"
+          >
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <span id="wechat-logs-title" class="text-[12px] font-medium dim">
+                微信采集运行日志（最近 80 条 · 已脱敏）
+              </span>
+              <button
+                type="button"
+                class="btn min-h-[36px] shrink-0"
+                :disabled="wechatLogsLoading"
+                @click="refreshWechatLogs"
+              >
+                <RefreshCw
+                  class="h-3.5 w-3.5 shrink-0"
+                  :class="{ 'animate-spin': wechatLogsLoading }"
+                  aria-hidden="true"
+                />
+                <span>刷新日志</span>
+              </button>
+            </div>
+            <pre
+              v-if="wechatLogs.length"
+              role="region"
+              aria-labelledby="wechat-logs-title"
+              tabindex="0"
+              class="max-h-64 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3 font-mono text-[11.5px] leading-5 whitespace-pre-wrap break-all dim"
+            ><code>{{ wechatLogs.join('\n') }}</code></pre>
+            <p
+              v-else
+              class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-4 py-5 text-center text-[12px] muted"
+            >
+              {{ wechatLogsLoading ? '正在读取微信采集日志…' : '暂无微信采集运行日志' }}
+            </p>
           </div>
         </section>
       </template>

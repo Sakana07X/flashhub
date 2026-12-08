@@ -31,6 +31,70 @@ export interface WechatUserConfig {
   bridge_url: string
 }
 
+export type WechatCollectorMode = 'native' | 'wx-bridge'
+
+export interface WechatPublicConfig {
+  mode: WechatCollectorMode
+  enabled: boolean
+  auto_start: boolean
+  data_dir: string
+  account: string
+  backfill_hours: number
+  include_groups: boolean
+  include_private: boolean
+  allowed_chats: string[]
+  has_collector_token: boolean
+  collector_token_masked: string
+  bridge_url: string
+}
+
+export interface WechatConfigInput {
+  mode: WechatCollectorMode
+  enabled: boolean
+  auto_start: boolean
+  data_dir: string
+  account: string
+  backfill_hours: number
+  include_groups: boolean
+  include_private: boolean
+  allowed_chats: string[]
+  collector_token?: string
+  clear_collector_token?: boolean
+  bridge_url: string
+}
+
+export interface WechatCapabilitiesStatus {
+  key_found: boolean
+  schema_ok: boolean
+  realtime: boolean
+  history: boolean
+  media: boolean
+}
+
+export interface WechatCollectorStatus {
+  enabled: boolean
+  auto_start: boolean
+  running: boolean
+  configured: boolean
+  mode: WechatCollectorMode
+  bridge_url: string
+  reachable: boolean
+  wechat_running: boolean
+  wechat_version: string | null
+  data_dir: string | null
+  account: string | null
+  key_source: 'none' | 'memory' | 'pe_static' | 'manual' | string
+  capabilities: WechatCapabilitiesStatus
+  decrypted_dbs: number
+  pending: number
+  dead: number
+  forwarded: number
+  failed: number
+  last_heartbeat_at: number | null
+  last_checked_at: number | null
+  last_error: string | null
+}
+
 export type OneBotMode = 'receive_only' | 'bidirectional' | 'send_only'
 export type OneBotTransport = 'reverse_ws' | 'forward_ws'
 
@@ -98,7 +162,7 @@ export interface DesktopPublicConfig {
   server: string | null
   relay: RelayPublicConfig
   onebot_instances?: OneBotInstancePublicConfig[]
-  wechat: WechatUserConfig
+  wechat: WechatPublicConfig
   update?: UpdatePolicyConfig
 }
 
@@ -152,14 +216,7 @@ export interface DesktopCollectorsStatus {
     last_error: string | null
   }
   onebot_instances?: OneBotInstanceStatus[]
-  wechat: {
-    enabled: boolean
-    bridge_url: string
-    reachable: boolean
-    mode: 'wx-bridge' | 'native-planned'
-    last_checked_at: number | null
-    last_error: string | null
-  }
+  wechat: WechatCollectorStatus
 }
 
 type TauriInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>
@@ -373,4 +430,34 @@ export async function getOneBotLogs(id: string): Promise<string[]> {
   const invoke = getInvoke()
   if (!invoke) return []
   return invoke<string[]>('get_onebot_logs', { id })
+}
+
+export async function saveWechatConfig(config: WechatConfigInput): Promise<DesktopPublicConfig> {
+  const invoke = requireInvoke()
+  return invoke<DesktopPublicConfig>('save_wechat_config', { config })
+}
+
+export async function startWechatCollector(): Promise<DesktopCollectorsStatus> {
+  const invoke = requireInvoke()
+  return invoke<DesktopCollectorsStatus>('start_wechat_collector')
+}
+
+export async function stopWechatCollector(): Promise<DesktopCollectorsStatus> {
+  const invoke = requireInvoke()
+  return invoke<DesktopCollectorsStatus>('stop_wechat_collector')
+}
+
+export async function rescanWechatKeys(
+  manualKey?: string | null,
+): Promise<DesktopCollectorsStatus> {
+  const invoke = requireInvoke()
+  return invoke<DesktopCollectorsStatus>('rescan_wechat_keys', {
+    payload: { manual_key: manualKey ?? null },
+  })
+}
+
+export async function getWechatLogs(): Promise<string[]> {
+  const invoke = getInvoke()
+  if (!invoke) return []
+  return invoke<string[]>('get_wechat_logs')
 }
