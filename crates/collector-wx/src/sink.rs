@@ -47,7 +47,7 @@ pub fn build_ingest_payload(account: &str, shard: &str, msg: &DecodedWxMessage) 
     (key, payload)
 }
 
-/// 对日志和错误文本严格脱敏：遮罩 `x'<hex>'`、任意 >=32 位十六进制密钥/盐值与 `collector_token`。
+/// 对日志和错误文本严格脱敏：遮罩 `x'<hex>'`、任意 >=32 位十六进制密钥/盐值、`collector_token` 与 `bearer_token`。
 pub fn sanitize_wx_log(raw: &str) -> String {
     let mut text = raw.to_string();
     if let Ok(re_x) = Regex::new(r"(?i)x'[0-9a-f]{16,}'") {
@@ -56,10 +56,29 @@ pub fn sanitize_wx_log(raw: &str) -> String {
     if let Ok(re_hex) = Regex::new(r"(?i)\b[0-9a-f]{32,}\b") {
         text = re_hex.replace_all(&text, "[REDACTED_HEX]").into_owned();
     }
-    if let Ok(re_tok) = Regex::new(r"(?i)(collector_token|x-collector-token)\s*[:=]\s*[^\s,;]+") {
+    if let Ok(re_tok) =
+        Regex::new(r"(?i)(collector_token|x-collector-token|bearer_token)\s*[:=]\s*[^\s,;]+")
+    {
         text = re_tok.replace_all(&text, "$1=***").into_owned();
     }
+    if let Ok(re_bearer) = Regex::new(r"(?i)bearer\s+[^\s,;]+") {
+        text = re_bearer.replace_all(&text, "Bearer ***").into_owned();
+    }
     text
+}
+
+fn apply_wx_auth(
+    req: reqwest::RequestBuilder,
+    collector_token: &str,
+    bearer_token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if !collector_token.trim().is_empty() {
+        req.header("x-collector-token", collector_token.trim())
+    } else if let Some(bt) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req.header(reqwest::header::AUTHORIZATION, format!("Bearer {bt}"))
+    } else {
+        req
+    }
 }
 
 /// 采集器运行时遥测与脱敏日志环形缓冲。
@@ -161,13 +180,15 @@ pub async fn post_ingest(
     client: &reqwest::Client,
     server: &str,
     collector_token: &str,
+    bearer_token: Option<&str>,
     payload: &str,
 ) -> anyhow::Result<()> {
     let url = format!("{}/api/ingest", server.trim_end_matches('/'));
-    let mut req = client.post(&url).header("content-type", "application/json");
-    if !collector_token.trim().is_empty() {
-        req = req.header("x-collector-token", collector_token.trim());
-    }
+    let req = apply_wx_auth(
+        client.post(&url).header("content-type", "application/json"),
+        collector_token,
+        bearer_token,
+    );
     let resp = req.body(payload.to_string()).send().await?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
@@ -186,6 +207,7 @@ pub async fn forward_once(
     client: &reqwest::Client,
     server: &str,
     collector_token: &str,
+    bearer_token: Option<&str>,
     telemetry: &WxTelemetry,
     batch_limit: i64,
 ) -> anyhow::Result<usize> {
@@ -194,7 +216,15 @@ pub async fn forward_once(
     let rows = outbox::due(outbox_pool, now, batch_limit).await?;
     let mut sent = 0usize;
     for row in rows {
-        match post_ingest(client, server, collector_token, &row.payload_json).await {
+        match post_ingest(
+            client,
+            server,
+            collector_token,
+            bearer_token,
+            &row.payload_json,
+        )
+        .await
+        {
             Ok(()) => {
                 outbox::mark_sent(outbox_pool, &[row.id]).await?;
                 telemetry.forwarded.fetch_add(1, Ordering::Relaxed);
@@ -224,6 +254,7 @@ pub async fn send_heartbeat_once(
     client: &reqwest::Client,
     server: &str,
     collector_token: &str,
+    bearer_token: Option<&str>,
     telemetry: &WxTelemetry,
 ) -> anyhow::Result<()> {
     let s = outbox::stats(outbox_pool).await.unwrap_or_default();
@@ -252,9 +283,7 @@ pub async fn send_heartbeat_once(
     });
 
     let url = format!("{}/api/collector/heartbeat", server.trim_end_matches('/'));
-    let resp = client
-        .post(&url)
-        .header("x-collector-token", collector_token.trim())
+    let resp = apply_wx_auth(client.post(&url), collector_token, bearer_token)
         .json(&body)
         .send()
         .await?;
@@ -295,6 +324,7 @@ pub async fn run_forwarder_loop(
             &client,
             &cfg.server,
             &cfg.collector_token,
+            cfg.bearer_token.as_deref(),
             &telemetry,
             20,
         )
@@ -316,7 +346,14 @@ pub async fn run_heartbeat_loop(
     telemetry: Arc<WxTelemetry>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    if cfg.collector_token.trim().is_empty() {
+    if cfg.collector_token.trim().is_empty()
+        && cfg
+            .bearer_token
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
         return;
     }
     let client = reqwest::Client::builder()
@@ -339,6 +376,7 @@ pub async fn run_heartbeat_loop(
             &client,
             &cfg.server,
             &cfg.collector_token,
+            cfg.bearer_token.as_deref(),
             &telemetry,
         )
         .await

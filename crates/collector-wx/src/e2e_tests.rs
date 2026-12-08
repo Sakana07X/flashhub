@@ -405,6 +405,7 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
     let cfg = Arc::new(WxCollectorConfig {
         server: format!("http://{addr}"),
         collector_token: "tok-wx-secret-123".into(),
+        bearer_token: None,
         state_db,
         outbox_db,
         work_dir,
@@ -415,6 +416,7 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
         include_private: false,
         allowed_chats: Vec::new(),
         manual_key: Some(passphrase.into()),
+        initial_media_key: None,
     });
 
     let telemetry = Arc::new(WxTelemetry::default());
@@ -425,6 +427,7 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
         telemetry: telemetry.clone(),
         key_cache: Mutex::new(DerivedDbKeyCache::new()),
         manual_key: Mutex::new(Some(passphrase.into())),
+        media_key: Mutex::new(None),
         last_mtimes: Mutex::new(HashMap::new()),
         contacts_cache: Mutex::new(None),
         key_source: Mutex::new(KeySource::None),
@@ -562,6 +565,7 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
         &client,
         &cfg.server,
         &cfg.collector_token,
+        cfg.bearer_token.as_deref(),
         &telemetry,
         20,
     )
@@ -587,6 +591,7 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
         &client,
         &cfg.server,
         &cfg.collector_token,
+        cfg.bearer_token.as_deref(),
         &telemetry,
         20,
     )
@@ -602,6 +607,7 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
         &client,
         &cfg.server,
         &cfg.collector_token,
+        cfg.bearer_token.as_deref(),
         &telemetry,
     )
     .await
@@ -652,6 +658,7 @@ fn decode_and_log_sanitization_helpers_work() {
     let cfg = WxCollectorConfig {
         server: "https://hub.example.org".into(),
         collector_token: "super-secret-collector-tok".into(),
+        bearer_token: Some("super-secret-bearer-tok".into()),
         state_db: std::path::PathBuf::from("wx-state.sqlite"),
         outbox_db: std::path::PathBuf::from("wx-outbox.sqlite"),
         work_dir: std::path::PathBuf::from("wx-work"),
@@ -662,9 +669,127 @@ fn decode_and_log_sanitization_helpers_work() {
         include_private: false,
         allowed_chats: Vec::new(),
         manual_key: Some("deadbeef-secret-passphrase".into()),
+        initial_media_key: Some([0x42; 16]),
     };
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("super-secret-collector-tok"));
+    assert!(!dbg.contains("super-secret-bearer-tok"));
     assert!(!dbg.contains("deadbeef-secret-passphrase"));
+    assert!(!dbg.contains("424242"));
     assert!(dbg.contains("<redacted>"));
+
+    let bearer_dirty = "Authorization: Bearer jwt-secret-999, bearer_token=btok-888";
+    let bearer_clean = sanitize_wx_log(bearer_dirty);
+    assert!(!bearer_clean.contains("jwt-secret-999"));
+    assert!(!bearer_clean.contains("btok-888"));
+}
+
+#[tokio::test]
+async fn bearer_token_auth_headers_work_for_ingest_and_heartbeat() {
+    type CapturedAuths = Arc<StdMutex<Vec<(String, Option<String>, Option<String>)>>>;
+    let captured: CapturedAuths = Arc::new(StdMutex::new(Vec::new()));
+
+    let app = Router::new()
+        .route(
+            "/api/ingest",
+            post({
+                let cap = captured.clone();
+                move |headers: HeaderMap, Json(_body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        let xtok = headers
+                            .get("x-collector-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        cap.lock().unwrap().push(("ingest".into(), xtok, auth));
+                        (StatusCode::OK, Json(json!({ "ok": true })))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/collector/heartbeat",
+            post({
+                let cap = captured.clone();
+                move |headers: HeaderMap, Json(_body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        let xtok = headers
+                            .get("x-collector-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        cap.lock().unwrap().push(("heartbeat".into(), xtok, auth));
+                        (StatusCode::OK, Json(json!({ "ok": true })))
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let base = std::env::temp_dir().join(format!(
+        "flashhub-wx-bearer-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let outbox_pool = store::open(&base.join("outbox.sqlite")).await.unwrap();
+    outbox::init(&outbox_pool).await.unwrap();
+    let telemetry = WxTelemetry::default();
+    let client = reqwest::Client::new();
+    let server = format!("http://{addr}");
+
+    // 1. 无 collector_token 时走 Authorization: Bearer
+    crate::sink::post_ingest(&client, &server, "", Some("jwt-wx-bearer-1"), "{}")
+        .await
+        .unwrap();
+    send_heartbeat_once(
+        &outbox_pool,
+        &client,
+        &server,
+        "",
+        Some("jwt-wx-bearer-1"),
+        &telemetry,
+    )
+    .await
+    .unwrap();
+
+    // 2. 两者兼有时优先 X-Collector-Token
+    crate::sink::post_ingest(
+        &client,
+        &server,
+        "col-wx-tok-2",
+        Some("jwt-wx-bearer-1"),
+        "{}",
+    )
+    .await
+    .unwrap();
+
+    let rows = captured.lock().unwrap().clone();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].0, "ingest");
+    assert_eq!(rows[0].1, None);
+    assert_eq!(rows[0].2.as_deref(), Some("Bearer jwt-wx-bearer-1"));
+    assert_eq!(rows[1].0, "heartbeat");
+    assert_eq!(rows[1].1, None);
+    assert_eq!(rows[1].2.as_deref(), Some("Bearer jwt-wx-bearer-1"));
+    assert_eq!(rows[2].0, "ingest");
+    assert_eq!(rows[2].1.as_deref(), Some("col-wx-tok-2"));
+    assert_eq!(rows[2].2, None);
+
+    srv_task.abort();
+    outbox_pool.close().await;
+    let _ = std::fs::remove_dir_all(&base);
 }

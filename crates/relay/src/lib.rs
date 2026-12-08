@@ -115,7 +115,7 @@ impl RelayTransport {
 }
 
 /// 运行配置，来自 TOML 或桌面端组装。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConfig {
     /// 监听地址，默认只绑本机。
     pub listen: String,
@@ -125,6 +125,8 @@ pub struct RelayConfig {
     pub server: String,
     /// 采集令牌（服务端 x-collector-token）。
     pub token: Option<String>,
+    /// 用户会话令牌（未配独立采集令牌时用于 Authorization: Bearer）。
+    pub bearer_token: Option<String>,
     /// 实例 / 账号路径标识（例如 small / big 或自定义实例 ID）。
     pub account: String,
     /// 单批最多转发条数。
@@ -133,7 +135,7 @@ pub struct RelayConfig {
     pub poll_secs: u64,
     /// 上游服务端的 OneBot 反向 WS 地址；未填时在可发送模式下自动按 `server` 推导。
     pub upstream: Option<String>,
-    /// 可选采集器心跳名；非空且 `token` 非空时每 30 秒向服务端汇报心跳。
+    /// 可选采集器心跳名；非空且具备有效鉴权令牌时每 30 秒向服务端汇报心跳。
     pub heartbeat_name: Option<String>,
     /// 工作模式：`receive_only` / `bidirectional` / `send_only`。
     pub mode: RelayMode,
@@ -149,6 +151,36 @@ pub struct RelayConfig {
     pub bot_enabled: bool,
 }
 
+fn redact_opt(opt: &Option<String>) -> Option<&'static str> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|_| "<redacted>")
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("listen", &self.listen)
+            .field("db", &self.db)
+            .field("server", &self.server)
+            .field("token", &redact_opt(&self.token))
+            .field("bearer_token", &redact_opt(&self.bearer_token))
+            .field("account", &self.account)
+            .field("batch", &self.batch)
+            .field("poll_secs", &self.poll_secs)
+            .field("upstream", &self.upstream)
+            .field("heartbeat_name", &self.heartbeat_name)
+            .field("mode", &self.mode)
+            .field("transport", &self.transport)
+            .field("forward_url", &self.forward_url)
+            .field("access_token", &redact_opt(&self.access_token))
+            .field("use_for_push", &self.use_for_push)
+            .field("bot_enabled", &self.bot_enabled)
+            .finish()
+    }
+}
+
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
@@ -156,6 +188,7 @@ impl Default for RelayConfig {
             db: PathBuf::from("relay.sqlite"),
             server: String::new(),
             token: None,
+            bearer_token: None,
             account: default_account(),
             batch: default_batch(),
             poll_secs: default_poll(),
@@ -179,6 +212,8 @@ struct RawRelayConfig {
     server: String,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    bearer_token: Option<String>,
     #[serde(default = "default_account")]
     account: String,
     #[serde(default = "default_batch")]
@@ -233,6 +268,7 @@ impl<'de> Deserialize<'de> for RelayConfig {
             db: raw.db,
             server: raw.server,
             token: raw.token,
+            bearer_token: raw.bearer_token,
             account: raw.account,
             batch: raw.batch,
             poll_secs: raw.poll_secs,
@@ -301,6 +337,7 @@ impl RelayConfig {
         self.server = self.server.trim().to_string();
         self.account = self.account.trim().to_string();
         self.token = clean_opt(&self.token);
+        self.bearer_token = clean_opt(&self.bearer_token);
         self.upstream = clean_opt(&self.upstream);
         self.heartbeat_name = clean_opt(&self.heartbeat_name);
         self.forward_url = clean_opt(&self.forward_url);
@@ -309,6 +346,26 @@ impl RelayConfig {
             self.use_for_push = false;
             self.bot_enabled = false;
         }
+    }
+
+    fn outbound_auth(&self) -> Option<OutboundAuth<'_>> {
+        if let Some(tok) = self
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(OutboundAuth::CollectorToken(tok));
+        }
+        if let Some(tok) = self
+            .bearer_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(OutboundAuth::BearerToken(tok));
+        }
+        None
     }
 
     /// 校验配置合法性。
@@ -419,31 +476,52 @@ impl RuntimeTelemetry {
     }
 }
 
-/// 脱敏日志与 URL 中的 `access_token=...` 查询参数。
-pub fn sanitize_log_text(input: &str) -> String {
-    const NEEDLE: &str = "access_token=";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboundAuth<'a> {
+    CollectorToken(&'a str),
+    BearerToken(&'a str),
+}
+
+fn redact_needle(input: &str, needle: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    if !lower.contains(NEEDLE) {
+    if !lower.contains(needle) {
         return input.to_string();
     }
 
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
-    while let Some(rel) = lower[cursor..].find(NEEDLE) {
+    while let Some(rel) = lower[cursor..].find(needle) {
         let start = cursor + rel;
-        let val_start = start + NEEDLE.len();
+        let val_start = start + needle.len();
         out.push_str(&input[cursor..val_start]);
         out.push_str("***");
 
         let rest = &input[val_start..];
         let val_len = rest
             .find(|c: char| {
-                c == '&' || c == '#' || c.is_whitespace() || matches!(c, '"' | '\'' | ')')
+                c == '&'
+                    || c == '#'
+                    || c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ')' | ',' | ';')
             })
             .unwrap_or(rest.len());
         cursor = val_start + val_len;
     }
     out.push_str(&input[cursor..]);
+    out
+}
+
+/// 脱敏日志与 URL 中的 `access_token=`、`bearer_token=`、`collector_token=` 与 `Bearer ...`。
+pub fn sanitize_log_text(input: &str) -> String {
+    let mut out = input.to_string();
+    for needle in [
+        "access_token=",
+        "bearer_token=",
+        "collector_token=",
+        "bearer ",
+    ] {
+        out = redact_needle(&out, needle);
+    }
     out
 }
 
@@ -513,10 +591,14 @@ pub async fn post_one(
 ) -> anyhow::Result<PostOutcome> {
     let url = format!("{}/api/ingest", cfg.server.trim_end_matches('/'));
     let mut req = client.post(&url).header("content-type", "application/json");
-    if let Some(t) = cfg.token.as_deref()
-        && !t.trim().is_empty()
-    {
-        req = req.header("x-collector-token", t);
+    match cfg.outbound_auth() {
+        Some(OutboundAuth::CollectorToken(t)) => {
+            req = req.header("x-collector-token", t);
+        }
+        Some(OutboundAuth::BearerToken(t)) => {
+            req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        None => {}
     }
     let resp = req.body(payload.to_string()).send().await?;
     let status = resp.status();
@@ -905,15 +987,12 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
         drop(up_rx);
     }
 
-    if let (Some(name), Some(token)) = (
+    if let (Some(name), Some(_)) = (
         cfg.heartbeat_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty()),
-        cfg.token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        cfg.outbound_auth(),
     ) {
         tasks.push(tokio::spawn(run_heartbeat(HeartbeatContext {
             pool: pool.clone(),
@@ -922,7 +1001,6 @@ pub async fn start_relay(mut cfg: RelayConfig) -> anyhow::Result<RelayHandle> {
             self_id: self_id.clone(),
             bound_addr,
             name: name.to_string(),
-            token: token.to_string(),
             telemetry: telemetry.clone(),
             shutdown_rx: shutdown_rx.clone(),
         })));
@@ -1023,7 +1101,6 @@ struct HeartbeatContext {
     self_id: Arc<AtomicI64>,
     bound_addr: Option<SocketAddr>,
     name: String,
-    token: String,
     telemetry: Arc<RuntimeTelemetry>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -1036,7 +1113,6 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
         self_id,
         bound_addr,
         name,
-        token,
         telemetry,
         mut shutdown_rx,
     } = ctx;
@@ -1089,13 +1165,18 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
             }
         });
 
-        match client
-            .post(&url)
-            .header("x-collector-token", &token)
-            .json(&body)
-            .send()
-            .await
-        {
+        let mut req = client.post(&url).json(&body);
+        match cfg.outbound_auth() {
+            Some(OutboundAuth::CollectorToken(tok)) => {
+                req = req.header("x-collector-token", tok);
+            }
+            Some(OutboundAuth::BearerToken(tok)) => {
+                req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            None => {}
+        }
+
+        match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 telemetry.set_heartbeat_at(now_ms());
                 telemetry.clear_error();
@@ -1536,15 +1617,18 @@ fn build_upstream_request(url: &str, cfg: &RelayConfig) -> anyhow::Result<HttpRe
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("构造上游 WS 请求失败: {e}"))?;
     let headers = req.headers_mut();
-    if let Some(tok) = cfg
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let val = HeaderValue::from_str(tok)
-            .map_err(|e| anyhow::anyhow!("collector token 包含非法字符: {e}"))?;
-        headers.insert(HeaderName::from_static("x-collector-token"), val);
+    match cfg.outbound_auth() {
+        Some(OutboundAuth::CollectorToken(tok)) => {
+            let val = HeaderValue::from_str(tok)
+                .map_err(|e| anyhow::anyhow!("collector token 包含非法字符: {e}"))?;
+            headers.insert(HeaderName::from_static("x-collector-token"), val);
+        }
+        Some(OutboundAuth::BearerToken(tok)) => {
+            let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+                .map_err(|e| anyhow::anyhow!("bearer token 包含非法字符: {e}"))?;
+            headers.insert(axum::http::header::AUTHORIZATION, val);
+        }
+        None => {}
     }
     headers.insert(
         HeaderName::from_static("x-onebot-mode"),
@@ -1740,7 +1824,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_log_text_redacts_access_token_query_param() {
+    fn sanitize_log_text_redacts_tokens_and_debug_redacts_secrets() {
         let raw = "upstream=wss://example.com/onebot/small?access_token=secret123&foo=bar";
         assert_eq!(
             sanitize_log_text(raw),
@@ -1751,6 +1835,131 @@ mod tests {
             sanitize_log_text(tail),
             "wss://example.com/ws?access_token=***"
         );
+        let bearer_dirty = "Authorization: Bearer my-jwt-secret-999, bearer_token=btok-abc";
+        let bearer_clean = sanitize_log_text(bearer_dirty);
+        assert!(!bearer_clean.contains("my-jwt-secret-999"));
+        assert!(!bearer_clean.contains("btok-abc"));
+
+        let cfg = RelayConfig {
+            token: Some("col-secret-1".into()),
+            bearer_token: Some("jwt-secret-2".into()),
+            access_token: Some("ob-secret-3".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("col-secret-1"));
+        assert!(!dbg.contains("jwt-secret-2"));
+        assert!(!dbg.contains("ob-secret-3"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn bearer_token_sends_authorization_bearer_when_collector_token_absent() {
+        use axum::routing::post;
+        type ReqLog = Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>>;
+        type UpHdr = Arc<Mutex<Option<(Option<String>, Option<String>)>>>;
+
+        let captured: ReqLog = Arc::new(Mutex::new(Vec::new()));
+        let captured_up: UpHdr = Arc::new(Mutex::new(None));
+
+        #[derive(Clone)]
+        struct AuthState {
+            reqs: ReqLog,
+            up: UpHdr,
+        }
+
+        let st = AuthState {
+            reqs: captured.clone(),
+            up: captured_up.clone(),
+        };
+        let app = Router::new()
+            .route(
+                "/api/ingest",
+                post(|State(st): State<AuthState>, headers: HeaderMap| async move {
+                    let xtok = headers
+                        .get("x-collector-token")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    st.reqs.lock().await.push((xtok, auth, "ingest".into()));
+                    Json(json!({"ok": true}))
+                }),
+            )
+            .route(
+                "/onebot/{account}",
+                get(
+                    |State(st): State<AuthState>, headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                        let xtok = headers
+                            .get("x-collector-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        *st.up.lock().await = Some((xtok, auth));
+                        ws.on_upgrade(|_sock| async {})
+                    },
+                ),
+            )
+            .with_state(st);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let mut cfg = RelayConfig {
+            server: format!("http://{addr}"),
+            token: None,
+            bearer_token: Some("jwt-session-xyz".into()),
+            account: "small".into(),
+            ..Default::default()
+        };
+        post_one(&client, &cfg, "{}").await.unwrap();
+
+        // 有独立 collector_token 时优先 X-Collector-Token
+        cfg.token = Some("col-tok-priority".into());
+        post_one(&client, &cfg, "{}").await.unwrap();
+
+        let reqs = captured.lock().await.clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0, None);
+        assert_eq!(reqs[0].1.as_deref(), Some("Bearer jwt-session-xyz"));
+        assert_eq!(reqs[1].0.as_deref(), Some("col-tok-priority"));
+        assert_eq!(reqs[1].1, None);
+
+        // 上游 WS 连 /onebot/{account} 在无独立 token 时使用 Authorization: Bearer
+        let dir =
+            std::env::temp_dir().join(format!("flashhub-relay-bearer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws_cfg = RelayConfig {
+            listen: "127.0.0.1:0".into(),
+            db: dir.join("relay.sqlite"),
+            server: format!("http://{addr}"),
+            token: None,
+            bearer_token: Some("jwt-session-xyz".into()),
+            account: "small".into(),
+            mode: RelayMode::Bidirectional,
+            ..Default::default()
+        };
+        let handle = start_relay(ws_cfg).await.unwrap();
+        for _ in 0..30 {
+            if captured_up.lock().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let up = captured_up.lock().await.clone().unwrap();
+        assert_eq!(up.0, None);
+        assert_eq!(up.1.as_deref(), Some("Bearer jwt-session-xyz"));
+        handle.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

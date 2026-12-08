@@ -1,6 +1,6 @@
 # 微信 4.x 采集方案（Q4 · 组合方案 v1）
 
-- 状态：C0 DB 链路已验证；第一期（`W-0 ~ W-3`：`crates/collector-wx` 原生只读增量解密与桌面端托管）已实现，C3 图片与 C5 富媒体深度解析待续
+- 状态：C0 DB 链路已验证；第一期（`W-0 ~ W-3`）与二期 C3 图片容器解密 / 按需内存抓 Key、C5 富媒体 XML 深度解析均已实现（`crates/collector-wx`）
 - 目标版本：Windows 微信 4.2.x（验证基线 4.2.1.11）
 - 范围：用户本机只读采集 → 解密 → 增量解码 → 走既有 `POST /api/ingest` 入 FlashHub
 - 非目标：不注入、不修改微信、不打包任何腾讯二进制、不做消息发送
@@ -227,9 +227,17 @@ frame:
 
 - 适配器注册键：`(exe_version, schema_hash)`；`schema_hash` 取 `message_*.db` 的 `PRAGMA table_info(Msg_<md5>)` 归一化后哈希。
 - 列按名称映射，不按位置；缺列给出能力位 `schema_partial`。
-- 正文：`compress_content` 先 zstd 解压，再按 protobuf 解；失败保留原始字节与长度。
-- 类型：1 文本、3 图片、34 语音、43 视频、49 卡片（appmsg 子类型再分）、10000 系统。
-- 引用、合并转发、文件卡片只取稳定字段；解析失败不阻塞入库。
+- 正文：`compress_content` 先 zstd 解压，失败保留原始字节；对 XML 实体与 CDATA 做健壮容错反转义。
+- 类型（`crates/collector-wx/src/decode/mod.rs`，覆盖 `local_type & 0xFFFF_FFFF`）：
+  - `1` 文本（保留群聊 `<wxid>:\n` 剥离）；
+  - `3` 图片（提取可选 `<img md5="..." />` 线索，`[图片]` / `[图片 md5=...]`）；
+  - `34` 语音（`voicelength` 毫秒 → `[语音 Ns]`）；
+  - `43` 视频（`playlength` 秒 → `[视频 Ns]`）；
+  - `47` 动画表情（`[表情]`）；
+  - `48` 位置（`poiname` / `label` → `[位置] <名称>`）；
+  - `49` 复合 `appmsg`：`5` 链接文章（`[链接] <title>` 含摘要与精简 URL）、`6` 文件（`[文件] <title> (<大小>)` 与 `Segment::File`）、`19` 合并转发（`[聊天记录] <title>`）、`33/36` 小程序（`[小程序] <title>`）、`57` 引用回复（`[回复 <displayname>: <截断摘要>] <title>`）、其余（`[卡片] <title>` 或 `[应用消息]`）；
+  - `10000` 系统消息跳过。
+- 解析失败或畸形 XML 不阻塞入库、绝不 panic。
 
 ---
 
@@ -267,8 +275,9 @@ XOR 尾段
 
 ### 8.3 路径与降级
 
+- `crates/collector-wx/src/media/mod.rs` 已落地 `decode_dat_bytes`、`resolve_dat_path`、`find_sample_v2_dats`、`verify_media_key_against_samples` 与按需只读内存捕获 `capture_media_key`。
 - `message_resource.db` 的 `packed_info` 含图片 MD5 → `<md5(account)>/<YYYY-MM>/Img/<file_md5>[_t|_h].dat`。
-- key 未抓到或用户未点开：文本照常入库，媒体字段 `pending`，面板提供「打开图片并抓取密钥」。
+- key 未抓到或用户未点开：文本照常入库，面板提供「捕获图片密钥」（对应 `WxCollectorHandle::capture_media_key` / 桌面 IPC `capture_wechat_media_key`），捕获成功后点亮 `capabilities.media = true`（密钥仅驻留内存，绝不落盘或写日志）。
 - 媒体上传可选；不做图片 OCR。
 
 ---
@@ -276,11 +285,11 @@ XOR 尾段
 ## 9. 与 FlashHub 的集成
 
 - 新增 `crates/collector-wx`（包名 `flash-hub-collector-wx`），内嵌于桌面端采集中心托管，不进入服务端进程。
-- 出站只走既有 `POST /api/ingest`（`platform="wechat"`，见 `docs/api.md`）与 `POST /api/collector/heartbeat`（`name="win-wx-native"`），服务端零改动；服务端按 `platform=wechat` + `scope` + `external_id` 登记来源。
+- 出站只走既有 `POST /api/ingest`（`platform="wechat"`，见 `docs/api.md`）与 `POST /api/collector/heartbeat`（`name="win-wx-native"`），服务端零改动；优先使用独立 `collector_token`（`X-Collector-Token`），留空时可使用内存态会话 `bearer_token`（`Authorization: Bearer`）。
 - 幂等键锁定为 `wx:{account}:{shard}:{local_id}`，本地复用 `flash_hub_core::outbox`（`wx-outbox.sqlite`）与游标库（`wx-state.sqlite`）实现断网补投与断点续传。
-- 能力位：`key_found` / `schema_ok` / `realtime` / `history` / `media`（第一期 `media=false`）。
-- 桌面端负责配置校验、状态展示与「启动/停止/重扫或导入密钥/查看脱敏日志」，密钥仅驻留内存，绝不落盘或写入日志。
-- 配置：工作模式（`native` / `wx-bridge`）、数据根、账号、首次回溯窗口（`0..=168` 小时，默认 `24`）、群聊/私聊开关、白名单会话、独立采集令牌（留空回退首条 OneBot 实例令牌）。
+- 能力位：`key_found` / `schema_ok` / `realtime` / `history` / `media`（捕获 16 字节图片解密密钥后置 `true`）。
+- 桌面端负责配置校验、状态展示与「启动/停止/重扫或导入密钥/捕获图片密钥/查看脱敏日志」，密钥与会话令牌仅驻留内存，绝不落盘或写入日志。
+- 配置：工作模式（`native` / `wx-bridge`）、数据根、账号、首次回溯窗口（`0..=168` 小时，默认 `24`）、群聊/私聊开关、白名单会话、独立采集令牌（与 OneBot 实例彻底解耦，不再跨实例借用令牌）。
 
 ---
 
@@ -305,9 +314,9 @@ XOR 尾段
 | C0 探针 | 1–2 天 | 在 4.2.1.11 验证环境跑通 key → 解密 → 图片；导出脱敏 fixture | 库 HMAC 全过；至少 1 张图解出 magic |
 | C1 Rust 单库增量（第一期已实现） | 1 周 | `key` + `crypto` + `wal`（`crates/collector-wx`） | 合成加密/WAL 增量 patch 端到端通过；重启不重不漏 |
 | C2 schema + ingest（第一期已实现） | 1 周 | 动态 `Msg_<md5>` 适配器、`contact.db` 解析、`ruzstd` 解码、Outbox 批量入库与心跳 | 断网恢复补投无重复，锁定 `wx:{account}:{shard}:{local_id}` |
-| C3 图片 | 3–5 天 | V2 解密 + 常驻抓 key + 面板按钮 | 点开图片后 3 秒内抓到 key |
-| C4 面板与降级（第一期已实现） | 2–3 天 | 能力位、手动密钥导入兜底、桌面端托管与 5 条新 IPC | 手动密钥验真与脱敏日志全通 |
-| C5 解析覆盖 | 3–5 天 | appmsg / 引用 / 文件 / 语音 | 抽样 200 条类型识别 ≥95% |
+| C3 图片（已实现） | 3–5 天 | V2/XOR 解密 + 按需内存抓 key + 桌面 IPC 按钮 | 点开图片后捕获 16B key 并验真多样本 |
+| C4 面板与降级（第一期已实现） | 2–3 天 | 能力位、手动密钥导入兜底、桌面端托管与受控 IPC | 手动密钥验真与脱敏日志全通 |
+| C5 解析覆盖（已实现） | 3–5 天 | 1/3/34/43/47/48/49(5/6/19/33/36/57)/10000 健壮 XML 解析 | 全部类型与畸形 XML 容错单测通过 |
 
 ---
 
@@ -327,7 +336,7 @@ XOR 尾段
 
 - [x] C0（DB 链路）：4.2.1.11 验证环境下取 key、26 库解密、消息解码已验证
 - [x] C1 / C2 / C4 第一期：`crates/collector-wx` 核心增量解密引擎、Schema/联系人解析、断网 Outbox 补投与桌面端托管落地
-- [ ] C0（图片）：V2 容器与映射已确认，图片 key 需在渲染时捕获
+- [x] C3 / C5 二期：`crates/collector-wx/src/media/mod.rs`（V2/XOR `.dat` 解密 + 按需只读抓图片 Key）与 `decode/mod.rs`（富媒体 XML 深度解析）落地
 - [ ] 采集真实环境 WAL 帧样本、V2 图片样本做成脱敏 fixture（当前已内置跨平台合成 SQLCipher 4 + WAL 端到端测试）
 - [ ] 确认 `/api/ingest` 的媒体字段是否需要扩展
 - [x] 补 `THIRD_PARTY_NOTICES.md`

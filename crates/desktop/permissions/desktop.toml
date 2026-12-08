@@ -127,3 +127,23 @@ commands.allow = ["rescan_wechat_keys"]
 identifier = "allow-get-wechat-logs"
 description = "允许读取已脱敏的微信采集器运行日志"
 commands.allow = ["get_wechat_logs"]
+
+[[permission]]
+identifier = "allow-sync-session-token"
+description = "允许同步当前登录用户的内存态会话令牌"
+commands.allow = ["sync_session_token"]
+
+[[permission]]
+identifier = "allow-capture-wechat-media-key"
+description = "允许按需从只读内存捕获微信图片解密密钥"
+commands.allow = ["capture_wechat_media_key"]
+
+[[permission]]
+identifier = "allow-save-notification-config"
+description = "允许保存桌面端系统 Toast 通知开关配置"
+commands.allow = ["save_notification_config"]
+
+[[permission]]
+identifier = "allow-send-desktop-notification"
+description = "允许通过受控命令发送原生系统 Toast 通知"
+commands.allow = ["send_desktop_notification"]

@@ -64,6 +64,19 @@ fn default_update_interval_hours() -> u32 {
     DEFAULT_UPDATE_INTERVAL_HOURS
 }
 
+/// 桌面端系统通知配置（默认启用原生系统 Toast）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationUserConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for NotificationUserConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// 桌面端总配置，全字段带 `#[serde(default)]`，完全兼容旧版 `{"server": "..."}` 与单 `relay` 字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopConfig {
@@ -79,6 +92,8 @@ pub struct DesktopConfig {
     pub wechat: WechatUserConfig,
     #[serde(default)]
     pub update: UpdateUserConfig,
+    #[serde(default)]
+    pub notifications: NotificationUserConfig,
 }
 
 /// 内嵌单实例旧版配置（保留兼容旧版 `desktop.json`）。
@@ -466,6 +481,7 @@ pub struct DesktopPublicConfig {
     pub onebot_instances: Vec<OneBotInstancePublicConfig>,
     pub wechat: WechatPublicConfig,
     pub update: UpdateUserConfig,
+    pub notifications: NotificationUserConfig,
 }
 
 pub fn is_valid_instance_id(id: &str) -> bool {
@@ -753,24 +769,6 @@ impl DesktopConfig {
             .and_then(|raw| normalize_server_url(raw).ok())
     }
 
-    /// 返回微信采集运行时实际使用的 `collector_token`：
-    /// 优先使用 `wechat.collector_token`，留空时自动回退至首条配置了令牌的 OneBot 实例或旧 `relay`。
-    pub fn effective_wechat_collector_token(&self) -> String {
-        let own = self.wechat.collector_token.trim();
-        if !own.is_empty() {
-            return own.to_string();
-        }
-        if let Some(tok) = self
-            .onebot_instances
-            .iter()
-            .map(|inst| inst.collector_token.trim())
-            .find(|s| !s.is_empty())
-        {
-            return tok.to_string();
-        }
-        self.relay.collector_token.trim().to_string()
-    }
-
     /// 转换为不含明文密钥的前端公开视图。
     pub fn to_public(&self) -> DesktopPublicConfig {
         let token = self.relay.collector_token.trim();
@@ -793,6 +791,7 @@ impl DesktopConfig {
                 .collect(),
             wechat: self.wechat.to_public(),
             update: self.effective_update_config(),
+            notifications: self.notifications.clone(),
         }
     }
 }
@@ -1054,6 +1053,7 @@ mod tests {
         assert_eq!(legacy.wechat.bridge_url, "http://127.0.0.1:9000");
         assert_eq!(legacy.update.mode, DEFAULT_UPDATE_MODE);
         assert_eq!(legacy.update.interval_hours, DEFAULT_UPDATE_INTERVAL_HOURS);
+        assert!(legacy.notifications.enabled);
 
         // 旧版包含非默认 relay（big）：自动迁移为 receive_only 且关闭推送与机器人
         std::fs::write(
@@ -1265,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn wechat_config_compat_validation_masking_and_token_fallback() {
+    fn wechat_config_compat_validation_masking_and_decoupling() {
         // 兼容旧版仅包含 enabled + bridge_url 的配置
         let legacy: WechatUserConfig =
             serde_json::from_str(r#"{"enabled":true,"bridge_url":"http://127.0.0.1:9001"}"#)
@@ -1277,11 +1277,12 @@ mod tests {
         assert!(!legacy.include_private);
         assert_eq!(legacy.bridge_url, "http://127.0.0.1:9001");
 
-        // 公开视图必须严格脱敏 collector_token
+        // 公开视图必须严格脱敏 collector_token，且微信不再借用 OneBot 令牌
         let mut cfg = DesktopConfig::default();
         cfg.onebot_instances
             .push(sample_instance("qq1", "127.0.0.1:6198"));
-        assert_eq!(cfg.effective_wechat_collector_token(), "col-secret-123");
+        assert!(cfg.wechat.collector_token.is_empty());
+        assert!(!cfg.to_public().wechat.has_collector_token);
 
         let saved = validate_wechat_input(
             WechatConfigInput {
@@ -1305,10 +1306,6 @@ mod tests {
         assert_eq!(saved.collector_token, "wx-secret-token-999");
 
         cfg.wechat = saved.clone();
-        assert_eq!(
-            cfg.effective_wechat_collector_token(),
-            "wx-secret-token-999"
-        );
         let pub_wx = cfg.to_public().wechat;
         assert!(pub_wx.has_collector_token);
         assert!(!pub_wx.collector_token_masked.contains("999"));

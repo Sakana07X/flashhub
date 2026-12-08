@@ -36,6 +36,7 @@ pub struct CollectorEngine {
     pub telemetry: Arc<WxTelemetry>,
     pub key_cache: Mutex<DerivedDbKeyCache>,
     pub manual_key: Mutex<Option<String>>,
+    pub media_key: Mutex<Option<[u8; 16]>>,
     pub last_mtimes: Mutex<HashMap<String, u128>>,
     pub contacts_cache: Mutex<Option<(String, ContactBook)>>,
     pub key_source: Mutex<KeySource>,
@@ -73,6 +74,7 @@ impl CollectorEngine {
 
         let key_source = *self.key_source.lock().await;
         let key_found = !verified.is_empty();
+        let has_media_key = self.media_key.lock().await.is_some();
         self.telemetry
             .decrypted_dbs
             .store(verified.len() as u64, Ordering::Relaxed);
@@ -89,7 +91,7 @@ impl CollectorEngine {
                     schema_ok: false,
                     realtime: false,
                     history: false,
-                    media: false,
+                    media: has_media_key,
                 },
             });
             return Ok(());
@@ -109,7 +111,7 @@ impl CollectorEngine {
                 schema_ok,
                 realtime: schema_ok,
                 history: schema_ok,
-                media: false,
+                media: has_media_key,
             },
         });
         if any_synced {

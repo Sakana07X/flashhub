@@ -27,7 +27,7 @@
 ```
 
 - **上游握手请求头（`bidirectional` / `send_only`）**：
-  - `x-collector-token`：采集令牌（若有）
+  - `x-collector-token`：独立采集令牌（若有）；若 `token` 为空且 `bearer_token` 非空，则改发 `Authorization: Bearer <bearer_token>`
   - `x-onebot-mode`：`bidirectional` 或 `send_only`
   - `x-onebot-push`：`1` 或 `0`（由 `use_for_push` 决定）
   - `x-onebot-bot`：`1` 或 `0`（由 `bot_enabled` 决定）
@@ -42,6 +42,7 @@
 | `db` | 本地队列文件，相对路径按配置文件目录解析，例如 `relay.sqlite` |
 | `server` | 服务端根地址，例如 `https://flashhub.example.com:8443` |
 | `token` | 服务端 `x-collector-token`，内容等于服务端 `ingest.collector_token_file` 指向文件里的值 |
+| `bearer_token` | 可选用户会话令牌（内存传入或配置，默认 `None`）；当 `token` 为空时用于 `POST /api/ingest`、`POST /api/collector/heartbeat` 与上游 WS `/onebot/{account}` 的 `Authorization: Bearer <bearer_token>` 鉴权，日志与 `Debug` 输出严格脱敏 |
 | `account` | 实例 / 账号路径标识，默认 `small`（兼容旧版：`big` 缺省映射为 `receive_only`，其余映射为 `bidirectional`） |
 | `mode` | `receive_only` \| `bidirectional` \| `send_only`（兼容旧值 `readonly` / `interactive`） |
 | `transport` | `reverse_ws`（默认）\| `forward_ws` |
@@ -52,7 +53,7 @@
 | `batch` | 单批转发条数，默认 `20` |
 | `poll_secs` | 空闲轮询间隔，默认 `2` 秒 |
 | `upstream` | 可选服务端上游 WS 地址；`bidirectional` / `send_only` 未填时自动按 `server` 推导为 `ws(s)://<server>/onebot/{account}` |
-| `heartbeat_name` | 可选采集器心跳名；非空且 `token` 非空时每 30 秒向 `/api/collector/heartbeat` 上报遥测（含 `mode`、`transport`、`client_connected`、`upstream_connected`、`self_id`、`blocked_sends`、`use_for_push`、`bot_enabled`） |
+| `heartbeat_name` | 可选采集器心跳名；非空且 `token` 或 `bearer_token` 非空时每 30 秒向 `/api/collector/heartbeat` 上报遥测（含 `mode`、`transport`、`client_connected`、`upstream_connected`、`self_id`、`blocked_sends`、`use_for_push`、`bot_enabled`） |
 
 模板见 `crates/relay/relay.example.toml`。
 

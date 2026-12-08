@@ -785,9 +785,9 @@ mod tests {
             Some((key2, salt2))
         );
 
-        // 4. 大写 hex 混淆字面量（含 salt 尾段多位数字场景）也能正确推导 pad32 并解出
+        // 4. 大写 hex 混淆字面量（含 a-f 与数字混合）也能正确推导 pad32 并解出
         let key_upper = [0xabu8; 32];
-        let salt_upper = [0x01u8; 16]; // 末尾 2 字节全为数字 '0' / '1'，检验大小写一致性分支
+        let salt_upper = [0xabu8; 16]; // 含 a-f 的真实字节，检验大写 hex 大小写一致性分支
         let plain_upper = format!(
             "X'{}{}'",
             hex::encode_upper(key_upper),

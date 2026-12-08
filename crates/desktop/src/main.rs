@@ -13,17 +13,20 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use collectors::CollectorManager;
-use config::DesktopPublicConfig;
+use config::{DesktopPublicConfig, NotificationUserConfig};
 use offline::{OfflineSnapshot, ServerProbeResult};
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_window_state::StateFlags;
 
 const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const GITHUB_RELEASES_PREFIX: &str = "https://github.com/Sakana07X/flashhub/";
+const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
+const MAX_NOTIFICATION_BODY_CHARS: usize = 400;
 
 /// 仅授权经 Rust 封装的桌面能力与事件监听，绝不向远程页裸露原始 updater/process/fs/shell 插件权限。
 const REMOTE_DESKTOP_PERMISSIONS: &[&str] = &[
@@ -59,6 +62,10 @@ const REMOTE_DESKTOP_PERMISSIONS: &[&str] = &[
     "allow-stop-wechat-collector",
     "allow-rescan-wechat-keys",
     "allow-get-wechat-logs",
+    "allow-sync-session-token",
+    "allow-capture-wechat-media-key",
+    "allow-save-notification-config",
+    "allow-send-desktop-notification",
 ];
 
 #[derive(Default)]
@@ -245,6 +252,58 @@ fn get_server_url() -> String {
         .unwrap_or_default()
 }
 
+fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+#[tauri::command]
+fn save_notification_config(config: NotificationUserConfig) -> Result<DesktopPublicConfig, String> {
+    config::update_current_config(|cfg| {
+        cfg.notifications = config;
+        Ok(cfg.to_public())
+    })
+}
+
+#[tauri::command]
+fn send_desktop_notification(
+    app: tauri::AppHandle,
+    title: String,
+    body: String,
+) -> Result<bool, String> {
+    let cfg = config::load_current_config();
+    if !cfg.notifications.enabled {
+        return Ok(false);
+    }
+
+    let clean_title = sanitize_notification_text(&title, MAX_NOTIFICATION_TITLE_CHARS);
+    if clean_title.is_empty() {
+        return Err("通知标题不能为空".to_string());
+    }
+    let clean_body = sanitize_notification_text(&body, MAX_NOTIFICATION_BODY_CHARS);
+
+    let mut builder = app.notification().builder().title(&clean_title);
+    if !clean_body.is_empty() {
+        builder = builder.body(&clean_body);
+    }
+    builder
+        .show()
+        .map_err(|e| format!("发送系统通知失败: {e}"))?;
+    Ok(true)
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let cfg = config::load_current_config();
@@ -340,6 +399,7 @@ fn main() {
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(RegisteredOrigins::default())
         .manage(CollectorManager::default())
         .manage(updater::DesktopUpdateManager::default())
@@ -374,6 +434,10 @@ fn main() {
             collectors::stop_wechat_collector,
             collectors::rescan_wechat_keys,
             collectors::get_wechat_logs,
+            collectors::sync_session_token,
+            collectors::capture_wechat_media_key,
+            save_notification_config,
+            send_desktop_notification,
         ]);
 
     builder = builder.setup(move |app| {
@@ -571,7 +635,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_allowed_external_url, remote_origin_pattern};
+    use super::{
+        MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS, is_allowed_external_url,
+        remote_origin_pattern, sanitize_notification_text,
+    };
+
+    #[test]
+    fn sanitize_notification_text_strips_control_chars_and_bounds_length() {
+        let dirty = "\x00重要提醒\t\n\x1b[31m来自群聊\r\n";
+        let clean = sanitize_notification_text(dirty, MAX_NOTIFICATION_TITLE_CHARS);
+        assert!(!clean.chars().any(char::is_control));
+        assert!(clean.contains("重要提醒"));
+        assert!(clean.contains("来自群聊"));
+
+        let long_body = "字".repeat(500);
+        let bounded = sanitize_notification_text(&long_body, MAX_NOTIFICATION_BODY_CHARS);
+        assert_eq!(bounded.chars().count(), MAX_NOTIFICATION_BODY_CHARS);
+    }
 
     #[test]
     fn remote_origin_pattern_keeps_exact_http_origin_and_rejects_other_schemes() {

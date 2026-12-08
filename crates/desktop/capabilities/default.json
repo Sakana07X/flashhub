@@ -36,6 +36,10 @@
     "allow-start-wechat-collector",
     "allow-stop-wechat-collector",
     "allow-rescan-wechat-keys",
-    "allow-get-wechat-logs"
+    "allow-get-wechat-logs",
+    "allow-sync-session-token",
+    "allow-capture-wechat-media-key",
+    "allow-save-notification-config",
+    "allow-send-desktop-notification"
   ]
 }

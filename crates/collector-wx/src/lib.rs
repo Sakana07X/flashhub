@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod decode;
 pub mod discover;
 pub mod key;
+pub mod media;
 pub mod poll;
 pub mod schema;
 pub mod sink;
@@ -39,6 +40,8 @@ use sink::{WxTelemetry, run_forwarder_loop, run_heartbeat_loop};
 pub struct WxCollectorConfig {
     pub server: String,
     pub collector_token: String,
+    /// 用户会话令牌（未配独立采集令牌时用于 Authorization: Bearer）。
+    pub bearer_token: Option<String>,
     pub state_db: PathBuf,
     pub outbox_db: PathBuf,
     pub work_dir: PathBuf,
@@ -50,6 +53,8 @@ pub struct WxCollectorConfig {
     pub allowed_chats: Vec<String>,
     /// 仅驻留内存，绝不落盘或写入日志。
     pub manual_key: Option<String>,
+    /// 仅驻留内存的 16 字节图片解密密钥，绝不落盘或写入日志。
+    pub initial_media_key: Option<[u8; 16]>,
 }
 
 impl std::fmt::Debug for WxCollectorConfig {
@@ -59,14 +64,21 @@ impl std::fmt::Debug for WxCollectorConfig {
         } else {
             "<redacted>"
         };
+        let bearer_dbg = self
+            .bearer_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|_| "<redacted>");
         let key_dbg = self
             .manual_key
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|_| "<redacted>");
+        let media_key_dbg = self.initial_media_key.as_ref().map(|_| "<redacted>");
         f.debug_struct("WxCollectorConfig")
             .field("server", &self.server)
             .field("collector_token", &token_dbg)
+            .field("bearer_token", &bearer_dbg)
             .field("state_db", &self.state_db)
             .field("outbox_db", &self.outbox_db)
             .field("work_dir", &self.work_dir)
@@ -77,6 +89,7 @@ impl std::fmt::Debug for WxCollectorConfig {
             .field("include_private", &self.include_private)
             .field("allowed_chats", &self.allowed_chats)
             .field("manual_key", &key_dbg)
+            .field("initial_media_key", &media_key_dbg)
             .finish()
     }
 }
@@ -173,6 +186,65 @@ impl WxCollectorHandle {
         Ok(self.status().await)
     }
 
+    /// 按需从运行中微信进程只读内存捕获 16 字节图片解密密钥（仅驻留内存，绝不打印或落盘）。
+    pub async fn capture_media_key(&self) -> anyhow::Result<WxCollectorStatus> {
+        if self.engine.media_key.lock().await.is_some() {
+            let mut meta = self.engine.telemetry.meta_snapshot();
+            meta.capabilities.media = true;
+            self.engine.telemetry.update_meta(meta);
+            return Ok(self.status().await);
+        }
+
+        let data_override = self.engine.cfg.data_dir.clone();
+        let acc_override = self.engine.cfg.account.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let disc = discover_environment(data_override.as_deref(), acc_override.as_deref());
+            let Some(data_root) = disc.data_dir.as_deref() else {
+                return Err(anyhow::anyhow!(
+                    "未找到微信数据目录，请先确认微信已登录或手动配置 data_dir"
+                ));
+            };
+            let Some(account) = disc.account.as_deref() else {
+                return Err(anyhow::anyhow!("未发现有效的微信账号目录"));
+            };
+            if disc.wechat_pids.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "未检测到运行中的微信进程，请先登录微信并点开任意两张图片后再点击捕获"
+                ));
+            }
+            let samples = media::find_sample_v2_dats(data_root, account, 6);
+            if samples.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "未找到可用于验真的 V2 图片样本，请先在微信中点开任意两张图片后再点击捕获"
+                ));
+            }
+            media::capture_media_key(&disc.wechat_pids, &samples).ok_or_else(|| {
+                anyhow::anyhow!("暂未捕获到图片密钥，请先在微信中点开任意两张图片后再点击捕获")
+            })
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("捕获图片密钥任务异常: {e}"))?;
+
+        match outcome {
+            Ok(key16) => {
+                *self.engine.media_key.lock().await = Some(key16);
+                let mut meta = self.engine.telemetry.meta_snapshot();
+                meta.capabilities.media = true;
+                self.engine.telemetry.update_meta(meta);
+                self.engine
+                    .telemetry
+                    .push_log("图片解密密钥捕获成功（仅驻留内存）");
+                Ok(self.status().await)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 读取内存中当前已捕获的 16 字节图片解密密钥副本（绝不落盘或写入日志）。
+    pub async fn media_key_copy(&self) -> Option<[u8; 16]> {
+        *self.engine.media_key.lock().await
+    }
+
     /// 返回最近 80 条已脱敏日志。
     pub fn recent_logs(&self) -> Vec<String> {
         self.engine.telemetry.recent_logs()
@@ -215,8 +287,14 @@ pub async fn start_wx_collector(cfg: WxCollectorConfig) -> anyhow::Result<WxColl
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let initial_media_key = cfg.initial_media_key;
     let cfg = Arc::new(cfg);
     let telemetry = Arc::new(WxTelemetry::default());
+    if initial_media_key.is_some() {
+        let mut meta = telemetry.meta_snapshot();
+        meta.capabilities.media = true;
+        telemetry.update_meta(meta);
+    }
     telemetry.push_log("微信原生采集器初始化完成");
 
     let engine = Arc::new(CollectorEngine {
@@ -226,6 +304,7 @@ pub async fn start_wx_collector(cfg: WxCollectorConfig) -> anyhow::Result<WxColl
         telemetry: telemetry.clone(),
         key_cache: Mutex::new(DerivedDbKeyCache::new()),
         manual_key: Mutex::new(manual_key),
+        media_key: Mutex::new(initial_media_key),
         last_mtimes: Mutex::new(Default::default()),
         contacts_cache: Mutex::new(None),
         key_source: Mutex::new(KeySource::None),

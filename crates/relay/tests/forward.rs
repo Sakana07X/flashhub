@@ -615,6 +615,7 @@ async fn forward_ws_connects_to_mock_client_and_bidirectional_sends_ingested_hea
         db: dir.join("fw.sqlite"),
         server: format!("http://{srv_addr}"),
         token: Some("test-token".into()),
+        bearer_token: None,
         account: "bot1".into(),
         batch: 20,
         poll_secs: 1,

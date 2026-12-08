@@ -7,7 +7,7 @@
 当前已实现的核心能力（见 `crates/desktop/src/` 与 `crates/relay/src/lib.rs`）：
 
 - **Tauri 2 + WebView2**：窗口 1120×760（最小 900×600），深色主题；
-- **常驻与系统能力**：单实例（`tauri-plugin-single-instance`）、窗口位置与尺寸记忆（`tauri-plugin-window-state`，剥离 `VISIBLE` 位以保证 `--minimized` 静默进托盘）、开机自启（`tauri-plugin-autostart`，默认携带 `--minimized`）与系统托盘；
+- **常驻与系统能力**：单实例（`tauri-plugin-single-instance`）、窗口位置与尺寸记忆（`tauri-plugin-window-state`，剥离 `VISIBLE` 位以保证 `--minimized` 静默进托盘）、开机自启（`tauri-plugin-autostart`，默认携带 `--minimized`）、原生系统 Toast 通知（`tauri-plugin-notification`，通过受控命令转发）与系统托盘；
 - **系统托盘菜单**：`显示主窗口`、`切换服务器…`、`重新加载面板`、`在浏览器中打开`、`检查更新…`、`开机启动`、`退出 FlashHub`（关窗默认收进托盘；退出时先优雅停掉全部运行中的 OneBot 实例以释放端口与 SQLite WAL）。
 
 ## 首次引导与启动三态
@@ -50,6 +50,9 @@
   "update": {
     "mode": "manual",
     "interval_hours": 24
+  },
+  "notifications": {
+    "enabled": true
   }
 }
 ```
@@ -78,10 +81,14 @@
   - `id` 必须匹配 `^[a-zA-Z0-9_-]{1,32}$`，`name` 长度为 `1..=40` 字符；
   - `mode` 仅允许 `receive_only` / `bidirectional` / `send_only`；其中 `receive_only` 强制归一化 `use_for_push = false` 与 `bot_enabled = false`，且绝不连上游发送 WS、拦截一切下行动作帧；
   - `transport` 仅允许 `reverse_ws`（`listen` 强制本机回环 `SocketAddr` 且不可与其它已启用反向 WS 实例撞端口）或 `forward_ws`（`forward_url` 仅允许 `ws://` / `wss://`）；
-  - `access_token`、`collector_token` 仅保存在本机配置，对外公开视图（`DesktopPublicConfig`）仅返回 `has_*` 与脱敏掩码；手动输入的微信解密密钥仅驻留内存，绝不写盘；最近 80 条日志自动脱敏 `access_token=...`、`collector_token=...` 及十六进制密钥；
+  - `access_token`、`collector_token` 仅保存在本机配置，对外公开视图（`DesktopPublicConfig`）仅返回 `has_*` 与脱敏掩码；会话令牌 `session_token`、手动微信 DB 密钥与 16 字节图片解密密钥仅驻留内存，绝不写入 `desktop.json` 或日志；最近 80 条日志自动脱敏 `access_token=...`、`collector_token=...`、`bearer_token=...`、`Bearer ...` 及十六进制密钥；
+- **零配置会话鉴权与微信/QQ 彻底解耦**：
+  - 微信与每个 OneBot 实例各自独立鉴权，微信不再借用 OneBot 的 `collector_token`；
+  - 若实例/微信填写了独立 `collector_token`，则 `auth_mode = "custom_token"`（发送 `X-Collector-Token`）；否则若前端通过 `sync_session_token` 同步了有效内存会话令牌，则 `auth_mode = "session"`（发送 `Authorization: Bearer`）；否则 `auth_mode = "none"`；
+  - `has_session_token` 在 `DesktopCollectorsStatus` 中暴露，退出登录调用 `sync_session_token(null)` 后立即清空内存令牌并停止依赖会话鉴权的运行中实例。
 - **心跳上报**：OneBot 实例以 `heartbeat_name = "onebot-{id}"`、微信原生采集以 `"win-wx-native"` 每 30 秒向 `{server}/api/collector/heartbeat` 上报队列、连接态、能力位与计数；
-- **自动拉起**：满足 `is_server_configured()` 且实例 `enabled && auto_start`、有效令牌非空时，桌面端启动后自动拉起对应 OneBot 实例与 `native` 模式微信采集器；
-- **微信采集模式**：`native` 模式执行本机只读探测、内存/静态/手动取 Key、首页 HMAC 验真、SQLCipher 4 页解密与 WAL 增量解码并入本地 Outbox；`wx-bridge` 模式保留对第三方桥接地址的健康探测（3 秒超时）。
+- **自动拉起**：满足 `is_server_configured()` 且实例 `enabled && auto_start`、独立令牌非空时，桌面端启动后自动拉起；仅依赖会话鉴权的 `auto_start` 实例在首次同步有效 `session_token` 时非阻塞拉起（失败绝不阻断登录）；
+- **微信采集模式**：`native` 模式执行本机只读探测、内存/静态/手动取 Key、首页 HMAC 验真、SQLCipher 4 页解密、WAL 增量解码与 C5 富媒体解析并入本地 Outbox，支持通过 `capture_wechat_media_key` 按需捕获内存图片密钥（点亮 `capabilities.media`）；`wx-bridge` 模式保留对第三方桥接地址的健康探测（3 秒超时）。
 
 > **许可边界**：桌面端与发行包绝不打包任何第三方 QQ / 微信专有协议端二进制。
 
@@ -108,7 +115,7 @@
 ## 精确源动态权限与安全边界
 
 - **精确源动态授权**：`crates/desktop/capabilities/default.json` 仅对 `local: true` 的 `main` 窗口开放权限；远程页面在 `ensure_remote_capability` 中通过 `CapabilityBuilder` **仅对已配置的精确 `server` origin** 动态授予受控桌面命令（含 `REMOTE_DESKTOP_PERMISSIONS` 中的多实例 OneBot IPC）与 `core:event:allow-listen` / `allow-unlisten`，绝不使用 `https://*` 静态通配符；
-- **零裸露底层插件**：`tauri-plugin-updater` 与 `tauri-plugin-process` 不向前端开放原始插件权限，所有更新检查、下载安装与重启均经过 Rust 封装命令；
+- **零裸露底层插件**：`tauri-plugin-updater`、`tauri-plugin-process` 与 `tauri-plugin-notification` 均不向前端开放原始插件权限（绝不授出 `notification:*`），所有更新检查/安装与系统 Toast 通知均经过 Rust 封装命令（通知命令做开关校验、控制字符剥离与长度限制）；
 - **外部链接白名单**：`open_external_url` 仅放行 `https://github.com/Sakana07X/flashhub/` 前缀或已配置的精确 `server` origin，并拒绝内嵌凭据 URL；
 - **原子落盘**：`desktop.json` 与 `offline-cache.json` 均采用 `.tmp` + `sync_all` + `rename` 原子写入；离线缓存上限为每类 200 条、总大小 ≤ 2 MiB。
 
@@ -149,7 +156,8 @@
 
 | 命令 | 入参 | 返回值 | 说明 |
 | --- | --- | --- | --- |
-| `get_collectors_status` | 无 | `Promise<DesktopCollectorsStatus>` | 返回 `onebot_instances` 列表状态（含连接态、`self_id`、`blocked_sends`、队列统计）、兼容字段 `qq_relay` 与 `wechat` 状态 |
+| `get_collectors_status` | 无 | `Promise<DesktopCollectorsStatus>` | 返回 `has_session_token`、`onebot_instances` 列表状态（含 `auth_mode`、连接态、`self_id`、`blocked_sends`、队列统计）、兼容字段 `qq_relay` 与 `wechat` 状态 |
+| `sync_session_token` | `{ token }` | `Promise<DesktopCollectorsStatus>` | 同步当前登录会话令牌到采集管理器内存（绝不落盘或写日志）；首次同步时非阻塞拉起依赖会话的 `auto_start` 实例 |
 | `save_onebot_instance` | `{ instance: OneBotInstanceInput }` | `Promise<DesktopPublicConfig>` | 新增或按 `id` 更新 OneBot 实例；空 `collector_token`/`access_token` 保留原值（`clear_access_token: true` 显式清空）；运行中实例安全重启生效 |
 | `delete_onebot_instance` | `{ id }` | `Promise<DesktopPublicConfig>` | 先优雅停机再删除指定 OneBot 实例配置 |
 | `start_onebot_instance` | `{ id }` | `Promise<DesktopCollectorsStatus>` | 启动指定 ID 的 OneBot v11 实例 |
@@ -159,12 +167,20 @@
 | `start_wechat_collector` | 无 | `Promise<DesktopCollectorsStatus>` | 启动微信 4.2.x 原生只读增量采集器 |
 | `stop_wechat_collector` | 无 | `Promise<DesktopCollectorsStatus>` | 优雅停止微信原生采集器并释放本地 SQLite 连接池 |
 | `rescan_wechat_keys` | `{ payload: { manual_key } }` | `Promise<DesktopCollectorsStatus>` | 重扫微信进程内存/静态常量，或导入仅驻留内存的 `manual_key` 立即验真 |
+| `capture_wechat_media_key` | 无 | `Promise<DesktopCollectorsStatus>` | 按需从只读内存捕获微信 16 字节图片解密密钥（运行中或未启动态均可调用，仅驻留内存） |
 | `get_wechat_logs` | 无 | `Promise<string[]>` | 返回最近 80 条已脱敏的微信采集运行日志 |
 | `save_collector_config` | `{ relay, wechat }` | `Promise<DesktopPublicConfig>` | 旧版单实例保存接口（向后兼容，同步更新对应 `onebot_instances` 条目） |
 | `start_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 旧版单实例启动接口（启动首条 OneBot 实例） |
 | `stop_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 旧版单实例停止接口（停止全部运行中实例） |
 | `probe_wx_bridge` | 无 | `Promise<DesktopCollectorsStatus>` | 探测微信 `wx-bridge`（3s 超时）并更新可达性 |
 | `get_collector_logs` | 无 | `Promise<string[]>` | 旧版日志接口（读取首条实例最近 80 条已脱敏日志） |
+
+### 系统通知
+
+| 命令 | 入参 | 返回值 | 说明 |
+| --- | --- | --- | --- |
+| `save_notification_config` | `{ config: { enabled } }` | `Promise<DesktopPublicConfig>` | 校验并原子保存桌面端原生系统 Toast 通知开关配置 |
+| `send_desktop_notification` | `{ title, body }` | `Promise<boolean>` | 受控弹出系统 Toast（校验 `notifications.enabled`，剥离控制字符并限制 `title <= 120`、`body <= 400` 字符） |
 
 ## 构建与分发
 
