@@ -1,6 +1,6 @@
 # flashhub 接口文档
 
-版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
+版本 0.2.5 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
 最后同步：2026-12-08（采集接口与 OneBot WS 双轨鉴权）。
 
@@ -27,7 +27,7 @@
 1. **已登录会话 Bearer 鉴权**：当请求携带 `Authorization: Bearer <token>` 时，校验主令牌或未吊销设备令牌——校验通过即放行（**即使服务端未配置 `ingest.collector_token_file` 也放行**）；校验失败返回 `401 UNAUTHORIZED`（`{"ok":false,"error":{"code":"UNAUTHORIZED","message":"采集鉴权令牌无效"}}`）；
 2. **独立采集令牌**：未携带 `Authorization: Bearer` 时，校验 `x-collector-token`（常量时间比对 `ingest.collector_token_file`）；若服务端未配置采集令牌则返回 `503 SERVICE_UNAVAILABLE`（`code: "COLLECTOR_DISABLED"`），否则缺失或不匹配返回 `401 UNAUTHORIZED`。
 
-> 权限隔离：独立的 `collector-token` 仅可用于采集端上报与 OneBot WS 接入，拿 `collector-token` 调用面板读写接口（`require_token`）仍会被拒。
+> 优先级与安全提示：`Authorization: Bearer` 与 `X-Collector-Token` 同时存在时以 `Bearer` 为准。已配对设备令牌同样具备采集上报与 OneBot WS 接入权限，设备遗失或不再使用时请在管理后台及时吊销。独立的 `collector-token` 仅可用于采集端上报与 OneBot WS 接入，拿 `collector-token` 调用面板读写接口（`require_token`）仍会被拒。
 
 ### 0.2 响应形状（写前端必须注意）
 

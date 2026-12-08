@@ -11,7 +11,7 @@ mod update_api;
 use crate::state::{AppState, PairRateLimiter, Stats};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
@@ -564,15 +564,8 @@ async fn onebot_ws(
         );
     }
 
-    let bearer_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let bearer_header = api::extract_bearer_token(&headers);
+    let bearer_token = bearer_header.filter(|s| !s.is_empty());
     let query_access_token = query
         .access_token
         .as_deref()
@@ -642,7 +635,7 @@ async fn onebot_ws(
             false
         };
         if !collector_ok && !panel_or_device_ok {
-            let msg = if st.collector_token.is_none() && bearer_token.is_none() {
+            let msg = if st.collector_token.is_none() && bearer_header.is_none() {
                 "动态 OneBot 实例鉴权失败：服务端未配置采集令牌"
             } else {
                 "动态 OneBot 实例鉴权失败"
@@ -889,7 +882,7 @@ async fn handle_socket(socket: WebSocket, params: OneBotConnParams, st: AppState
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{Method, Request};
+    use axum::http::{Method, Request, header};
     use flash_hub_core::config::{
         Config, FilterConfig, IngestConfig, LlmConfig, OneBotAccount, OneBotConfig, OwnerConfig,
         PushConfig, QaConfig, ServerConfig, VisionConfig,
@@ -1301,22 +1294,20 @@ mod tests {
             .unwrap_err();
         assert!(unauth.starts_with("HTTP/1.1 401"), "实际：{unauth}");
 
-        // 2. 无效 Bearer 拒绝
-        let bad_auth = ws_handshake(
-            addr,
-            "/onebot/bot-desktop",
-            &[("Authorization", "Bearer invalid-token")],
-        )
-        .await
-        .unwrap_err();
-        assert!(bad_auth.starts_with("HTTP/1.1 401"), "实际：{bad_auth}");
+        // 2. 无效或空 Bearer 拒绝
+        for bad_hdr in ["Bearer invalid-token", "Bearer", "Bearer   "] {
+            let bad_auth = ws_handshake(addr, "/onebot/bot-desktop", &[("Authorization", bad_hdr)])
+                .await
+                .unwrap_err();
+            assert!(bad_auth.starts_with("HTTP/1.1 401"), "实际：{bad_auth}");
+        }
 
-        // 3. 面板主令牌 Bearer 可直连动态实例（无需 collector_token）
+        // 3. 面板主令牌 Bearer（含大小写不敏感 scheme）可直连动态实例（无需 collector_token）
         let master_ws = ws_handshake(
             addr,
             "/onebot/bot-desktop",
             &[
-                ("Authorization", &format!("Bearer {MASTER_TOKEN}")),
+                ("Authorization", &format!("BEARER {MASTER_TOKEN}")),
                 ("x-onebot-mode", "bidirectional"),
             ],
         )

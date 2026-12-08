@@ -49,15 +49,24 @@ fn unauthorized_resp() -> Response {
         .into_response()
 }
 
-fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
-        .map(str::trim)
+/// 按 RFC 7235 大小写不敏感解析 `Authorization: Bearer` 令牌。
+///
+/// 若请求头显式声明了 `Bearer` 方案但令牌为空（如 `"Bearer"` 或 `"Bearer   "`），
+/// 返回 `Some("")` 以便采集/面板鉴权统一拒绝为 `401 UNAUTHORIZED`。
+pub(crate) fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let scheme = raw.get(..6)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = &raw[6..];
+    if rest.is_empty() {
+        Some("")
+    } else if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        Some(rest.trim())
+    } else {
+        None
+    }
 }
 
 /// 校验面板主令牌或未吊销的已配对设备令牌。
@@ -1779,5 +1788,62 @@ mod tests {
         let (s, v) = post_ingest_with_headers(&app_ct, Some(&dev_tok2), None, &sample).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert_eq!(v["error"]["code"], "UNAUTHORIZED");
+    }
+
+    /// RFC 7235 大小写不敏感 `Bearer` 方案与空令牌边界（`"Bearer"` / `"Bearer   "` 一律 401，不落入 503）。
+    #[tokio::test]
+    async fn bearer_case_insensitive_and_empty_token_returns_401() {
+        let (app_no_ct, _) = test_app_with(None, 200).await;
+        let sample = collector_body("wechat", "group", "room-rfc", "RFC群", json!([]));
+
+        for auth_val in [
+            format!("BEARER {MASTER_TOKEN}"),
+            format!("bEaReR   {MASTER_TOKEN}  "),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, auth_val)
+                .body(Body::from(sample.to_string()))
+                .expect("req");
+            let resp = app_no_ct.clone().oneshot(req).await.expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // 即使未配置 collector_token，显式传 "Bearer" 或 "Bearer   " 也必须统一返 401 而非 503
+        for empty_bearer in ["Bearer", "Bearer   ", "bearer"] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, empty_bearer)
+                .body(Body::from(sample.to_string()))
+                .expect("req");
+            let resp = app_no_ct.clone().oneshot(req).await.expect("oneshot");
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "header={empty_bearer:?}"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let val: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(val["error"]["code"], "UNAUTHORIZED");
+        }
+
+        // 同时存在 Bearer 与有效的 X-Collector-Token 时，以 Bearer 为准（Bearer 无效则拒绝）
+        let (app_ct, _) = test_app_with(Some(COLLECTOR_TOKEN), 200).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/ingest")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer")
+            .header("x-collector-token", COLLECTOR_TOKEN)
+            .body(Body::from(sample.to_string()))
+            .expect("req");
+        let resp = app_ct.clone().oneshot(req).await.expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
