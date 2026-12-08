@@ -81,6 +81,7 @@ const wechatLogsLoading = ref(false)
 let pollTimer: number | null = null
 let pollInFlight = false
 let syncSeq = 0
+let loadInFlightCount = 0
 
 const msg = ref('')
 const err = ref('')
@@ -528,6 +529,7 @@ async function loadAll() {
     return
   }
   const reqSeq = ++syncSeq
+  loadInFlightCount += 1
   loading.value = true
   err.value = ''
   try {
@@ -540,7 +542,8 @@ async function loadAll() {
       err.value = formatDesktopError(e, '读取采集中心状态失败')
     }
   } finally {
-    loading.value = false
+    loadInFlightCount = Math.max(0, loadInFlightCount - 1)
+    loading.value = loadInFlightCount > 0
   }
 }
 
@@ -796,12 +799,11 @@ async function openWechatConfigForToken(guideMessage?: string) {
     wechatFormErr.value = ''
   }
   await nextTick()
+  wechatConfigHeadingRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   if (wechatTokenInputRef.value && !wechatTokenInputRef.value.disabled) {
-    wechatTokenInputRef.value.focus()
-    wechatTokenInputRef.value.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    wechatTokenInputRef.value.focus({ preventScroll: true })
   } else {
-    wechatConfigHeadingRef.value?.focus()
-    wechatConfigHeadingRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    wechatConfigHeadingRef.value?.focus({ preventScroll: true })
   }
 }
 
