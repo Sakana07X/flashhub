@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { KeyRound, Server, Smartphone } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { api, setToken } from '../api'
-import { isTauriEnv, openServerSetup, syncSessionToken } from '../desktop'
+import { isTauriEnv, openServerSetup } from '../desktop'
 import { setTheme, themeState as theme, type Theme } from '../theme'
 
 type LoginMode = 'pair' | 'token'
@@ -63,10 +63,10 @@ function onPairCodeInput(e: Event) {
   }
 }
 
-async function settleSessionSync(tokenValue: string) {
+async function settleSessionSync(syncPromise: Promise<void>) {
   if (!tauriDesktop) return
   await Promise.race([
-    syncSessionToken(tokenValue),
+    syncPromise,
     new Promise<void>((resolve) => window.setTimeout(resolve, 300)),
   ])
 }
@@ -82,8 +82,8 @@ async function submitPair() {
   err.value = ''
   try {
     const res = await api.claimPairCode(code, deviceName.value.trim() || undefined)
-    setToken(res.token)
-    await settleSessionSync(res.token)
+    const syncPromise = setToken(res.token)
+    await settleSessionSync(syncPromise)
     router.push('/app/feed')
   } catch (e: any) {
     err.value = e?.message || '配对失败，请检查配对码'
@@ -100,13 +100,13 @@ async function submitToken() {
   }
   busy.value = true
   err.value = ''
-  setToken(t)
+  const syncPromise = setToken(t)
   try {
     await api.status()
-    await settleSessionSync(t)
+    await settleSessionSync(syncPromise)
     router.push('/app/feed')
   } catch (e: any) {
-    setToken('')
+    void setToken('')
     err.value = e?.message || '登录失败'
   } finally {
     busy.value = false

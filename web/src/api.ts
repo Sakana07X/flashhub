@@ -8,10 +8,10 @@ export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''
 }
 
-export function setToken(t: string) {
+export function setToken(t: string): Promise<void> {
   if (t) localStorage.setItem(TOKEN_KEY, t)
   else localStorage.removeItem(TOKEN_KEY)
-  void syncSessionToken(t ? t : null)
+  return syncSessionToken(t ? t : null).then(() => undefined)
 }
 
 export class ApiError extends Error {
@@ -359,7 +359,7 @@ export const api = {
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') qs.set(k, String(v))
     return req<{ items: MessageRow[]; next_before: number | null }>(`/api/messages?${qs}`)
   },
-  important: (params: number | ImportantQuery = 50) => {
+  important: (params: number | ImportantQuery = 50, opts?: { skipCache?: boolean }) => {
     const query: ImportantQuery = typeof params === 'number' ? { limit: params } : params
     const qs = new URLSearchParams()
     if (query.category) qs.set('category', query.category)
@@ -372,7 +372,7 @@ export const api = {
     const suffix = qs.toString()
     return req<ImportantListResp>(`/api/important${suffix ? `?${suffix}` : ''}`).then((res) => {
       markOnline()
-      if (Array.isArray(res.items) && res.items.length > 0) {
+      if (!opts?.skipCache && Array.isArray(res.items) && res.items.length > 0) {
         void saveImportantCache(res.items)
       }
       return res

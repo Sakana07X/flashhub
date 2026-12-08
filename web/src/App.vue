@@ -202,7 +202,7 @@ async function pollImportantForToast() {
       await ensureNotificationConfig()
     }
     if (!canPollImportant()) return
-    const res = await api.important({ handled: '0', limit: 5 })
+    const res = await api.important({ handled: '0', limit: 5 }, { skipCache: true })
     if (!canPollImportant()) return
     const items = Array.isArray(res.items) ? res.items : []
     const maxId = items.reduce((acc, item) => (item.id > acc ? item.id : acc), 0)
@@ -228,9 +228,10 @@ async function pollImportantForToast() {
       void sendDesktopNotification(title, body)
     } else {
       const latest = fresh[0]
-      const title = `FlashHub · ${fresh.length} 条新重要消息`
+      const countLabel = fresh.length >= 5 ? '5+' : String(fresh.length)
+      const title = `FlashHub · 收到 ${countLabel} 条新重要消息`
       const preview = (latest.summary || latest.text || '').trim()
-      const body = (preview ? `最新：${preview}` : `共有 ${fresh.length} 条未处理重要消息`).slice(0, 140)
+      const body = (preview ? `最新：${preview}` : `共有 ${countLabel} 条未处理重要消息`).slice(0, 140)
       void sendDesktopNotification(title, body)
     }
   } catch {
@@ -279,7 +280,7 @@ watch(
       return
     }
     if (isBare || isOffline) {
-      stopImportantPoller(true)
+      stopImportantPoller(false)
       return
     }
     if (!isBare && !isOffline) {
@@ -352,10 +353,7 @@ async function onSwitchServer() {
 function logout() {
   stopImportantPoller(true)
   resetServerUpdateState()
-  setToken('')
-  if (tauriDesktop) {
-    void syncSessionToken(null)
-  }
+  void setToken('')
   void clearOfflineCache()
   router.push('/login')
 }

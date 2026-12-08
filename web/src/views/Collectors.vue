@@ -323,7 +323,12 @@ const instances = computed<MergedInstance[]>(() => {
       id,
       name: cfg?.name || id,
       running: false,
-      configured: Boolean(cfg?.has_collector_token),
+      configured: Boolean(cfg?.has_collector_token || status.value?.has_session_token),
+      auth_mode: cfg?.has_collector_token
+        ? 'custom_token'
+        : status.value?.has_session_token
+          ? 'session'
+          : 'none',
       mode: cfg?.mode || 'receive_only',
       transport: cfg?.transport || 'reverse_ws',
       listen: cfg?.listen || '127.0.0.1:6198',
@@ -2553,7 +2558,7 @@ onUnmounted(() => {
                 class="group rounded-xl border border-[var(--line)] px-3.5 py-2.5"
               >
                 <summary class="flex cursor-pointer list-none items-center justify-between gap-2 text-[12px] font-medium dim select-none [&::-webkit-details-marker]:hidden">
-                  <span>高级目录与会话白名单覆写（选填，通常留空自动探测）</span>
+                  <span>高级覆写：独立采集令牌、数据目录与会话白名单（选填，通常留空自动探测）</span>
                   <ChevronDown class="h-4 w-4 shrink-0 muted transition-transform duration-150 group-open:rotate-180" aria-hidden="true" />
                 </summary>
 
