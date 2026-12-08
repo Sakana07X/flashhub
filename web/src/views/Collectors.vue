@@ -174,7 +174,7 @@ function defaultWechatFormState(): WechatFormState {
     account: '',
     backfill_hours: 24,
     include_groups: true,
-    include_private: true,
+    include_private: false,
     collector_token: '',
     clear_collector_token: false,
     has_collector_token: false,
@@ -500,7 +500,7 @@ function syncWechatFormFromConfig(raw?: Partial<WechatPublicConfig> | null) {
     account: raw?.account ?? '',
     backfill_hours: hours,
     include_groups: raw?.include_groups ?? true,
-    include_private: raw?.include_private ?? true,
+    include_private: raw?.include_private ?? false,
     collector_token: '',
     clear_collector_token: false,
     has_collector_token: Boolean(raw?.has_collector_token ?? false),
@@ -724,6 +724,12 @@ async function copyUrl(id: string, text: string) {
   }
 }
 
+function clearManualKeyState() {
+  manualKeyInput.value = ''
+  showManualKey.value = false
+  manualKeyErr.value = ''
+}
+
 async function toggleWechatConfig() {
   const nextOpen = !wechatConfigOpen.value
   wechatConfigOpen.value = nextOpen
@@ -733,12 +739,15 @@ async function toggleWechatConfig() {
     wechatShowCollectorToken.value = false
     await nextTick()
     wechatConfigHeadingRef.value?.focus()
+  } else {
+    clearManualKeyState()
   }
 }
 
 function closeWechatConfig() {
   wechatConfigOpen.value = false
   wechatFormErr.value = ''
+  clearManualKeyState()
 }
 
 function buildWechatConfigPayload(): { payload?: WechatConfigInput; error?: string } {
@@ -865,19 +874,22 @@ async function onApplyManualKey() {
 
 async function onProbeWechat() {
   if (wxProbeBusy.value) return
-  wxProbeBusy.value = true
   err.value = ''
   msg.value = ''
-  try {
-    if (wechatConfigOpen.value) {
-      const { payload, error } = buildWechatConfigPayload()
-      if (error || !payload) {
-        wechatFormErr.value = error || '请先修正 wx-bridge 配置后再测试'
-        return
-      }
-      const cfg = await saveWechatConfig(payload)
-      applyPublicConfig(cfg)
+  if (wechatConfigOpen.value) {
+    const savedBridgeUrl = (
+      desktopConfig.value?.wechat?.bridge_url ||
+      wechatStatus.value.bridge_url ||
+      'http://127.0.0.1:9000'
+    ).trim()
+    const editedBridgeUrl = (wechatForm.value.bridge_url ?? '').trim() || 'http://127.0.0.1:9000'
+    if (editedBridgeUrl !== savedBridgeUrl) {
+      wechatFormErr.value = 'Bridge 地址已修改但尚未保存，请先点击「保存微信配置」后再测试连通性'
+      return
     }
+  }
+  wxProbeBusy.value = true
+  try {
     status.value = await probeWxBridge()
     msg.value = wechatStatus.value.reachable
       ? 'wx-bridge 连通正常'
@@ -951,6 +963,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearManualKeyState()
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   if (pollTimer !== null) {
@@ -2365,6 +2378,7 @@ onUnmounted(() => {
                           ? '留空保留已保存令牌'
                           : '留空将自动复用首条 OneBot 实例令牌'
                       "
+                      autocomplete="off"
                       autocorrect="off"
                       autocapitalize="none"
                       spellcheck="false"
