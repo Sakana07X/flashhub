@@ -51,8 +51,11 @@ impl Ingest {
         ev: MessageEvent,
         raw: &str,
     ) -> anyhow::Result<IngestOutcome> {
-        if role != "interactive" && role != "readonly" {
+        let Some(mode) = crate::onebot::AccountMode::parse(role) else {
             return Ok(IngestOutcome::Ignored("unknown_role"));
+        };
+        if !mode.can_ingest() {
+            return Ok(IngestOutcome::Ignored("send_only"));
         }
 
         if !ev.is_group() && ev.user_id.to_string() == self.owner_qq {
@@ -244,4 +247,48 @@ pub async fn ingest_batch(
         }
     }
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("内存库应能连接");
+        store::migrate(&pool).await.expect("迁移应成功");
+        pool
+    }
+
+    #[tokio::test]
+    async fn handle_respects_account_mode_ingest_rules() {
+        let pool = test_pool().await;
+        let ingest = Ingest::new(pool.clone(), "10001");
+        let raw = r#"{"post_type":"message","message_type":"group","self_id":200,"user_id":999,"group_id":555,"message_id":"m1","time":1700000000,"message":[{"type":"text","data":{"text":"hello world"}}]}"#;
+        let ev: Event = serde_json::from_str(raw).unwrap();
+
+        assert!(matches!(
+            ingest.handle("send_only", ev.clone(), raw).await.unwrap(),
+            IngestOutcome::Ignored("send_only")
+        ));
+        assert!(matches!(
+            ingest.handle("weird", ev.clone(), raw).await.unwrap(),
+            IngestOutcome::Ignored("unknown_role")
+        ));
+        assert!(matches!(
+            ingest
+                .handle("receive_only", ev.clone(), raw)
+                .await
+                .unwrap(),
+            IngestOutcome::PendingSource
+        ));
+
+        let ev2: Event = serde_json::from_str(&raw.replace("m1", "m2")).unwrap();
+        assert!(matches!(
+            ingest.handle("bidirectional", ev2, raw).await.unwrap(),
+            IngestOutcome::PendingSource
+        ));
+    }
 }

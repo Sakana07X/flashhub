@@ -142,7 +142,7 @@ mod tests {
         PushConfig, QaConfig, ServerConfig, VisionConfig,
     };
     use flash_hub_core::onebot::api::OneBotHttp;
-    use flash_hub_core::onebot::ws_sink::{Sender, WsSink};
+    use flash_hub_core::onebot::ws_sink::{OneBotRegistry, Sender};
     use flash_hub_core::push::PushService;
     use flash_hub_core::store;
     use serde_json::Value;
@@ -201,9 +201,12 @@ mod tests {
         };
 
         let hot = hotcfg::build(&cfg, &BTreeMap::new()).cfg;
-        let ws_small = WsSink::new();
+        let onebot = OneBotRegistry::new();
         let onebot_http = OneBotHttp::new(&cfg.onebot.small.http, None).expect("onebot");
-        let sender = Sender::Http(onebot_http);
+        let sender = Sender::Registry {
+            registry: onebot.clone(),
+            fallback_http: Some(onebot_http),
+        };
         let pusher = PushService::new(
             pool.clone(),
             hot.push.clone(),
@@ -223,8 +226,7 @@ mod tests {
             push: Arc::new(Mutex::new(pusher)),
             collector_token: None,
             pair_limiter: PairRateLimiter::default(),
-            ws_small,
-            sender,
+            onebot,
             updater,
         };
 

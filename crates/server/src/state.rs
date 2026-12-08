@@ -71,10 +71,8 @@ pub struct AppState {
     pub push: Arc<Mutex<PushService>>,
     pub collector_token: Option<String>,
     pub pair_limiter: PairRateLimiter,
-    /// small 账号的反向 WS 发送槽（协议端连上后由 socket 任务挂载）。
-    pub ws_small: flash_hub_core::onebot::ws_sink::WsSink,
-    /// 出站发送通道（small 账号，默认走反向 WS）。
-    pub sender: flash_hub_core::onebot::ws_sink::Sender,
+    /// 在线 OneBot v11 多实例注册表。
+    pub onebot: flash_hub_core::onebot::ws_sink::OneBotRegistry,
     /// 服务端版本检查与自动/手动更新管理器。
     pub updater: ServerUpdateManager,
 }

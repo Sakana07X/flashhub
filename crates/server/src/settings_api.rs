@@ -40,6 +40,15 @@ pub struct SettingsPatch {
     pub push_important_threshold: Option<f32>,
     pub filter_min_length: Option<usize>,
     pub filter_keywords: Option<Vec<String>>,
+    pub bot_enabled: Option<bool>,
+    pub bot_builtin_commands: Option<bool>,
+    pub bot_llm_qa: Option<bool>,
+    pub bot_allow_private: Option<bool>,
+    pub bot_allow_group: Option<bool>,
+    pub bot_send_only_allow_group: Option<bool>,
+    pub bot_group_require_at_or_prefix: Option<bool>,
+    pub bot_owner_only: Option<bool>,
+    pub bot_command_prefix: Option<String>,
 }
 
 pub async fn put_settings(State(st): State<AppState>, Json(p): Json<SettingsPatch>) -> Res {
@@ -138,6 +147,34 @@ pub async fn put_settings(State(st): State<AppState>, Json(p): Json<SettingsPatc
                 .collect::<Vec<_>>()
                 .join(","),
         );
+    }
+
+    for (key, val) in [
+        (rt::BOT_ENABLED, p.bot_enabled),
+        (rt::BOT_BUILTIN_COMMANDS, p.bot_builtin_commands),
+        (rt::BOT_LLM_QA, p.bot_llm_qa),
+        (rt::BOT_ALLOW_PRIVATE, p.bot_allow_private),
+        (rt::BOT_ALLOW_GROUP, p.bot_allow_group),
+        (rt::BOT_SEND_ONLY_ALLOW_GROUP, p.bot_send_only_allow_group),
+        (
+            rt::BOT_GROUP_REQUIRE_AT_OR_PREFIX,
+            p.bot_group_require_at_or_prefix,
+        ),
+        (rt::BOT_OWNER_ONLY, p.bot_owner_only),
+    ] {
+        if let Some(v) = val {
+            kv.insert(
+                key.to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+    }
+
+    if let Some(v) = p.bot_command_prefix {
+        let Some(prefix) = rt::normalize_command_prefix(&v) else {
+            return Err(bad("指令前缀长度需为 1-4 个字符，且不能包含空白或控制字符"));
+        };
+        kv.insert(rt::BOT_COMMAND_PREFIX.to_string(), prefix);
     }
 
     if kv.is_empty() {

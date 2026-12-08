@@ -1,5 +1,6 @@
 //! 运行时设置覆盖：面板写入的项落在 settings 表，启动后叠加到 Config 上。
 
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
 
@@ -16,6 +17,111 @@ pub const FILTER_MIN_LENGTH: &str = "filter.min_length";
 pub const FILTER_KEYWORDS: &str = "filter.keywords";
 pub const UPDATE_MODE: &str = "update.mode";
 pub const UPDATE_INTERVAL_HOURS: &str = "update.interval_hours";
+
+pub const BOT_ENABLED: &str = "bot.enabled";
+pub const BOT_BUILTIN_COMMANDS: &str = "bot.builtin_commands";
+pub const BOT_LLM_QA: &str = "bot.llm_qa";
+pub const BOT_ALLOW_PRIVATE: &str = "bot.allow_private";
+pub const BOT_ALLOW_GROUP: &str = "bot.allow_group";
+pub const BOT_SEND_ONLY_ALLOW_GROUP: &str = "bot.send_only_allow_group";
+pub const BOT_GROUP_REQUIRE_AT_OR_PREFIX: &str = "bot.group_require_at_or_prefix";
+pub const BOT_OWNER_ONLY: &str = "bot.owner_only";
+pub const BOT_COMMAND_PREFIX: &str = "bot.command_prefix";
+
+/// 服务端机器人热策略开关。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotPolicy {
+    pub enabled: bool,
+    pub builtin_commands: bool,
+    pub llm_qa: bool,
+    pub allow_private: bool,
+    pub allow_group: bool,
+    pub send_only_allow_group: bool,
+    pub group_require_at_or_prefix: bool,
+    pub owner_only: bool,
+    pub command_prefix: String,
+}
+
+impl Default for BotPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            builtin_commands: true,
+            llm_qa: true,
+            allow_private: true,
+            allow_group: true,
+            send_only_allow_group: false,
+            group_require_at_or_prefix: true,
+            owner_only: true,
+            command_prefix: "/".to_string(),
+        }
+    }
+}
+
+/// 解析布尔配置开关（忽略大小写与首尾空白）。
+pub fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// 校验并归一化机器人指令前缀：长度 1-4，且不含任何空白或控制字符。
+pub fn normalize_command_prefix(raw: &str) -> Option<String> {
+    let len = raw.chars().count();
+    if !(1..=4).contains(&len) || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+impl BotPolicy {
+    /// 从数据库 settings 覆盖表构造 `BotPolicy`（缺省或非法项回退默认值）。
+    pub fn from_overrides(ov: &BTreeMap<String, String>) -> Self {
+        let mut policy = Self::default();
+        if let Some(v) = ov.get(BOT_ENABLED).and_then(|s| parse_bool_flag(s)) {
+            policy.enabled = v;
+        }
+        if let Some(v) = ov
+            .get(BOT_BUILTIN_COMMANDS)
+            .and_then(|s| parse_bool_flag(s))
+        {
+            policy.builtin_commands = v;
+        }
+        if let Some(v) = ov.get(BOT_LLM_QA).and_then(|s| parse_bool_flag(s)) {
+            policy.llm_qa = v;
+        }
+        if let Some(v) = ov.get(BOT_ALLOW_PRIVATE).and_then(|s| parse_bool_flag(s)) {
+            policy.allow_private = v;
+        }
+        if let Some(v) = ov.get(BOT_ALLOW_GROUP).and_then(|s| parse_bool_flag(s)) {
+            policy.allow_group = v;
+        }
+        if let Some(v) = ov
+            .get(BOT_SEND_ONLY_ALLOW_GROUP)
+            .and_then(|s| parse_bool_flag(s))
+        {
+            policy.send_only_allow_group = v;
+        }
+        if let Some(v) = ov
+            .get(BOT_GROUP_REQUIRE_AT_OR_PREFIX)
+            .and_then(|s| parse_bool_flag(s))
+        {
+            policy.group_require_at_or_prefix = v;
+        }
+        if let Some(v) = ov.get(BOT_OWNER_ONLY).and_then(|s| parse_bool_flag(s)) {
+            policy.owner_only = v;
+        }
+        if let Some(v) = ov
+            .get(BOT_COMMAND_PREFIX)
+            .and_then(|s| normalize_command_prefix(s))
+        {
+            policy.command_prefix = v;
+        }
+        policy
+    }
+}
 
 pub const DEFAULT_UPDATE_MODE: &str = "manual";
 pub const DEFAULT_UPDATE_INTERVAL_HOURS: u32 = 24;
@@ -46,6 +152,15 @@ pub const WRITABLE: &[&str] = &[
     FILTER_KEYWORDS,
     UPDATE_MODE,
     UPDATE_INTERVAL_HOURS,
+    BOT_ENABLED,
+    BOT_BUILTIN_COMMANDS,
+    BOT_LLM_QA,
+    BOT_ALLOW_PRIVATE,
+    BOT_ALLOW_GROUP,
+    BOT_SEND_ONLY_ALLOW_GROUP,
+    BOT_GROUP_REQUIRE_AT_OR_PREFIX,
+    BOT_OWNER_ONLY,
+    BOT_COMMAND_PREFIX,
 ];
 
 /// 默认重要消息分类维度。
@@ -177,5 +292,32 @@ mod tests {
         assert_eq!(capped.len(), 20);
         assert_eq!(capped.first().map(String::as_str), Some("分类1"));
         assert_eq!(capped.last().map(String::as_str), Some("分类20"));
+    }
+
+    #[test]
+    fn bot_policy_helpers_and_overrides() {
+        assert_eq!(parse_bool_flag("TRUE"), Some(true));
+        assert_eq!(parse_bool_flag(" 1 "), Some(true));
+        assert_eq!(parse_bool_flag("false"), Some(false));
+        assert_eq!(parse_bool_flag("0"), Some(false));
+        assert_eq!(parse_bool_flag("maybe"), None);
+
+        assert_eq!(normalize_command_prefix("/"), Some("/".into()));
+        assert_eq!(normalize_command_prefix("!bot"), Some("!bot".into()));
+        assert_eq!(normalize_command_prefix(""), None);
+        assert_eq!(normalize_command_prefix(" "), None);
+        assert_eq!(normalize_command_prefix("/ "), None);
+        assert_eq!(normalize_command_prefix("a\nb"), None);
+        assert_eq!(normalize_command_prefix("12345"), None);
+
+        let mut ov = BTreeMap::new();
+        ov.insert(BOT_ENABLED.into(), "false".into());
+        ov.insert(BOT_SEND_ONLY_ALLOW_GROUP.into(), "true".into());
+        ov.insert(BOT_COMMAND_PREFIX.into(), "!".into());
+        let p = BotPolicy::from_overrides(&ov);
+        assert!(!p.enabled);
+        assert!(p.send_only_allow_group);
+        assert_eq!(p.command_prefix, "!");
+        assert!(p.owner_only);
     }
 }

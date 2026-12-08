@@ -178,11 +178,16 @@ impl Config {
         if self.owner.qq.trim().is_empty() {
             anyhow::bail!("owner.qq 不能为空");
         }
-        if self.onebot.small.role != "interactive" {
-            anyhow::bail!("onebot.small.role 必须为 interactive");
+        if !matches!(
+            self.onebot.small.role.as_str(),
+            "interactive" | "bidirectional" | "send_only" | "receive_only"
+        ) {
+            anyhow::bail!(
+                "onebot.small.role 必须为 interactive / bidirectional / send_only / receive_only"
+            );
         }
-        if self.onebot.big.role != "readonly" {
-            anyhow::bail!("onebot.big.role 必须为 readonly");
+        if !matches!(self.onebot.big.role.as_str(), "readonly" | "receive_only") {
+            anyhow::bail!("onebot.big.role 必须为 readonly 或 receive_only");
         }
         match self.vision.mode.as_str() {
             "off" | "fallback" | "always" => {}
@@ -260,4 +265,65 @@ fn default_max_tool_rounds() -> usize {
 }
 fn default_tool_timeout() -> u64 {
     5_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg(small_role: &str, big_role: &str) -> Config {
+        Config {
+            server: ServerConfig {
+                bind: "127.0.0.1:8080".into(),
+                token: "tok".into(),
+                data_dir: PathBuf::from("data"),
+                media_dir: PathBuf::from("media"),
+            },
+            onebot: OneBotConfig {
+                ws_bind: "127.0.0.1:6199".into(),
+                small: OneBotAccount {
+                    ws_path: "/onebot/small".into(),
+                    http: "http://127.0.0.1:5700".into(),
+                    access_token: None,
+                    send: None,
+                    role: small_role.into(),
+                },
+                big: OneBotAccount {
+                    ws_path: "/onebot/big".into(),
+                    http: "http://127.0.0.1:5701".into(),
+                    access_token: None,
+                    send: None,
+                    role: big_role.into(),
+                },
+            },
+            owner: OwnerConfig { qq: "10001".into() },
+            ingest: IngestConfig::default(),
+            filter: FilterConfig::default(),
+            llm: LlmConfig {
+                base_url: String::new(),
+                api_key_file: PathBuf::from("key"),
+                text_model: String::new(),
+                vision_model: None,
+                timeout_ms: 1000,
+            },
+            vision: VisionConfig::default(),
+            push: PushConfig::default(),
+            qa: QaConfig::default(),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_compatible_onebot_roles_and_rejects_invalid() {
+        for small_role in ["interactive", "bidirectional", "send_only", "receive_only"] {
+            for big_role in ["readonly", "receive_only"] {
+                assert!(
+                    sample_cfg(small_role, big_role).validate().is_ok(),
+                    "应兼容 small={small_role}, big={big_role}"
+                );
+            }
+        }
+        assert!(sample_cfg("readonly", "readonly").validate().is_err());
+        assert!(sample_cfg("interactive", "interactive").validate().is_err());
+        assert!(sample_cfg("interactive", "send_only").validate().is_err());
+    }
 }

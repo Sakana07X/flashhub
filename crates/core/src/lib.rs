@@ -1,6 +1,7 @@
 //! FlashHub 领域核心：配置、模型、OneBot、来源、规则、聚合、LLM、推送、存储。
 
 pub mod aggregate;
+pub mod bot;
 pub mod config;
 pub mod devices;
 pub mod filter;

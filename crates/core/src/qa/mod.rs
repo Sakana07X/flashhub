@@ -125,7 +125,7 @@ impl ReplyTarget {
 }
 
 /// 发送并把结果写进出站审计表，失败仍向上传播。
-async fn send_and_log(
+pub async fn send_and_log(
     pool: &SqlitePool,
     api: &Sender,
     target: &ReplyTarget,

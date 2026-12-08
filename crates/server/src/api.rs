@@ -35,7 +35,7 @@ fn escape_like(s: &str) -> String {
     out
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
     let hb = Sha256::digest(b.as_bytes());
     ha.as_slice().ct_eq(hb.as_slice()).into()
@@ -494,6 +494,7 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
             "keywords": hot.filter.keywords,
             "group_allow": hot.filter.group_allow,
         },
+        "bot": hot.bot,
         "onebot": {
             "ws_bind": st.cfg.onebot.ws_bind,
             "small_http": st.cfg.onebot.small.http,
@@ -653,7 +654,7 @@ mod tests {
     };
     use flash_hub_core::devices;
     use flash_hub_core::onebot::api::OneBotHttp;
-    use flash_hub_core::onebot::ws_sink::{Sender, WsSink};
+    use flash_hub_core::onebot::ws_sink::{OneBotRegistry, Sender};
     use flash_hub_core::push::PushService;
     use flash_hub_core::store;
     use serde_json::Value;
@@ -712,9 +713,12 @@ mod tests {
         };
 
         let hot = hotcfg::build(&cfg, &BTreeMap::new()).cfg;
-        let ws_small = WsSink::new();
+        let onebot = OneBotRegistry::new();
         let onebot_http = OneBotHttp::new(&cfg.onebot.small.http, None).expect("onebot");
-        let sender = Sender::Http(onebot_http);
+        let sender = Sender::Registry {
+            registry: onebot.clone(),
+            fallback_http: Some(onebot_http),
+        };
         let pusher = PushService::new(
             pool.clone(),
             hot.push.clone(),
@@ -734,8 +738,7 @@ mod tests {
             push: Arc::new(Mutex::new(pusher)),
             collector_token: None,
             pair_limiter: PairRateLimiter::default(),
-            ws_small,
-            sender,
+            onebot,
             updater,
         };
 
@@ -1178,5 +1181,92 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(after_unmark["counts"]["unhandled"], 3);
         assert_eq!(after_unmark["counts"]["by_category"]["活动"], 1);
+    }
+
+    #[tokio::test]
+    async fn settings_bot_policy_roundtrip_and_validation() {
+        let (app, st) = test_app().await;
+
+        let (s, initial) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            initial["bot"],
+            json!({
+                "enabled": true,
+                "builtin_commands": true,
+                "llm_qa": true,
+                "allow_private": true,
+                "allow_group": true,
+                "send_only_allow_group": false,
+                "group_require_at_or_prefix": true,
+                "owner_only": true,
+                "command_prefix": "/",
+            })
+        );
+
+        for bad_prefix in ["", " ", "/ ", "a b", "12345", "\n"] {
+            let (s, v) = call_json(
+                &app,
+                Method::PUT,
+                "/api/settings",
+                Some(MASTER_TOKEN),
+                Some(json!({ "bot_command_prefix": bad_prefix })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "前缀 {bad_prefix:?} 应被拒");
+            assert_eq!(v["error"]["code"], "VALIDATION");
+        }
+
+        let (s, saved) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({
+                "bot_enabled": false,
+                "bot_builtin_commands": false,
+                "bot_llm_qa": false,
+                "bot_allow_private": false,
+                "bot_allow_group": false,
+                "bot_send_only_allow_group": true,
+                "bot_group_require_at_or_prefix": false,
+                "bot_owner_only": false,
+                "bot_command_prefix": "!"
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["saved"].as_array().unwrap().len(), 9);
+
+        let snap = st.snapshot().await;
+        assert!(!snap.bot.enabled);
+        assert!(!snap.bot.builtin_commands);
+        assert!(!snap.bot.llm_qa);
+        assert!(!snap.bot.allow_private);
+        assert!(!snap.bot.allow_group);
+        assert!(snap.bot.send_only_allow_group);
+        assert!(!snap.bot.group_require_at_or_prefix);
+        assert!(!snap.bot.owner_only);
+        assert_eq!(snap.bot.command_prefix, "!");
+
+        let (s, after) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            after["bot"],
+            json!({
+                "enabled": false,
+                "builtin_commands": false,
+                "llm_qa": false,
+                "allow_private": false,
+                "allow_group": false,
+                "send_only_allow_group": true,
+                "group_require_at_or_prefix": false,
+                "owner_only": false,
+                "command_prefix": "!",
+            })
+        );
     }
 }

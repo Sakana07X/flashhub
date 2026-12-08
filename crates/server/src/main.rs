@@ -11,16 +11,19 @@ mod update_api;
 use crate::state::{AppState, PairRateLimiter, Stats};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use flash_hub_core::aggregate::Aggregator;
+use flash_hub_core::bot::{self, BotRouteContext};
 use flash_hub_core::filter::{Decision, evaluate};
 use flash_hub_core::ingest::{Ingest, IngestOutcome};
 use flash_hub_core::llm::client::LlmClient;
+use flash_hub_core::onebot::AccountMode;
 use flash_hub_core::onebot::api::OneBotHttp;
 use flash_hub_core::onebot::event::Event;
-use flash_hub_core::onebot::ws_sink::{ActionReq, Sender, WsSink};
+use flash_hub_core::onebot::ws_sink::{ActionReq, OneBotRegistry, Sender};
 use flash_hub_core::push::{PushPayload, PushService};
 use flash_hub_core::rules;
 use flash_hub_core::sources::{self, SourceStatus};
@@ -103,12 +106,16 @@ async fn main() -> anyhow::Result<()> {
         &cfg.onebot.small.http,
         cfg.onebot.small.access_token.clone(),
     )?;
-    // 反向 WS 发送槽：small 账号的 socket 连上后挂载；配置 send = "http" 时退回 HTTP。
-    let ws_small = WsSink::new();
-    let sender = if cfg.onebot.small.send.as_deref() == Some("http") {
-        Sender::Http(onebot_http.clone())
+    // 通用多实例注册表：优先走在线且启用推送的可发送实例；配置 send = "http" 时在无在线实例时回退 HTTP。
+    let onebot = OneBotRegistry::new();
+    let fallback_http = if cfg.onebot.small.send.as_deref() == Some("http") {
+        Some(onebot_http.clone())
     } else {
-        Sender::Ws(ws_small.clone())
+        None
+    };
+    let sender = Sender::Registry {
+        registry: onebot.clone(),
+        fallback_http,
     };
 
     let pusher = PushService::new(
@@ -139,8 +146,7 @@ async fn main() -> anyhow::Result<()> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         pair_limiter: PairRateLimiter::default(),
-        ws_small: ws_small.clone(),
-        sender: sender.clone(),
+        onebot,
         updater,
     };
 
@@ -151,9 +157,7 @@ async fn main() -> anyhow::Result<()> {
 
     let api_app = build_api_router(state.clone());
 
-    let ws_app = Router::new()
-        .route("/onebot/{account}", get(onebot_ws))
-        .with_state(state);
+    let ws_app = build_ws_router(state);
 
     let api_listener = tokio::net::TcpListener::bind(api_addr).await?;
     let ws_listener = tokio::net::TcpListener::bind(ws_addr).await?;
@@ -413,6 +417,17 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
     let collectors = collector_api::list_collectors(&s.pool, now_ms())
         .await
         .unwrap_or_default();
+    let small_state = if s.onebot.is_connected("small").await {
+        "online"
+    } else {
+        "offline"
+    };
+    let big_state = if s.onebot.is_connected("big").await {
+        "online"
+    } else {
+        "offline"
+    };
+    let instances = s.onebot.snapshots().await;
 
     Json(json!({
         "ok": true,
@@ -425,7 +440,7 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
         "aggregate": { "pending_windows": pending, "batches": st.batches },
         "llm": { "enabled": s.snapshot().await.llm.is_some(), "judged": st.judged, "important": st.important, "failed": st.judge_failed },
         "rules": rules,
-        "onebot": {"small": "unknown", "big": "unknown"},
+        "onebot": { "small": small_state, "big": big_state, "instances": instances },
         "collectors": collectors,
     }))
 }
@@ -461,36 +476,279 @@ async fn patch_source(
     }
 }
 
+pub(crate) fn build_ws_router(state: AppState) -> Router {
+    Router::new()
+        .route("/onebot/{account}", get(onebot_ws))
+        .with_state(state)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OneBotWsQuery {
+    access_token: Option<String>,
+    mode: Option<String>,
+    push: Option<String>,
+    bot: Option<String>,
+    relay_ingested: Option<String>,
+}
+
+struct OneBotConnParams {
+    account: String,
+    mode: AccountMode,
+    use_for_push: bool,
+    bot_enabled: bool,
+    relay_ingested: bool,
+}
+
+fn is_valid_instance_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn header_or_query<'a>(
+    headers: &'a HeaderMap,
+    header_name: &str,
+    query_val: Option<&'a str>,
+) -> Option<&'a str> {
+    headers
+        .get(header_name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| query_val.map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn ws_err(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({ "ok": false, "error": { "code": code, "message": message } })),
+    )
+        .into_response()
+}
+
+fn extract_self_id(v: &Value) -> Option<String> {
+    match v.get("self_id") {
+        Some(Value::Number(n)) => n.as_i64().filter(|&id| id > 0).map(|id| id.to_string()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed != "0" {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 async fn onebot_ws(
     ws: WebSocketUpgrade,
     Path(account): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<OneBotWsQuery>,
     State(st): State<AppState>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, account, st))
+    if !is_valid_instance_id(&account) {
+        return ws_err(
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "OneBot 实例 ID 必须为 1-32 位字母、数字、下划线或连字符",
+        );
+    }
+
+    let bearer_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_access_token = query
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let collector_header = headers
+        .get("x-collector-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let static_cfg = match account.as_str() {
+        "small" => Some(&st.cfg.onebot.small),
+        "big" => Some(&st.cfg.onebot.big),
+        _ => None,
+    };
+
+    if let Some(acct_cfg) = static_cfg {
+        if let Some(expected) = acct_cfg
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let access_ok = bearer_token
+                .map(|t| api::constant_time_eq(t, expected))
+                .unwrap_or(false)
+                || query_access_token
+                    .map(|t| api::constant_time_eq(t, expected))
+                    .unwrap_or(false);
+            let collector_ok = st
+                .collector_token
+                .as_deref()
+                .and_then(|ct| collector_header.map(|h| api::constant_time_eq(h, ct)))
+                .unwrap_or(false);
+            if !access_ok && !collector_ok {
+                return ws_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "OneBot 鉴权失败");
+            }
+        }
+    } else {
+        let Some(expected_collector) = st.collector_token.as_deref() else {
+            return ws_err(
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "动态 OneBot 实例鉴权失败：服务端未配置采集令牌",
+            );
+        };
+        let authed = collector_header
+            .map(|h| api::constant_time_eq(h, expected_collector))
+            .unwrap_or(false)
+            || bearer_token
+                .map(|b| api::constant_time_eq(b, expected_collector))
+                .unwrap_or(false);
+        if !authed {
+            return ws_err(
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "动态 OneBot 实例鉴权失败",
+            );
+        }
+    }
+
+    let static_mode = static_cfg.and_then(|c| AccountMode::parse(&c.role));
+    let locked_readonly = account == "big" || static_mode == Some(AccountMode::ReceiveOnly);
+
+    let (mode, use_for_push, bot_enabled) = if locked_readonly {
+        // 静态只读账号硬锁定 ReceiveOnly，无视任何提权请求头或查询参数。
+        (AccountMode::ReceiveOnly, false, false)
+    } else {
+        let mode = match header_or_query(&headers, "x-onebot-mode", query.mode.as_deref()) {
+            Some(raw) => match AccountMode::parse(raw) {
+                Some(m) => m,
+                None => {
+                    return ws_err(
+                        StatusCode::BAD_REQUEST,
+                        "VALIDATION",
+                        "x-onebot-mode 仅支持 receive_only / bidirectional / send_only",
+                    );
+                }
+            },
+            None => {
+                if account == "small" {
+                    static_mode.unwrap_or(AccountMode::Bidirectional)
+                } else {
+                    AccountMode::ReceiveOnly
+                }
+            }
+        };
+
+        let push_flag = match header_or_query(&headers, "x-onebot-push", query.push.as_deref()) {
+            Some(raw) => match flash_hub_core::runtime::parse_bool_flag(raw) {
+                Some(b) => b,
+                None => {
+                    return ws_err(
+                        StatusCode::BAD_REQUEST,
+                        "VALIDATION",
+                        "x-onebot-push 必须为布尔值",
+                    );
+                }
+            },
+            None => mode.can_send(),
+        };
+
+        let bot_flag = match header_or_query(&headers, "x-onebot-bot", query.bot.as_deref()) {
+            Some(raw) => match flash_hub_core::runtime::parse_bool_flag(raw) {
+                Some(b) => b,
+                None => {
+                    return ws_err(
+                        StatusCode::BAD_REQUEST,
+                        "VALIDATION",
+                        "x-onebot-bot 必须为布尔值",
+                    );
+                }
+            },
+            None => mode.can_send(),
+        };
+
+        (
+            mode,
+            mode.can_send() && push_flag,
+            mode.can_send() && bot_flag,
+        )
+    };
+
+    let relay_ingested = match header_or_query(
+        &headers,
+        "x-onebot-relay-ingested",
+        query.relay_ingested.as_deref(),
+    ) {
+        Some(raw) => match flash_hub_core::runtime::parse_bool_flag(raw) {
+            Some(b) => b,
+            None => {
+                return ws_err(
+                    StatusCode::BAD_REQUEST,
+                    "VALIDATION",
+                    "x-onebot-relay-ingested 必须为布尔值",
+                );
+            }
+        },
+        None => false,
+    };
+
+    let params = OneBotConnParams {
+        account,
+        mode,
+        use_for_push,
+        bot_enabled,
+        relay_ingested,
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, params, st))
 }
 
-async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
-    let role = match account.as_str() {
-        "small" => "interactive",
-        "big" => "readonly",
-        _ => {
-            tracing::warn!(%account, "未知 OneBot 账号路径");
-            let _ = socket.send(WsMessage::Close(None)).await;
-            return;
-        }
-    };
+async fn handle_socket(socket: WebSocket, params: OneBotConnParams, st: AppState) {
+    let OneBotConnParams {
+        account,
+        mode,
+        use_for_push,
+        bot_enabled,
+        relay_ingested,
+    } = params;
 
-    let ingest = Ingest::new(st.pool.clone(), st.snapshot().await.owner_qq.clone());
-    tracing::info!(%account, %role, "OneBot 实例已连接");
+    tracing::info!(
+        %account,
+        mode = mode.as_str(),
+        use_for_push,
+        bot_enabled,
+        relay_ingested,
+        "OneBot 实例已连接"
+    );
 
     let (mut sink, mut stream) = socket.split();
-    let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<ActionReq>(128);
-    // 只有 small 账号会把反向 WS 当作发送通道挂上去。
-    let conn_id = if account == "small" {
-        Some(st.ws_small.attach(action_tx).await)
+    let (action_tx, mut action_rx) = if mode.can_send() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<ActionReq>(128);
+        (Some(tx), Some(rx))
     } else {
-        None
+        (None, None)
     };
+    let (instance_sink, conn_id) = st
+        .onebot
+        .register(account.clone(), mode, use_for_push, bot_enabled, action_tx)
+        .await;
+
     loop {
         let msg = tokio::select! {
             maybe = stream.next() => match maybe {
@@ -501,7 +759,12 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
                 }
                 None => break,
             },
-            Some(req) = action_rx.recv() => {
+            Some(req) = async {
+                match action_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 if let Err(e) = sink.send(WsMessage::Text(req.payload.to_string().into())).await {
                     tracing::warn!(error = %e, "OneBot action 回写失败");
                     break;
@@ -512,81 +775,79 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
         match msg {
             WsMessage::Text(t) => {
                 let text = t.as_str();
-                // 带 echo 的是 action 响应，先交给等待方，别当事件解析。
-                if let Ok(v) = serde_json::from_str::<Value>(text)
-                    && let Some(echo) = v.get("echo").and_then(Value::as_str)
-                {
-                    let echo = echo.to_string();
-                    st.ws_small.resolve(&echo, v).await;
-                    continue;
+                if let Ok(v) = serde_json::from_str::<Value>(text) {
+                    if let Some(sid) = extract_self_id(&v) {
+                        st.onebot.update_self_id(&account, sid).await;
+                    }
+                    // 带 echo 的是 action 响应，先交给等待方，别当事件解析。
+                    if let Some(echo) = v.get("echo").and_then(Value::as_str).map(str::to_string) {
+                        instance_sink.resolve(&echo, v).await;
+                        continue;
+                    }
                 }
                 match serde_json::from_str::<Event>(text) {
                     Ok(ev) => {
-                        if let Some(q) =
-                            flash_hub_core::qa::pick(&ev, role, &st.snapshot().await.owner_qq)
-                        {
+                        let hot = st.snapshot().await;
+                        let ctx = BotRouteContext {
+                            instance_id: &account,
+                            mode,
+                            instance_bot_enabled: bot_enabled,
+                            owner_qq: &hot.owner_qq,
+                            policy: &hot.bot,
+                        };
+                        if let Some(action) = bot::route(&ev, &ctx) {
                             let pool = st.pool.clone();
-                            let llm = st.snapshot().await.llm.clone();
-                            let onebot = st.sender.clone();
-                            let qa_cfg = st.snapshot().await.qa.clone();
+                            let llm = hot.llm.clone();
+                            let qa_cfg = hot.qa.clone();
+                            let registry = st.onebot.clone();
+                            let reply_sink = instance_sink.clone();
+                            let policy = hot.bot.clone();
                             tokio::spawn(async move {
-                                let Some(llm) = llm else {
-                                    let _ = flash_hub_core::qa::send_text(
-                                        &onebot,
-                                        &q.target,
-                                        "问答未启用：缺少 LLM 配置",
-                                    )
-                                    .await;
-                                    return;
-                                };
-                                match flash_hub_core::qa::answer(&pool, &llm, &onebot, &qa_cfg, &q)
-                                    .await
-                                {
-                                    Ok(o) => {
-                                        tracing::info!(persona = %o.persona_id, chars = o.reply.chars().count(), "问答完成")
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "问答失败");
-                                        let _ = flash_hub_core::qa::send_text(
-                                            &onebot,
-                                            &q.target,
-                                            "问答失败，稍后再试",
-                                        )
-                                        .await;
-                                    }
-                                }
+                                bot::execute(
+                                    &pool,
+                                    llm.as_deref(),
+                                    &qa_cfg,
+                                    &registry,
+                                    &reply_sink,
+                                    &policy,
+                                    action,
+                                )
+                                .await;
                             });
                             continue;
                         }
-                        match ingest.handle(role, ev, text).await {
-                            Ok(IngestOutcome::Stored { id, message }) => {
-                                let decision = {
-                                    let rs = st.rules.read().await;
-                                    evaluate(&message, &st.snapshot().await.filter, &rs)
-                                };
-                                match decision {
-                                    Decision::Pass { reason } => {
-                                        st.stats.lock().await.passed += 1;
-                                        tracing::info!(id, %reason, "通过过滤");
-                                        let flushed = {
-                                            let mut agg = st.agg.lock().await;
-                                            agg.push(message, now_ms())
-                                        };
-                                        if let Some(b) = flushed {
-                                            tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                        if !relay_ingested && mode.can_ingest() {
+                            let ingest = Ingest::new(st.pool.clone(), hot.owner_qq.clone());
+                            match ingest.handle(mode.as_str(), ev, text).await {
+                                Ok(IngestOutcome::Stored { id, message }) => {
+                                    let decision = {
+                                        let rs = st.rules.read().await;
+                                        evaluate(&message, &hot.filter, &rs)
+                                    };
+                                    match decision {
+                                        Decision::Pass { reason } => {
+                                            st.stats.lock().await.passed += 1;
+                                            tracing::info!(id, %reason, "通过过滤");
+                                            let flushed = {
+                                                let mut agg = st.agg.lock().await;
+                                                agg.push(message, now_ms())
+                                            };
+                                            if let Some(b) = flushed {
+                                                tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                                            }
+                                        }
+                                        Decision::Reject { reason } => {
+                                            st.stats.lock().await.rejected += 1;
+                                            tracing::debug!(id, %reason, "被过滤");
                                         }
                                     }
-                                    Decision::Reject { reason } => {
-                                        st.stats.lock().await.rejected += 1;
-                                        tracing::debug!(id, %reason, "被过滤");
-                                    }
                                 }
+                                Ok(IngestOutcome::PendingSource) => {
+                                    tracing::info!(%account, "发现新的消息源，等待确认");
+                                }
+                                Ok(other) => tracing::trace!(?other, "跳过的消息"),
+                                Err(e) => tracing::warn!(error = %e, "入库失败"),
                             }
-                            Ok(IngestOutcome::PendingSource) => {
-                                tracing::info!(%account, "发现新的消息源，等待确认");
-                            }
-                            Ok(other) => tracing::trace!(?other, "跳过的消息"),
-                            Err(e) => tracing::warn!(error = %e, "入库失败"),
                         }
                     }
                     Err(e) => tracing::debug!(error = %e, "事件解析失败"),
@@ -598,8 +859,396 @@ async fn handle_socket(mut socket: WebSocket, account: String, st: AppState) {
         }
     }
 
-    if let Some(id) = conn_id {
-        st.ws_small.detach(id).await;
-    }
+    st.onebot.unregister(&account, conn_id).await;
     tracing::info!(%account, "OneBot 实例断开");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use flash_hub_core::config::{
+        Config, FilterConfig, IngestConfig, LlmConfig, OneBotAccount, OneBotConfig, OwnerConfig,
+        PushConfig, QaConfig, ServerConfig, VisionConfig,
+    };
+    use flash_hub_core::devices;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tower::ServiceExt;
+
+    const MASTER_TOKEN: &str = "srv-main-master-token";
+    const COLLECTOR_TOKEN: &str = "srv-collector-secret";
+
+    async fn test_state(collector_token: Option<&str>) -> AppState {
+        let dir =
+            std::env::temp_dir().join(format!("flashhub-ws-{}", devices::generate_device_id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pool = store::open(&dir.join("t.sqlite")).await.expect("open");
+        store::migrate(&pool).await.expect("migrate");
+        flash_hub_core::persona::store::ensure_default(&pool)
+            .await
+            .expect("default persona");
+
+        let cfg = Config {
+            server: ServerConfig {
+                bind: "127.0.0.1:0".into(),
+                token: MASTER_TOKEN.into(),
+                data_dir: dir.clone(),
+                media_dir: dir.join("media"),
+            },
+            onebot: OneBotConfig {
+                ws_bind: "127.0.0.1:0".into(),
+                small: OneBotAccount {
+                    ws_path: "/onebot/small".into(),
+                    http: "http://127.0.0.1:1".into(),
+                    access_token: Some("small-tok".into()),
+                    send: None,
+                    role: "interactive".into(),
+                },
+                big: OneBotAccount {
+                    ws_path: "/onebot/big".into(),
+                    http: "http://127.0.0.1:1".into(),
+                    access_token: None,
+                    send: None,
+                    role: "readonly".into(),
+                },
+            },
+            owner: OwnerConfig { qq: "10001".into() },
+            ingest: IngestConfig::default(),
+            filter: FilterConfig::default(),
+            llm: LlmConfig {
+                base_url: String::new(),
+                api_key_file: PathBuf::from("nonexistent"),
+                text_model: String::new(),
+                vision_model: None,
+                timeout_ms: 1000,
+            },
+            vision: VisionConfig::default(),
+            push: PushConfig::default(),
+            qa: QaConfig::default(),
+        };
+
+        let hot = hotcfg::build(&cfg, &BTreeMap::new()).cfg;
+        let onebot = OneBotRegistry::new();
+        let onebot_http = OneBotHttp::new(&cfg.onebot.small.http, None).expect("onebot");
+        let sender = Sender::Registry {
+            registry: onebot.clone(),
+            fallback_http: Some(onebot_http),
+        };
+        let pusher = PushService::new(pool.clone(), hot.push.clone(), hot.owner_qq.clone(), sender);
+        let updater = update_api::ServerUpdateManager::from_config(&cfg, &hot);
+
+        AppState {
+            pool,
+            started_at: std::time::Instant::now(),
+            cfg: Arc::new(cfg),
+            rules: Arc::new(RwLock::new(Vec::new())),
+            agg: Arc::new(Mutex::new(Aggregator::new(30_000))),
+            stats: Arc::new(Mutex::new(Stats::default())),
+            hot: Arc::new(RwLock::new(Arc::new(hot))),
+            push: Arc::new(Mutex::new(pusher)),
+            collector_token: collector_token.map(str::to_string),
+            pair_limiter: PairRateLimiter::default(),
+            onebot,
+            updater,
+        }
+    }
+
+    async fn spawn_ws_server(st: AppState) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_ws_router(st);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    async fn ws_handshake(
+        addr: SocketAddr,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<TcpStream, String> {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n"
+        );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write");
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).await.expect("read");
+            if n == 0 {
+                return Err(String::from_utf8_lossy(&buf).to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).to_string();
+        if head.starts_with("HTTP/1.1 101") {
+            Ok(stream)
+        } else {
+            Err(head)
+        }
+    }
+
+    async fn ws_send_text(stream: &mut TcpStream, text: &str) {
+        let payload = text.as_bytes();
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x81); // FIN + text
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).await.expect("ws write");
+    }
+
+    async fn ws_read_text(stream: &mut TcpStream) -> Option<String> {
+        loop {
+            let mut hdr = [0u8; 2];
+            if stream.read_exact(&mut hdr).await.is_err() {
+                return None;
+            }
+            let opcode = hdr[0] & 0x0f;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len_code = hdr[1] & 0x7f;
+            let len: usize = match len_code {
+                126 => {
+                    let mut b = [0u8; 2];
+                    stream.read_exact(&mut b).await.ok()?;
+                    u16::from_be_bytes(b) as usize
+                }
+                127 => {
+                    let mut b = [0u8; 8];
+                    stream.read_exact(&mut b).await.ok()?;
+                    u64::from_be_bytes(b) as usize
+                }
+                n => n as usize,
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                stream.read_exact(&mut m).await.ok()?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await.ok()?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            match opcode {
+                0x1 => return String::from_utf8(payload).ok(),
+                0x8 => return None,
+                0x9 => {
+                    // Ping -> Pong
+                    let mut pong = vec![0x8A, 0x80];
+                    pong.extend_from_slice(&[0, 0, 0, 0]);
+                    let _ = stream.write_all(&pong).await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn api_status(api: &Router) -> Value {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/status")
+            .header(header::AUTHORIZATION, format!("Bearer {MASTER_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let resp = api.clone().oneshot(req).await.expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("bytes");
+        serde_json::from_slice(&bytes).expect("json")
+    }
+
+    #[tokio::test]
+    async fn onebot_ws_auth_big_lock_relay_ingested_and_status_instances() {
+        let st = test_state(Some(COLLECTOR_TOKEN)).await;
+        let api = build_api_router(st.clone());
+        let (addr, srv) = spawn_ws_server(st.clone()).await;
+
+        // 1. 非法实例 ID 返回 400
+        let bad_id = ws_handshake(
+            addr,
+            "/onebot/bad$id",
+            &[("x-collector-token", COLLECTOR_TOKEN)],
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_id.starts_with("HTTP/1.1 400"), "实际：{bad_id}");
+
+        // 2. 动态实例未带采集令牌返回 401
+        let unauth = ws_handshake(addr, "/onebot/bot-main", &[])
+            .await
+            .unwrap_err();
+        assert!(unauth.starts_with("HTTP/1.1 401"), "实际：{unauth}");
+
+        // 3. 静态 big 账号即使带提权头也硬锁定 receive_only，且绝不触发机器人发送
+        let mut big_ws = ws_handshake(
+            addr,
+            "/onebot/big",
+            &[
+                ("x-onebot-mode", "bidirectional"),
+                ("x-onebot-push", "true"),
+                ("x-onebot-bot", "true"),
+            ],
+        )
+        .await
+        .expect("big 应能连接");
+
+        // 4. 动态实例 bot-main 携采集令牌连接（bidirectional + relay_ingested=1）
+        let mut bot_ws = ws_handshake(
+            addr,
+            "/onebot/bot-main",
+            &[
+                ("x-collector-token", COLLECTOR_TOKEN),
+                ("x-onebot-mode", "bidirectional"),
+                ("x-onebot-push", "true"),
+                ("x-onebot-bot", "true"),
+                ("x-onebot-relay-ingested", "1"),
+            ],
+        )
+        .await
+        .expect("bot-main 应能连接");
+
+        // 等待注册完成并上报 self_id
+        ws_send_text(
+            &mut bot_ws,
+            r#"{"post_type":"meta_event","meta_event_type":"heartbeat","self_id":200000000}"#,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let status_v = api_status(&api).await;
+        assert_eq!(status_v["onebot"]["big"], "online");
+        assert_eq!(status_v["onebot"]["small"], "offline");
+        let instances = status_v["onebot"]["instances"].as_array().unwrap();
+        assert_eq!(instances.len(), 2);
+
+        let big_snap = instances.iter().find(|i| i["id"] == "big").unwrap();
+        assert_eq!(big_snap["mode"], "receive_only");
+        assert_eq!(big_snap["connected"], true);
+        assert_eq!(big_snap["can_send"], false);
+        assert_eq!(big_snap["use_for_push"], false);
+        assert_eq!(big_snap["bot_enabled"], false);
+
+        let bot_snap = instances.iter().find(|i| i["id"] == "bot-main").unwrap();
+        assert_eq!(bot_snap["mode"], "bidirectional");
+        assert_eq!(bot_snap["connected"], true);
+        assert_eq!(bot_snap["self_id"], "200000000");
+        assert_eq!(bot_snap["can_send"], true);
+        assert_eq!(bot_snap["use_for_push"], true);
+        assert_eq!(bot_snap["bot_enabled"], true);
+        assert!(bot_snap["connected_at"].as_i64().unwrap() > 0);
+
+        // big 上发送 /ping 绝不会收到任何回写
+        ws_send_text(
+            &mut big_ws,
+            r#"{"post_type":"message","message_type":"private","self_id":300,"user_id":10001,"message_id":"b1","time":1700000001,"message":[{"type":"text","data":{"text":"/ping"}}]}"#,
+        )
+        .await;
+        let big_reply =
+            tokio::time::timeout(Duration::from_millis(120), ws_read_text(&mut big_ws)).await;
+        assert!(big_reply.is_err(), "big 不应收到任何发送动作");
+
+        // bot-main 开启了 relay_ingested=1，群消息不入库也不新建待确认来源
+        ws_send_text(
+            &mut bot_ws,
+            r#"{"post_type":"message","message_type":"group","self_id":200000000,"user_id":99999,"group_id":777001,"message_id":"g1","time":1700000002,"message":[{"type":"text","data":{"text":"这是一条已由relay入库的群消息"}}]}"#,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let msg_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM messages")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let src_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sources")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(msg_cnt.0, 0);
+        assert_eq!(src_cnt.0, 0);
+
+        // bot-main 上主人发 /ping，应经同一个实例 WS 收到 send_private_msg
+        ws_send_text(
+            &mut bot_ws,
+            r#"{"post_type":"message","message_type":"private","self_id":200000000,"user_id":10001,"message_id":"p1","time":1700000003,"message":[{"type":"text","data":{"text":"/ping"}}]}"#,
+        )
+        .await;
+        let action_raw = tokio::time::timeout(Duration::from_secs(2), ws_read_text(&mut bot_ws))
+            .await
+            .expect("应收到 /ping 回复")
+            .expect("帧应合法");
+        let action_v: Value = serde_json::from_str(&action_raw).unwrap();
+        assert_eq!(action_v["action"], "send_private_msg");
+        assert_eq!(action_v["params"]["user_id"], "10001");
+        let reply_text = action_v["params"]["message"].as_str().unwrap();
+        assert_eq!(
+            reply_text,
+            format!(
+                "pong · FlashHub v{}（实例 bot-main）",
+                flash_hub_core::VERSION
+            )
+        );
+        let echo = action_v["echo"].as_str().unwrap();
+        ws_send_text(
+            &mut bot_ws,
+            &json!({"status":"ok","retcode":0,"data":{"message_id":888},"echo":echo}).to_string(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let outbound_rows = flash_hub_core::outbound::recent(&st.pool, 5).await.unwrap();
+        assert_eq!(outbound_rows.len(), 1);
+        assert_eq!(outbound_rows[0].status, "sent");
+        assert_eq!(outbound_rows[0].msg_id, Some(888));
+
+        // 断开 bot-main 与 big，/api/status 实时更新为 offline 且 instances 清空
+        drop(bot_ws);
+        drop(big_ws);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let after_drop = api_status(&api).await;
+        assert_eq!(after_drop["onebot"]["big"], "offline");
+        assert!(
+            after_drop["onebot"]["instances"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        srv.abort();
+    }
 }

@@ -2,7 +2,7 @@
 
 版本 0.1.0 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-08（v0.2.1 服务端在线更新）。
+最后同步：2026-12-08（通用多实例 OneBot v11 与服务端机器人策略热开关）。
 
 ---
 
@@ -94,16 +94,24 @@
 
 ### 2.1 OneBot v11（WebSocket，服务端）
 
-本服务是 WS **服务端**，协议端主动连入：
+本服务是 WS **服务端**，协议端主动连入通用端点 `/onebot/{id}`（`id` 须匹配 `^[a-zA-Z0-9_-]{1,32}$`）：
 
-    ws://127.0.0.1:6199/onebot/small   小号（role=interactive，可被问答接管）
-    ws://127.0.0.1:6199/onebot/big     大号（role=readonly，只读采集）
+    ws://127.0.0.1:6199/onebot/small       静态兼容小号（默认 bidirectional）
+    ws://127.0.0.1:6199/onebot/big         静态兼容大号（硬锁定 receive_only）
+    ws://127.0.0.1:6199/onebot/<id>        通用动态实例（默认 receive_only）
 
-- 鉴权：握手头 `Authorization: Bearer <onebot-token>` 或 query `?access_token=`
-- 接收 `post_type` = message / notice / meta_event；未知类型记日志后忽略
-- 幂等：`message_id` 唯一，重复投递不重复入库
-- 群消息一律走采集管线；私聊只有 `sender_id == owner.qq` 且实例 role=interactive 时进入问答
-- 出站调用走各实例的 OneBot HTTP API（`push.*_base`、`qa.*`）
+- 鉴权：
+  - 静态 `small` / `big`：若配置了 `access_token`，接受匹配的 `Authorization: Bearer <token>`、`?access_token=<token>` 或 `x-collector-token: <collector-token>`；
+  - 动态实例（非 `small` / `big`）：**必须**通过 `x-collector-token: <collector-token>` 或 `Authorization: Bearer <collector-token>` 匹配服务端 `ingest.collector_token_file`，否则返回 `401 UNAUTHORIZED`；
+- 连接参数（请求头优先，查询参数 `?mode=&push=&bot=&relay_ingested=` 回退）：
+  - `x-onebot-mode`：`receive_only`（只收不发，兼容 `readonly`）/ `bidirectional`（可收可发，兼容 `interactive`）/ `send_only`（只发不收）；动态实例缺省 `receive_only`，静态 `small` 缺省 `bidirectional`；
+  - `x-onebot-push`：布尔值（默认 `mode.can_send()`），是否参与重要消息推送路由；
+  - `x-onebot-bot`：布尔值（默认 `mode.can_send()`），是否启用该实例的机器人触发；
+  - `x-onebot-relay-ingested`：布尔值（默认 `false`），设为 `1` / `true` 时表示消息已由上游采集器入库，本连接仅运行机器人引擎而不重复入库；
+  - **静态只读锁定**：`big` 及 `config.toml` 中声明为 `readonly` / `receive_only` 的账号在服务端硬锁定 `mode=receive_only`、`use_for_push=false`、`bot_enabled=false`，忽略任何提权请求头或查询参数；
+- 接收 `post_type` = message / notice / meta_event；携带 `echo` 的响应自动交付当前实例 `WsSink`；
+- 幂等：`message_id` 唯一，重复投递不重复入库；`send_only` 实例硬跳过入库；
+- 机器人回复统一经由**收到该消息的同一个实例**反向 WS 发送并写入 `outbound` 审计表；推送优先路由至在线且启用推送的可发送实例。
 
 ### 2.2 POST /api/ingest（采集端）
 
@@ -187,10 +195,13 @@
          "filter":{"passed":0,"rejected":0},
          "aggregate":{"pending_windows":0,"batches":0},
          "llm":{"enabled":false,"judged":0,"important":0,"failed":0},
-         "onebot":{"small":"unknown","big":"unknown"},
+         "onebot":{"small":"online","big":"offline","instances":[
+           {"id":"small","mode":"bidirectional","connected":true,"self_id":"200000000",
+            "can_send":true,"use_for_push":true,"bot_enabled":true,"connected_at":1796670000000}
+         ]},
          "collectors":[]}
 
-`onebot` 取值 `unknown` / `online` / `offline`，由 WS 连接状态维护；`collectors` 与 `GET /api/collectors` 返回格式一致。
+`onebot.small` / `onebot.big` 取值 `online` / `offline`；`onebot.instances` 实时列出全部在线 OneBot v11 实例快照（含 `id`、`mode`、`connected`、`self_id`、`can_send`、`use_for_push`、`bot_enabled`、`connected_at`）；`collectors` 与 `GET /api/collectors` 返回格式一致。
 
 ### GET /api/sources
 
@@ -288,6 +299,9 @@
      "llm":{"base_url":"","text_model":"","vision_model":null,"enabled":false},
      "push":{"max_per_minute":6,"quiet_hours":["23:00-07:00"],"important_threshold":0.6},
      "filter":{"min_length":8,"keywords":["通知","截止"],"group_allow":[]},
+     "bot":{"enabled":true,"builtin_commands":true,"llm_qa":true,"allow_private":true,
+            "allow_group":true,"send_only_allow_group":false,"group_require_at_or_prefix":true,
+            "owner_only":true,"command_prefix":"/"},
      "qa":{"context_rounds":8}}
 
 - `owner_qq` 脱敏显示（前 2 后 2）
@@ -315,7 +329,16 @@
       "push_quiet_hours": ["23:00-07:00"],
       "push_important_threshold": 0.6,
       "filter_min_length": 8,
-      "filter_keywords": ["通知", "截止"]
+      "filter_keywords": ["通知", "截止"],
+      "bot_enabled": true,
+      "bot_builtin_commands": true,
+      "bot_llm_qa": true,
+      "bot_allow_private": true,
+      "bot_allow_group": true,
+      "bot_send_only_allow_group": false,
+      "bot_group_require_at_or_prefix": true,
+      "bot_owner_only": true,
+      "bot_command_prefix": "/"
     }
 
 校验（失败返回 400 VALIDATION，中文原因）：
@@ -330,6 +353,8 @@
 | `push_important_threshold` | 0-1 |
 | `filter_min_length` | ≤2000 |
 | `filter_keywords` | 去空去重后逗号拼接 |
+| `bot_enabled` / `bot_builtin_commands` / `bot_llm_qa` / `bot_allow_private` / `bot_allow_group` / `bot_send_only_allow_group` / `bot_group_require_at_or_prefix` / `bot_owner_only` | 布尔值，写入 `bot.*` 覆盖项并即时热生效 |
+| `bot_command_prefix` | 长度 1-4 字符，不能包含任何空白或控制字符 |
 
 响应：
 
@@ -492,7 +517,7 @@
 | 项 | 说明 |
 |---|---|
 | 会话键 `conv_key` | `qq:{self_id}:private:{uid}` 或 `qq:{self_id}:group:{gid}` |
-| `/reset` | 主人在会话里发 `/reset` 清空该会话上下文并回复确认 |
+| 机器人内置指令 | `help`、`ping`、`reset`、`ask <内容>`；仅主人：`status`、`important [N]`、`search <关键词>`、`sources`、`persona [名称或ID]` |
 | 推送文本 | 单条 `🔴 重要 · 群名` + 摘要 + `截止：xxx`；多条带序号 |
 | 静默 | `quiet_hours` 支持多区间与跨午夜，`tz_offset_minutes` 默认 480 |
 | LLM 判定 | 输出 JSON：`important` / `score` / `category` / `summary` / `action` / `deadline`；解析失败计入 `llm.failed` |
@@ -503,6 +528,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-08 | 升级 `/onebot/{id}` 通用多实例 WS 接入（`AccountMode` 三重收发模式、`big`/`readonly` 硬锁定、`x-onebot-*` 控制头、动态实例 `collector-token` 鉴权）、`GET /api/status` 返回实时 `onebot.instances[]`、`GET/PUT /api/settings` 新增 9 项 `bot.*` 策略热开关 |
 | 2026-12-08 | 新增服务端在线更新接口（`GET /api/update/status`、`PUT /api/update/config`、`POST /api/update/check`、`POST /api/update/apply`） |
 | 2026-12-08 | 新增自定义分类配置（`GET/PUT /api/settings`）、`GET /api/important` 筛选与统计计数、`PATCH /api/important/{id}` 已处理标记、`POST /api/collector/heartbeat` 与 `GET /api/collectors`（并回填 `GET /api/status`） |
 | 2026-12-07 | 加固：`POST /api/pair/claim` 请求体非法统一返回 `400 VALIDATION` 且不计入限频；设备令牌格式预筛、`last_seen_at` 60 秒写节流；设备名清洗控制字符；`collector-token` 说明更正为 `ingest.collector_token_file` |
