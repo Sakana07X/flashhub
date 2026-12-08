@@ -10,6 +10,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   KeyRound,
   Pencil,
   Play,
@@ -25,8 +26,9 @@ import {
   Wifi,
   X,
 } from 'lucide-vue-next'
-import { fmtTime } from '../api'
+import { fmtTime, getToken } from '../api'
 import {
+  captureWechatMediaKey,
   deleteOneBotInstance,
   formatDesktopError,
   getCollectorsStatus,
@@ -42,6 +44,7 @@ import {
   startWechatCollector,
   stopOneBotInstance,
   stopWechatCollector,
+  syncSessionToken,
   type DesktopCollectorsStatus,
   type DesktopPublicConfig,
   type OneBotInstanceInput,
@@ -65,10 +68,12 @@ const loading = ref(true)
 const savingInstance = ref(false)
 const wxToggleBusy = ref(false)
 const wxScanBusy = ref(false)
+const wxMediaBusy = ref(false)
 const wxProbeBusy = ref(false)
 const savingWechat = ref(false)
 const wechatConfigOpen = ref(false)
 const wechatConfigHeadingRef = ref<HTMLElement | null>(null)
+const wechatAdvancedDetailsRef = ref<HTMLDetailsElement | null>(null)
 const wechatTokenInputRef = ref<HTMLInputElement | null>(null)
 const wechatFormErr = ref('')
 const wechatShowCollectorToken = ref(false)
@@ -82,6 +87,7 @@ let pollTimer: number | null = null
 let pollInFlight = false
 let syncSeq = 0
 let loadInFlightCount = 0
+let disposed = false
 
 const msg = ref('')
 const err = ref('')
@@ -214,6 +220,7 @@ const wechatStatus = computed<WechatCollectorStatus>(() => {
     auto_start: Boolean(raw?.auto_start ?? desktopConfig.value?.wechat?.auto_start ?? false),
     running: Boolean(raw?.running ?? false),
     configured: Boolean(raw?.configured ?? false),
+    auth_mode: raw?.auth_mode,
     mode: normalizeWechatMode(raw?.mode ?? desktopConfig.value?.wechat?.mode),
     bridge_url: raw?.bridge_url || desktopConfig.value?.wechat?.bridge_url || 'http://127.0.0.1:9000',
     reachable: Boolean(raw?.reachable ?? false),
@@ -243,11 +250,11 @@ const wechatStatus = computed<WechatCollectorStatus>(() => {
 const wechatCapabilityItems = computed(() => {
   const caps = wechatStatus.value.capabilities
   return [
-    { key: 'key_found', label: '密钥就绪', active: caps.key_found, phase2: false },
-    { key: 'schema_ok', label: 'Schema 适配', active: caps.schema_ok, phase2: false },
-    { key: 'realtime', label: '实时增量', active: caps.realtime, phase2: false },
-    { key: 'history', label: '历史回填', active: caps.history, phase2: false },
-    { key: 'media', label: '图片解密 · 二期', active: caps.media, phase2: true },
+    { key: 'key_found', label: '密钥就绪', active: caps.key_found },
+    { key: 'schema_ok', label: 'Schema 适配', active: caps.schema_ok },
+    { key: 'realtime', label: '实时增量', active: caps.realtime },
+    { key: 'history', label: '历史回填', active: caps.history },
+    { key: 'media', label: '图片解密', active: caps.media },
   ]
 })
 
@@ -799,6 +806,10 @@ async function openWechatConfigForToken(guideMessage?: string) {
     wechatFormErr.value = ''
   }
   await nextTick()
+  if (wechatAdvancedDetailsRef.value) {
+    wechatAdvancedDetailsRef.value.open = true
+  }
+  await nextTick()
   wechatConfigHeadingRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   if (wechatTokenInputRef.value && !wechatTokenInputRef.value.disabled) {
     wechatTokenInputRef.value.focus({ preventScroll: true })
@@ -884,7 +895,7 @@ async function onToggleWechat() {
   if (!wasRunning && wechatStatus.value.mode === 'native' && !wechatStatus.value.configured) {
     msg.value = ''
     await openWechatConfigForToken(
-      '请先填写微信采集令牌（或先为任意 OneBot 实例配置采集令牌后自动复用），保存后即可启动采集。',
+      '请先登录服务器（或展开高级配置填写独立采集令牌），完成后即可启动采集。',
     )
     return
   }
@@ -923,6 +934,31 @@ async function onRescanWechatKeys() {
     err.value = formatDesktopError(e, '重新扫描微信密钥失败')
   } finally {
     wxScanBusy.value = false
+  }
+}
+
+async function onCaptureWechatMediaKey() {
+  if (wxMediaBusy.value) return
+  wxMediaBusy.value = true
+  err.value = ''
+  msg.value = ''
+  const reqSeq = ++syncSeq
+  try {
+    const nextStatus = await captureWechatMediaKey()
+    if (nextStatus && reqSeq === syncSeq) {
+      status.value = nextStatus
+    }
+    if (nextStatus?.wechat?.capabilities?.media) {
+      msg.value = '图片解密密钥捕获成功（仅驻留内存），后续新图片将自动解密'
+    } else {
+      err.value =
+        nextStatus?.wechat?.last_error ||
+        '暂未捕获到图片密钥：请先在微信窗口中点开任意两张图片，再点击此按钮重试'
+    }
+  } catch (e: unknown) {
+    err.value = formatDesktopError(e, '捕获微信图片密钥失败')
+  } finally {
+    wxMediaBusy.value = false
   }
 }
 
@@ -1040,8 +1076,15 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
+  if (tauriDesktop) {
+    const token = getToken()
+    if (token) {
+      await syncSessionToken(token)
+    }
+  }
+  if (disposed) return
   void loadAll()
   if (tauriDesktop) {
     document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1052,6 +1095,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
   clearManualKeyState()
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -1485,7 +1529,7 @@ onUnmounted(() => {
             <div class="space-y-1.5">
               <label class="block">
                 <span class="text-[12px] font-medium dim">
-                  服务端采集令牌（collector_token）
+                  服务端采集令牌（collector_token，选填）
                   <span v-if="form.has_collector_token" class="badge badge-ok ml-1">
                     已配置 {{ form.collector_token_masked || '****' }}
                   </span>
@@ -1498,7 +1542,7 @@ onUnmounted(() => {
                     :placeholder="
                       form.has_collector_token
                         ? '留空保留已保存令牌'
-                        : '与服务端配置的 collector_token 一致'
+                        : '留空默认使用当前桌面端登录身份'
                     "
                     autocorrect="off"
                     autocapitalize="none"
@@ -1515,7 +1559,9 @@ onUnmounted(() => {
                   </button>
                 </div>
               </label>
-              <p class="text-[11.5px] muted">留空保存将保留原令牌，输入新值将覆盖。</p>
+              <p class="text-[11.5px] muted">
+                选填 · 留空默认使用当前桌面端登录身份，无需手动填写；输入新值将覆盖为独立采集令牌。
+              </p>
             </div>
           </div>
 
@@ -1964,8 +2010,14 @@ onUnmounted(() => {
                 <span v-if="wechatStatus.mode === 'wx-bridge'" :class="wechatStatus.reachable ? 'badge badge-ok' : 'badge badge-warn'">
                   {{ wechatStatus.reachable ? 'Bridge 已连通' : 'Bridge 未连通' }}
                 </span>
-                <span v-if="!wechatStatus.configured" class="badge badge-warn">
-                  未配置采集令牌
+                <span
+                  v-if="wechatStatus.mode === 'native' && wechatStatus.configured"
+                  :class="wechatStatus.auth_mode === 'custom_token' ? 'badge badge-alt' : 'badge badge-ok'"
+                >
+                  {{ wechatStatus.auth_mode === 'custom_token' ? '独立令牌' : '已关联登录身份' }}
+                </span>
+                <span v-else-if="!wechatStatus.configured" class="badge">
+                  待关联登录身份
                 </span>
               </div>
 
@@ -2029,6 +2081,17 @@ onUnmounted(() => {
               >
                 <ScanSearch class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{{ wxScanBusy ? '扫描中…' : '重新扫描密钥' }}</span>
+              </button>
+
+              <button
+                v-if="wechatStatus.mode === 'native'"
+                type="button"
+                class="btn min-h-[40px]"
+                :disabled="wxMediaBusy"
+                @click="onCaptureWechatMediaKey"
+              >
+                <ImageIcon class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{{ wxMediaBusy ? '捕获中…' : '捕获图片密钥' }}</span>
               </button>
 
               <button
@@ -2115,14 +2178,13 @@ onUnmounted(() => {
             </span>
           </div>
 
-          <!-- 未配置采集令牌快捷引导 -->
+          <!-- 未关联登录身份温和提示 -->
           <div
             v-if="wechatStatus.mode === 'native' && !wechatStatus.configured"
-            class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px]"
-            style="border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)"
+            class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-2.5 text-[12px] dim"
           >
             <span class="min-w-0 flex-1 leading-5">
-              尚未配置微信采集令牌（也可先为任意 OneBot 实例配置采集令牌后自动复用）。完成配置并保存后即可启动采集。
+              请先登录服务器（或展开高级配置填写独立采集令牌）。
             </span>
             <button
               type="button"
@@ -2130,7 +2192,7 @@ onUnmounted(() => {
               @click="openWechatConfigForToken()"
             >
               <KeyRound class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>去配置采集令牌</span>
+              <span>展开高级配置</span>
             </button>
           </div>
 
@@ -2427,97 +2489,39 @@ onUnmounted(() => {
                 </label>
               </div>
 
-              <!-- 参数区：回填窗口 + 采集令牌 -->
-              <div class="grid gap-3 sm:grid-cols-2">
-                <div class="space-y-1">
-                  <label for="wechat-backfill-hours" class="block text-[12px] font-medium dim">
-                    首次回填窗口（小时，0–168）
-                  </label>
-                  <input
-                    id="wechat-backfill-hours"
-                    v-model="wechatBackfillInput"
-                    name="backfill_hours"
-                    type="text"
-                    inputmode="numeric"
-                    class="field min-h-[44px] font-mono text-[13px]"
-                    placeholder="24"
-                    :aria-describedby="
-                      wechatBackfillError
-                        ? 'wechat-backfill-err wechat-backfill-help'
-                        : 'wechat-backfill-help'
-                    "
-                    :aria-invalid="wechatBackfillError ? 'true' : undefined"
-                    @input="wechatFormErr = ''"
-                  />
-                  <p
-                    v-if="wechatBackfillError"
-                    id="wechat-backfill-err"
-                    role="alert"
-                    class="text-[11.5px]"
-                    style="color: var(--danger)"
-                  >
-                    {{ wechatBackfillError }}
-                  </p>
-                  <p id="wechat-backfill-help" class="text-[11.5px] leading-4 muted">
-                    仅用于首次启动初始化游标，避免一次性导入海量历史记录（默认 24 小时，填 0 表示仅从启动时刻起采集）。
-                  </p>
-                </div>
-
-                <div class="space-y-1.5">
-                  <label for="wechat-collector-token" class="block text-[12px] font-medium dim">
-                    采集令牌（collector_token，选填）
-                    <span
-                      v-if="wechatForm.has_collector_token && !wechatForm.clear_collector_token"
-                      class="badge badge-ok ml-1"
-                    >
-                      已配置 {{ wechatForm.collector_token_masked || '****' }}
-                    </span>
-                  </label>
-                  <div class="flex gap-2">
-                    <input
-                      id="wechat-collector-token"
-                      ref="wechatTokenInputRef"
-                      v-model="wechatForm.collector_token"
-                      name="wechat_collector_token"
-                      :type="wechatShowCollectorToken ? 'text' : 'password'"
-                      :disabled="wechatForm.clear_collector_token"
-                      class="field min-h-[44px] flex-1 font-mono text-[13px] disabled:opacity-50"
-                      :placeholder="
-                        wechatForm.has_collector_token
-                          ? '留空保留已保存令牌'
-                          : '留空将自动复用首条 OneBot 实例令牌'
-                      "
-                      autocomplete="off"
-                      autocorrect="off"
-                      autocapitalize="none"
-                      spellcheck="false"
-                    />
-                    <button
-                      type="button"
-                      class="btn min-h-[44px] shrink-0"
-                      :aria-pressed="wechatShowCollectorToken ? 'true' : 'false'"
-                      :aria-label="wechatShowCollectorToken ? '隐藏微信采集令牌' : '显示微信采集令牌'"
-                      @click="wechatShowCollectorToken = !wechatShowCollectorToken"
-                    >
-                      <EyeOff v-if="wechatShowCollectorToken" class="h-4 w-4" aria-hidden="true" />
-                      <Eye v-else class="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  </div>
-                  <label
-                    v-if="wechatForm.has_collector_token"
-                    class="inline-flex min-h-[32px] cursor-pointer items-center gap-2 text-[12px] muted"
-                  >
-                    <input
-                      v-model="wechatForm.clear_collector_token"
-                      type="checkbox"
-                      class="h-4 w-4 accent-[var(--danger)]"
-                    />
-                    <span>清除单独令牌（改回复用首条 OneBot 令牌）</span>
-                  </label>
-                  <p v-else class="text-[11.5px] leading-4 muted">
-                    留空时自动复用首条 OneBot 采集令牌；也可在此单独指定。
-                  </p>
-                </div>
+              <!-- 参数区：回填窗口 -->
+              <div class="space-y-1">
+                <label for="wechat-backfill-hours" class="block text-[12px] font-medium dim">
+                  首次回填窗口（小时，0–168）
+                </label>
+                <input
+                  id="wechat-backfill-hours"
+                  v-model="wechatBackfillInput"
+                  name="backfill_hours"
+                  type="text"
+                  inputmode="numeric"
+                  class="field min-h-[44px] font-mono text-[13px] sm:max-w-xs"
+                  placeholder="24"
+                  :aria-describedby="
+                    wechatBackfillError
+                      ? 'wechat-backfill-err wechat-backfill-help'
+                      : 'wechat-backfill-help'
+                  "
+                  :aria-invalid="wechatBackfillError ? 'true' : undefined"
+                  @input="wechatFormErr = ''"
+                />
+                <p
+                  v-if="wechatBackfillError"
+                  id="wechat-backfill-err"
+                  role="alert"
+                  class="text-[11.5px]"
+                  style="color: var(--danger)"
+                >
+                  {{ wechatBackfillError }}
+                </p>
+                <p id="wechat-backfill-help" class="text-[11.5px] leading-4 muted">
+                  仅用于首次启动初始化游标，避免一次性导入海量历史记录（默认 24 小时，填 0 表示仅从启动时刻起采集）。
+                </p>
               </div>
 
               <!-- wx-bridge 地址（仅桥接模式显示） -->
@@ -2544,13 +2548,73 @@ onUnmounted(() => {
               </div>
 
               <!-- 可选高级覆写（折叠） -->
-              <details class="group rounded-xl border border-[var(--line)] px-3.5 py-2.5">
+              <details
+                ref="wechatAdvancedDetailsRef"
+                class="group rounded-xl border border-[var(--line)] px-3.5 py-2.5"
+              >
                 <summary class="flex cursor-pointer list-none items-center justify-between gap-2 text-[12px] font-medium dim select-none [&::-webkit-details-marker]:hidden">
                   <span>高级目录与会话白名单覆写（选填，通常留空自动探测）</span>
                   <ChevronDown class="h-4 w-4 shrink-0 muted transition-transform duration-150 group-open:rotate-180" aria-hidden="true" />
                 </summary>
 
                 <div class="mt-3 space-y-3 border-t border-[var(--line)] pt-3">
+                  <div class="space-y-1.5">
+                    <label for="wechat-collector-token" class="block text-[12px] font-medium dim">
+                      独立采集令牌（collector_token，选填）
+                      <span
+                        v-if="wechatForm.has_collector_token && !wechatForm.clear_collector_token"
+                        class="badge badge-ok ml-1"
+                      >
+                        已配置 {{ wechatForm.collector_token_masked || '****' }}
+                      </span>
+                    </label>
+                    <div class="flex gap-2">
+                      <input
+                        id="wechat-collector-token"
+                        ref="wechatTokenInputRef"
+                        v-model="wechatForm.collector_token"
+                        name="wechat_collector_token"
+                        :type="wechatShowCollectorToken ? 'text' : 'password'"
+                        :disabled="wechatForm.clear_collector_token"
+                        class="field min-h-[44px] flex-1 font-mono text-[13px] disabled:opacity-50"
+                        :placeholder="
+                          wechatForm.has_collector_token
+                            ? '留空保留已保存的独立令牌'
+                            : '留空默认自动使用当前桌面端登录身份'
+                        "
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        aria-describedby="wechat-collector-token-help"
+                      />
+                      <button
+                        type="button"
+                        class="btn min-h-[44px] shrink-0"
+                        :aria-pressed="wechatShowCollectorToken ? 'true' : 'false'"
+                        :aria-label="wechatShowCollectorToken ? '隐藏独立采集令牌' : '显示独立采集令牌'"
+                        @click="wechatShowCollectorToken = !wechatShowCollectorToken"
+                      >
+                        <EyeOff v-if="wechatShowCollectorToken" class="h-4 w-4" aria-hidden="true" />
+                        <Eye v-else class="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <label
+                      v-if="wechatForm.has_collector_token"
+                      class="inline-flex min-h-[32px] cursor-pointer items-center gap-2 text-[12px] muted"
+                    >
+                      <input
+                        v-model="wechatForm.clear_collector_token"
+                        type="checkbox"
+                        class="h-4 w-4 accent-[var(--danger)]"
+                      />
+                      <span>清除独立令牌（恢复自动使用桌面端登录身份）</span>
+                    </label>
+                    <p id="wechat-collector-token-help" class="text-[11.5px] leading-4 muted">
+                      默认自动使用当前桌面端登录身份上报到您的 FlashHub 服务器，无需填写；仅在需要独立鉴权凭据时可在此覆写。
+                    </p>
+                  </div>
+
                   <div class="grid gap-3 sm:grid-cols-2">
                     <div class="space-y-1">
                       <label for="wechat-data-dir" class="block text-[12px] font-medium dim">

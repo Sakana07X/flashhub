@@ -21,10 +21,14 @@ import {
   type ServerUpdateStatus,
 } from './api'
 import {
+  DESKTOP_NOTIFICATION_CONFIG_EVENT,
+  getDesktopConfig,
   getUpdateStatus,
   isTauriEnv,
   listenDesktopUpdateAvailable,
   openServerSetup,
+  sendDesktopNotification,
+  syncSessionToken,
   type DesktopUpdateStatus,
 } from './desktop'
 import {
@@ -83,6 +87,13 @@ let desktopUpdateChecked = false
 let serverUpdateChecked = false
 let disposed = false
 let unlistenDesktopUpdate: (() => void) | null = null
+
+const IMPORTANT_POLL_INTERVAL_MS = 30_000
+let importantPollTimer: number | null = null
+let importantPollInFlight = false
+let lastNotifiedImportantId: number | null = null
+let desktopNotificationsEnabled = true
+let notificationConfigLoaded = false
 
 const showDesktopUpdateBanner = computed(() => {
   if (bare.value || !tauriDesktop || localOffline) return false
@@ -158,8 +169,105 @@ async function initUpdateChecks() {
   }
 }
 
+function canPollImportant(): boolean {
+  return !disposed && tauriDesktop && !bare.value && !localOffline && !offlineState.active && Boolean(getToken())
+}
+
+function onNotificationConfigChanged(e: Event) {
+  const custom = e as CustomEvent<boolean>
+  if (typeof custom.detail === 'boolean') {
+    desktopNotificationsEnabled = custom.detail
+    notificationConfigLoaded = true
+  }
+}
+
+async function ensureNotificationConfig() {
+  if (notificationConfigLoaded || !tauriDesktop) return
+  notificationConfigLoaded = true
+  try {
+    const cfg = await getDesktopConfig()
+    if (cfg && typeof cfg.notifications?.enabled === 'boolean') {
+      desktopNotificationsEnabled = cfg.notifications.enabled
+    }
+  } catch {
+    /* 读取失败保持默认开启，由后续切换或下次重启覆盖 */
+  }
+}
+
+async function pollImportantForToast() {
+  if (!canPollImportant() || importantPollInFlight) return
+  importantPollInFlight = true
+  try {
+    if (!notificationConfigLoaded) {
+      await ensureNotificationConfig()
+    }
+    if (!canPollImportant()) return
+    const res = await api.important({ handled: '0', limit: 5 })
+    if (!canPollImportant()) return
+    const items = Array.isArray(res.items) ? res.items : []
+    const maxId = items.reduce((acc, item) => (item.id > acc ? item.id : acc), 0)
+
+    if (lastNotifiedImportantId === null) {
+      lastNotifiedImportantId = maxId
+      return
+    }
+
+    const fresh = items.filter((item) => item.id > lastNotifiedImportantId!)
+    if (!fresh.length) return
+    lastNotifiedImportantId = Math.max(lastNotifiedImportantId, maxId)
+
+    const isBackground = document.hidden || !document.hasFocus()
+    if (!desktopNotificationsEnabled || !isBackground) return
+
+    if (fresh.length === 1) {
+      const item = fresh[0]
+      const source = item.group_name || item.sender_name || '重要消息'
+      const title = item.category ? `FlashHub · ${item.category}` : 'FlashHub · 重要消息'
+      const content = (item.summary || item.text || '').trim()
+      const body = (content ? `${source}：${content}` : source).slice(0, 140)
+      void sendDesktopNotification(title, body)
+    } else {
+      const latest = fresh[0]
+      const title = `FlashHub · ${fresh.length} 条新重要消息`
+      const preview = (latest.summary || latest.text || '').trim()
+      const body = (preview ? `最新：${preview}` : `共有 ${fresh.length} 条未处理重要消息`).slice(0, 140)
+      void sendDesktopNotification(title, body)
+    }
+  } catch {
+    /* 静默忽略瞬时轮询异常 */
+  } finally {
+    importantPollInFlight = false
+  }
+}
+
+function startImportantPoller() {
+  if (!canPollImportant() || importantPollTimer !== null) return
+  void pollImportantForToast()
+  importantPollTimer = window.setInterval(() => {
+    void pollImportantForToast()
+  }, IMPORTANT_POLL_INTERVAL_MS)
+}
+
+function stopImportantPoller(resetState = false) {
+  if (importantPollTimer !== null) {
+    window.clearInterval(importantPollTimer)
+    importantPollTimer = null
+  }
+  if (resetState) {
+    lastNotifiedImportantId = null
+    notificationConfigLoaded = false
+  }
+}
+
 onMounted(() => {
+  if (tauriDesktop) {
+    window.addEventListener(DESKTOP_NOTIFICATION_CONFIG_EVENT, onNotificationConfigChanged)
+    if (!bare.value && !localOffline && getToken()) {
+      void syncSessionToken(getToken())
+    }
+  }
   void initUpdateChecks()
+  startImportantPoller()
 })
 
 watch(
@@ -167,16 +275,29 @@ watch(
   ([isBare, isOffline]) => {
     if (isBare && !getToken()) {
       resetServerUpdateState()
+      stopImportantPoller(true)
+      return
+    }
+    if (isBare || isOffline) {
+      stopImportantPoller(true)
       return
     }
     if (!isBare && !isOffline) {
+      if (tauriDesktop && !localOffline && getToken()) {
+        void syncSessionToken(getToken())
+      }
       void initUpdateChecks()
+      startImportantPoller()
     }
   },
 )
 
 onUnmounted(() => {
   disposed = true
+  stopImportantPoller(true)
+  if (tauriDesktop) {
+    window.removeEventListener(DESKTOP_NOTIFICATION_CONFIG_EVENT, onNotificationConfigChanged)
+  }
   if (unlistenDesktopUpdate) {
     try {
       unlistenDesktopUpdate()
@@ -229,8 +350,12 @@ async function onSwitchServer() {
 }
 
 function logout() {
+  stopImportantPoller(true)
   resetServerUpdateState()
   setToken('')
+  if (tauriDesktop) {
+    void syncSessionToken(null)
+  }
   void clearOfflineCache()
   router.push('/login')
 }

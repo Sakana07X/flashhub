@@ -1,3 +1,4 @@
+import { syncSessionToken } from './desktop'
 import { markOnline, saveImportantCache, savePushesCache } from './offline'
 
 const TOKEN_KEY = 'flashhub.token'
@@ -10,6 +11,7 @@ export function getToken(): string {
 export function setToken(t: string) {
   if (t) localStorage.setItem(TOKEN_KEY, t)
   else localStorage.removeItem(TOKEN_KEY)
+  void syncSessionToken(t ? t : null)
 }
 
 export class ApiError extends Error {

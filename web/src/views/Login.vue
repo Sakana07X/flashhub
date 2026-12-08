@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { KeyRound, Server, Smartphone } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { api, setToken } from '../api'
-import { isTauriEnv, openServerSetup } from '../desktop'
+import { isTauriEnv, openServerSetup, syncSessionToken } from '../desktop'
 import { setTheme, themeState as theme, type Theme } from '../theme'
 
 type LoginMode = 'pair' | 'token'
@@ -63,6 +63,14 @@ function onPairCodeInput(e: Event) {
   }
 }
 
+async function settleSessionSync(tokenValue: string) {
+  if (!tauriDesktop) return
+  await Promise.race([
+    syncSessionToken(tokenValue),
+    new Promise<void>((resolve) => window.setTimeout(resolve, 300)),
+  ])
+}
+
 async function submitPair() {
   const code = pairCode.value.replace(/\D+/g, '').slice(0, 6)
   pairCode.value = code
@@ -75,6 +83,7 @@ async function submitPair() {
   try {
     const res = await api.claimPairCode(code, deviceName.value.trim() || undefined)
     setToken(res.token)
+    await settleSessionSync(res.token)
     router.push('/app/feed')
   } catch (e: any) {
     err.value = e?.message || '配对失败，请检查配对码'
@@ -94,6 +103,7 @@ async function submitToken() {
   setToken(t)
   try {
     await api.status()
+    await settleSessionSync(t)
     router.push('/app/feed')
   } catch (e: any) {
     setToken('')

@@ -7,6 +7,14 @@ export interface UpdatePolicyConfig {
   interval_hours: number
 }
 
+export interface DesktopNotificationConfig {
+  enabled: boolean
+}
+
+export type CollectorAuthMode = 'custom_token' | 'session' | 'none' | string
+
+export const DESKTOP_NOTIFICATION_CONFIG_EVENT = 'flashhub:desktop-notification-config'
+
 export interface RelayPublicConfig {
   enabled: boolean
   auto_start: boolean
@@ -76,6 +84,7 @@ export interface WechatCollectorStatus {
   auto_start: boolean
   running: boolean
   configured: boolean
+  auth_mode?: CollectorAuthMode
   mode: WechatCollectorMode
   bridge_url: string
   reachable: boolean
@@ -138,6 +147,7 @@ export interface OneBotInstanceStatus {
   name: string
   running: boolean
   configured: boolean
+  auth_mode?: CollectorAuthMode
   mode: OneBotMode
   transport: OneBotTransport
   listen: string
@@ -164,6 +174,7 @@ export interface DesktopPublicConfig {
   onebot_instances?: OneBotInstancePublicConfig[]
   wechat: WechatPublicConfig
   update?: UpdatePolicyConfig
+  notifications?: DesktopNotificationConfig
 }
 
 export interface ServerTestResult {
@@ -202,6 +213,7 @@ export interface UpdaterProgressPayload {
 }
 
 export interface DesktopCollectorsStatus {
+  has_session_token?: boolean
   qq_relay: {
     running: boolean
     configured: boolean
@@ -477,4 +489,53 @@ export async function getWechatLogs(): Promise<string[]> {
   const invoke = getInvoke()
   if (!invoke) return []
   return invoke<string[]>('get_wechat_logs')
+}
+
+export async function syncSessionToken(
+  token: string | null,
+): Promise<DesktopCollectorsStatus | null> {
+  const invoke = getInvoke()
+  if (!invoke) return null
+  try {
+    const normalized = token && token.trim() ? token.trim() : null
+    return await invoke<DesktopCollectorsStatus>('sync_session_token', {
+      token: normalized,
+    })
+  } catch {
+    return null
+  }
+}
+
+export async function captureWechatMediaKey(): Promise<DesktopCollectorsStatus | null> {
+  const invoke = getInvoke()
+  if (!invoke) return null
+  return invoke<DesktopCollectorsStatus>('capture_wechat_media_key')
+}
+
+export async function saveNotificationConfig(
+  enabled: boolean,
+): Promise<DesktopPublicConfig | null> {
+  const invoke = getInvoke()
+  if (!invoke) return null
+  const cfg = await invoke<DesktopPublicConfig>('save_notification_config', {
+    config: { enabled },
+  })
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<boolean>(DESKTOP_NOTIFICATION_CONFIG_EVENT, {
+        detail: cfg.notifications?.enabled ?? enabled,
+      }),
+    )
+  }
+  return cfg
+}
+
+export async function sendDesktopNotification(title: string, body: string): Promise<boolean> {
+  const invoke = getInvoke()
+  if (!invoke) return false
+  try {
+    return Boolean(await invoke<boolean>('send_desktop_notification', { title, body }))
+  } catch {
+    return false
+  }
 }

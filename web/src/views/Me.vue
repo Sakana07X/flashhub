@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import {
   ArrowRight,
+  Bell,
   Check,
   Download,
   ExternalLink,
@@ -29,6 +30,7 @@ import {
   listenDesktopUpdateAvailable,
   openExternalUrl,
   openServerSetup,
+  saveNotificationConfig,
   saveUpdateConfig,
   type DesktopUpdateStatus,
 } from '../desktop'
@@ -47,6 +49,10 @@ const appearances: { value: Theme; label: string; icon: Component }[] = [
 
 const serverUrl = ref('')
 const appVersion = ref('')
+const desktopNotificationsEnabled = ref(true)
+const savingNotifications = ref(false)
+const notificationMsg = ref('')
+const notificationErr = ref('')
 
 // 更新状态与策略
 const UPDATE_INTERVAL_OPTIONS = [
@@ -136,6 +142,7 @@ onMounted(async () => {
   ])
   if (cfg.status === 'fulfilled' && cfg.value) {
     if (cfg.value.server) serverUrl.value = cfg.value.server
+    desktopNotificationsEnabled.value = cfg.value.notifications?.enabled ?? true
     if (cfg.value.update) {
       policyMode.value = cfg.value.update.mode === 'auto' ? 'auto' : 'manual'
       if (cfg.value.update.interval_hours > 0) {
@@ -184,6 +191,30 @@ onUnmounted(() => {
     unlistenUpdate = null
   }
 })
+
+async function onToggleDesktopNotifications(e: Event) {
+  if (!tauriDesktop || savingNotifications.value) return
+  const nextEnabled = (e.target as HTMLInputElement).checked
+  const prevEnabled = desktopNotificationsEnabled.value
+  desktopNotificationsEnabled.value = nextEnabled
+  savingNotifications.value = true
+  notificationErr.value = ''
+  notificationMsg.value = ''
+  try {
+    const cfg = await saveNotificationConfig(nextEnabled)
+    if (cfg) {
+      desktopNotificationsEnabled.value = cfg.notifications?.enabled ?? nextEnabled
+    }
+    notificationMsg.value = desktopNotificationsEnabled.value
+      ? '已开启重要消息桌面弹窗通知'
+      : '已关闭重要消息桌面弹窗通知'
+  } catch (err: unknown) {
+    desktopNotificationsEnabled.value = prevEnabled
+    notificationErr.value = formatDesktopError(err, '保存桌面通知设置失败')
+  } finally {
+    savingNotifications.value = false
+  }
+}
 
 async function onSavePolicy() {
   if (!tauriDesktop || savingPolicy.value) return
@@ -328,6 +359,53 @@ function logout() {
           <span>切换服务器</span>
         </button>
       </div>
+    </section>
+
+    <!-- 桌面端系统通知开关（仅 Tauri 桌面端显示） -->
+    <section v-if="tauriDesktop" class="glass space-y-3 px-4 py-4">
+      <div class="flex items-center gap-2">
+        <Bell class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
+        <h2 class="text-[13px] font-medium">桌面系统通知</h2>
+      </div>
+
+      <label
+        class="switch-row"
+        :class="{ 'switch-row-disabled': savingNotifications }"
+      >
+        <span class="min-w-0">
+          <span class="block text-[13px] font-medium">重要消息系统通知（Windows 桌面弹窗）</span>
+          <span class="block text-[11.5px] muted">
+            窗口处于后台或未聚焦时，通过系统通知提醒新到达的重要消息
+          </span>
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          :checked="desktopNotificationsEnabled"
+          :aria-checked="desktopNotificationsEnabled ? 'true' : 'false'"
+          :disabled="savingNotifications"
+          class="fh-switch mt-0.5"
+          @change="onToggleDesktopNotifications"
+        />
+      </label>
+
+      <p
+        v-if="notificationMsg"
+        role="status"
+        aria-live="polite"
+        class="text-[12px]"
+        style="color: var(--ok)"
+      >
+        {{ notificationMsg }}
+      </p>
+      <p
+        v-if="notificationErr"
+        role="alert"
+        class="rounded-xl border px-3.5 py-2.5 text-[12.5px]"
+        style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
+      >
+        {{ notificationErr }}
+      </p>
     </section>
 
     <!-- 桌面客户端更新卡片（仅 Tauri 桌面端显示） -->
