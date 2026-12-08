@@ -31,6 +31,7 @@ import {
 import { setTheme, themeState as theme, type Theme } from '../theme'
 
 const DEFAULT_CATEGORIES = ['通知', '作业', '考试', '活动', '其他']
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
 const loading = ref(true)
 const saving = ref(false)
@@ -89,6 +90,7 @@ const botPrefixTouched = ref(false)
 const botPrefixError = computed(() => {
   const raw = botForm.value.command_prefix
   if (!raw) return '命令前缀不能为空，请输入 1–4 个非空白字符（如 / 或 !）'
+  if (CONTROL_CHAR_RE.test(raw)) return '命令前缀不能包含控制字符'
   if (/\s/.test(raw)) return '命令前缀不能包含空格或换行符'
   const len = Array.from(raw).length
   if (len < 1 || len > 4) return '命令前缀长度须为 1–4 个字符'
@@ -147,7 +149,6 @@ async function saveBotPolicyOnly() {
 
 const MAX_CATEGORY_COUNT = 20
 const MAX_CATEGORY_LENGTH = 16
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
 function addCategories() {
   categoryErr.value = ''
@@ -1165,7 +1166,6 @@ onUnmounted(() => {
               v-model="botForm.enabled"
               type="checkbox"
               role="switch"
-              switch
               :aria-checked="botForm.enabled ? 'true' : 'false'"
               class="fh-switch mt-0.5"
               @change="botMsg = ''"
@@ -1183,7 +1183,6 @@ onUnmounted(() => {
                 v-model="botForm.builtin_commands"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="botForm.builtin_commands ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
                 @change="botMsg = ''"
@@ -1210,7 +1209,6 @@ onUnmounted(() => {
               v-model="botForm.llm_qa"
               type="checkbox"
               role="switch"
-              switch
               :aria-checked="botForm.llm_qa ? 'true' : 'false'"
               class="fh-switch mt-0.5"
               @change="botMsg = ''"
@@ -1228,7 +1226,6 @@ onUnmounted(() => {
                 v-model="botForm.allow_private"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="botForm.allow_private ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
                 @change="botMsg = ''"
@@ -1245,7 +1242,6 @@ onUnmounted(() => {
                 v-model="botForm.allow_group"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="botForm.allow_group ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
                 @change="botMsg = ''"
@@ -1262,7 +1258,6 @@ onUnmounted(() => {
                 v-model="botForm.send_only_allow_group"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="botForm.send_only_allow_group ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
                 @change="botMsg = ''"
@@ -1279,7 +1274,6 @@ onUnmounted(() => {
                 v-model="botForm.group_require_at_or_prefix"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="botForm.group_require_at_or_prefix ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
                 @change="botMsg = ''"
@@ -1298,7 +1292,6 @@ onUnmounted(() => {
                 v-model="botForm.owner_only"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="botForm.owner_only ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
                 @change="botMsg = ''"

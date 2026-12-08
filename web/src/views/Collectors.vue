@@ -371,8 +371,17 @@ function validateForm(): string {
   }
   if (form.value.transport === 'reverse_ws') {
     const listen = form.value.listen.trim()
-    if (!listen || !listen.includes(':')) {
+    const hostPortMatch = listen.match(/^(\[[^\]]+\]|[^:\s]+):(\d{1,5})$/)
+    if (!hostPortMatch) {
       return '反向 WS 模式下请填写有效的本机监听地址（如 127.0.0.1:6198）'
+    }
+    const host = hostPortMatch[1].toLowerCase()
+    const port = Number(hostPortMatch[2])
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
+      return '反向 WS 监听地址仅允许本机回环地址（127.0.0.1、localhost 或 [::1]），禁止监听 0.0.0.0 等外部地址'
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return '监听端口须在 1–65535 之间'
     }
   } else {
     const fwd = form.value.forward_url.trim()
@@ -775,7 +784,6 @@ onUnmounted(() => {
                 v-model="form.enabled"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="form.enabled ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
               />
@@ -789,7 +797,6 @@ onUnmounted(() => {
                 v-model="form.auto_start"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="form.auto_start ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
               />
@@ -1109,7 +1116,6 @@ onUnmounted(() => {
                   v-model="form.use_for_push"
                   type="checkbox"
                   role="switch"
-                  switch
                   :disabled="form.mode === 'receive_only'"
                   :aria-checked="form.use_for_push ? 'true' : 'false'"
                   class="fh-switch mt-0.5"
@@ -1128,7 +1134,6 @@ onUnmounted(() => {
                   v-model="form.bot_enabled"
                   type="checkbox"
                   role="switch"
-                  switch
                   :disabled="form.mode === 'receive_only'"
                   :aria-checked="form.bot_enabled ? 'true' : 'false'"
                   class="fh-switch mt-0.5"
@@ -1320,7 +1325,8 @@ onUnmounted(() => {
             <!-- 行内二次确认删除条（禁用 window.confirm） -->
             <div
               v-if="deleteConfirmId === item.runtime.id"
-              role="alert"
+              role="group"
+              aria-label="确认删除实例"
               class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5"
               style="border-color: var(--danger-line); background: var(--danger-bg)"
             >
@@ -1538,7 +1544,6 @@ onUnmounted(() => {
                 v-model="wechatForm.enabled"
                 type="checkbox"
                 role="switch"
-                switch
                 :aria-checked="wechatForm.enabled ? 'true' : 'false'"
                 class="fh-switch mt-0.5"
               />

@@ -76,7 +76,7 @@ const legacyOnebotEntries = computed(() => {
   return out
 })
 
-function onebotModeLabel(mode: OneBotOnlineInstance['mode']): string {
+function onebotModeLabel(mode: OneBotOnlineInstance['mode'] | string): string {
   switch (mode) {
     case 'receive_only':
       return '只收不发 · 严格只读'
@@ -84,10 +84,12 @@ function onebotModeLabel(mode: OneBotOnlineInstance['mode']): string {
       return '可收可发'
     case 'send_only':
       return '只发不收'
+    default:
+      return mode || '未知模式'
   }
 }
 
-function onebotModeBadge(mode: OneBotOnlineInstance['mode']): string {
+function onebotModeBadge(mode: OneBotOnlineInstance['mode'] | string): string {
   switch (mode) {
     case 'receive_only':
       return 'badge badge-ok'
@@ -95,6 +97,8 @@ function onebotModeBadge(mode: OneBotOnlineInstance['mode']): string {
       return 'badge badge-accent'
     case 'send_only':
       return 'badge badge-alt'
+    default:
+      return 'badge'
   }
 }
 
