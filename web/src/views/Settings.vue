@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
 import {
+  Bot,
   Check,
   Copy,
   Download,
@@ -10,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Server,
   Smartphone,
   Sun,
@@ -19,6 +21,7 @@ import {
 import {
   api,
   fmtTime,
+  type BotPolicyConfig,
   type DeviceRow,
   type PairCodeResp,
   type ServerUpdateStatus,
@@ -54,6 +57,93 @@ const categories = ref<string[]>([...DEFAULT_CATEGORIES])
 const newCategory = ref('')
 const categoryErr = ref('')
 const savingCategories = ref(false)
+
+// ── 机器人与指令策略（类 AstrBot） ────────────────────────────────────────────
+const BUILTIN_COMMANDS = [
+  '/help',
+  '/ping',
+  '/status',
+  '/important',
+  '/search',
+  '/sources',
+  '/persona',
+  '/reset',
+]
+
+const botForm = ref<BotPolicyConfig>({
+  enabled: true,
+  builtin_commands: true,
+  llm_qa: true,
+  allow_private: true,
+  allow_group: true,
+  send_only_allow_group: false,
+  group_require_at_or_prefix: true,
+  owner_only: true,
+  command_prefix: '/',
+})
+const savingBot = ref(false)
+const botMsg = ref('')
+const botErr = ref('')
+const botPrefixTouched = ref(false)
+
+const botPrefixError = computed(() => {
+  const raw = botForm.value.command_prefix
+  if (!raw) return '命令前缀不能为空，请输入 1–4 个非空白字符（如 / 或 !）'
+  if (/\s/.test(raw)) return '命令前缀不能包含空格或换行符'
+  const len = Array.from(raw).length
+  if (len < 1 || len > 4) return '命令前缀长度须为 1–4 个字符'
+  return ''
+})
+
+function syncBotPolicy(d: any) {
+  const b = d?.bot ?? d?.bot_policy ?? {}
+  botForm.value = {
+    enabled: b.enabled ?? true,
+    builtin_commands: b.builtin_commands ?? true,
+    llm_qa: b.llm_qa ?? true,
+    allow_private: b.allow_private ?? true,
+    allow_group: b.allow_group ?? true,
+    send_only_allow_group: b.send_only_allow_group ?? false,
+    group_require_at_or_prefix: b.group_require_at_or_prefix ?? true,
+    owner_only: b.owner_only ?? true,
+    command_prefix: typeof b.command_prefix === 'string' && b.command_prefix.length > 0 ? b.command_prefix : '/',
+  }
+}
+
+async function saveBotPolicyOnly() {
+  botPrefixTouched.value = true
+  botErr.value = ''
+  botMsg.value = ''
+  if (botPrefixError.value) {
+    botErr.value = botPrefixError.value
+    return
+  }
+  savingBot.value = true
+  try {
+    const patch: SettingsPatch = {
+      bot_enabled: botForm.value.enabled,
+      bot_builtin_commands: botForm.value.builtin_commands,
+      bot_llm_qa: botForm.value.llm_qa,
+      bot_allow_private: botForm.value.allow_private,
+      bot_allow_group: botForm.value.allow_group,
+      bot_send_only_allow_group: botForm.value.send_only_allow_group,
+      bot_group_require_at_or_prefix: botForm.value.group_require_at_or_prefix,
+      bot_owner_only: botForm.value.owner_only,
+      bot_command_prefix: botForm.value.command_prefix,
+    }
+    const r: any = await api.saveSettings(patch)
+    editable.value = r.editable || editable.value
+    const d: any = await api.settings()
+    info.value = d
+    editable.value = d.editable || editable.value
+    syncBotPolicy(d)
+    botMsg.value = '机器人与指令策略已保存并热生效'
+  } catch (e: any) {
+    botErr.value = e?.message || '保存机器人策略失败'
+  } finally {
+    savingBot.value = false
+  }
+}
 
 const MAX_CATEGORY_COUNT = 20
 const MAX_CATEGORY_LENGTH = 16
@@ -175,6 +265,7 @@ async function load() {
     } else {
       categories.value = [...DEFAULT_CATEGORIES]
     }
+    syncBotPolicy(d)
   } catch (e: any) {
     err.value = e?.message || '加载失败'
   } finally {
@@ -1019,6 +1110,255 @@ onUnmounted(() => {
     <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
 
     <template v-else>
+      <!-- 机器人与指令策略（类 AstrBot） -->
+      <section class="glass space-y-4 px-4 py-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <Bot class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+              <h2 class="text-[13.5px] font-semibold">机器人与指令策略（类 AstrBot）</h2>
+              <span :class="botForm.enabled ? 'badge badge-ok' : 'badge'">
+                {{ botForm.enabled ? '已开启' : '已关闭' }}
+              </span>
+            </div>
+            <p class="mt-0.5 text-[11.5px] muted">
+              控制服务端对 OneBot v11 下行实例的指令响应、智能问答与触发范围，保存后立即热生效
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary min-h-[40px] shrink-0"
+            :disabled="savingBot || Boolean(botPrefixError)"
+            @click="saveBotPolicyOnly"
+          >
+            <Save class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{{ savingBot ? '保存中…' : '保存机器人策略' }}</span>
+          </button>
+        </div>
+
+        <p
+          v-if="botErr"
+          role="alert"
+          class="rounded-xl border px-3 py-2 text-[12px]"
+          style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
+        >
+          {{ botErr }}
+        </p>
+        <p
+          v-if="botMsg"
+          role="status"
+          aria-live="polite"
+          class="rounded-xl border px-3 py-2 text-[12px]"
+          style="color: var(--ok); border-color: var(--ok-line); background: var(--ok-bg)"
+        >
+          {{ botMsg }}
+        </p>
+
+        <div class="space-y-2.5">
+          <!-- 1. 机器人总开关 -->
+          <label class="switch-row">
+            <span class="min-w-0">
+              <span class="block text-[13px] font-medium">机器人总开关</span>
+              <span class="block text-[11.5px] muted">关闭后服务端不再响应任何指令或问答（不影响重要消息推送）</span>
+            </span>
+            <input
+              v-model="botForm.enabled"
+              type="checkbox"
+              role="switch"
+              switch
+              :aria-checked="botForm.enabled ? 'true' : 'false'"
+              class="fh-switch mt-0.5"
+              @change="botMsg = ''"
+            />
+          </label>
+
+          <!-- 2. 内置快捷指令 -->
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3">
+            <label class="flex cursor-pointer items-start justify-between gap-3">
+              <span class="min-w-0">
+                <span class="block text-[13px] font-medium">内置快捷指令</span>
+                <span class="block text-[11.5px] muted">开启后支持直接触发服务端内置运维与检索指令</span>
+              </span>
+              <input
+                v-model="botForm.builtin_commands"
+                type="checkbox"
+                role="switch"
+                switch
+                :aria-checked="botForm.builtin_commands ? 'true' : 'false'"
+                class="fh-switch mt-0.5"
+                @change="botMsg = ''"
+              />
+            </label>
+            <div class="mt-2.5 flex flex-wrap gap-1.5" aria-label="内置快捷指令速查">
+              <span
+                v-for="cmd in BUILTIN_COMMANDS"
+                :key="cmd"
+                class="badge font-mono"
+              >
+                {{ cmd }}
+              </span>
+            </div>
+          </div>
+
+          <!-- 3. LLM 智能问答 -->
+          <label class="switch-row">
+            <span class="min-w-0">
+              <span class="block text-[13px] font-medium">LLM 智能问答</span>
+              <span class="block text-[11.5px] muted">关闭后仅响应内置指令、不消耗大模型 token</span>
+            </span>
+            <input
+              v-model="botForm.llm_qa"
+              type="checkbox"
+              role="switch"
+              switch
+              :aria-checked="botForm.llm_qa ? 'true' : 'false'"
+              class="fh-switch mt-0.5"
+              @change="botMsg = ''"
+            />
+          </label>
+
+          <div class="grid gap-2.5 sm:grid-cols-2">
+            <!-- 4. 允许私聊触发 -->
+            <label class="switch-row">
+              <span class="min-w-0">
+                <span class="block text-[13px] font-medium">允许私聊触发</span>
+                <span class="block text-[11.5px] muted">允许在私聊窗口触发指令与问答</span>
+              </span>
+              <input
+                v-model="botForm.allow_private"
+                type="checkbox"
+                role="switch"
+                switch
+                :aria-checked="botForm.allow_private ? 'true' : 'false'"
+                class="fh-switch mt-0.5"
+                @change="botMsg = ''"
+              />
+            </label>
+
+            <!-- 5. 允许可收可发实例群聊触发 -->
+            <label class="switch-row">
+              <span class="min-w-0">
+                <span class="block text-[13px] font-medium">允许「可收可发」实例群聊触发</span>
+                <span class="block text-[11.5px] muted">在 bidirectional 实例的群聊中响应触发</span>
+              </span>
+              <input
+                v-model="botForm.allow_group"
+                type="checkbox"
+                role="switch"
+                switch
+                :aria-checked="botForm.allow_group ? 'true' : 'false'"
+                class="fh-switch mt-0.5"
+                @change="botMsg = ''"
+              />
+            </label>
+
+            <!-- 6. 允许只发不收实例群聊触发 -->
+            <label class="switch-row">
+              <span class="min-w-0">
+                <span class="block text-[13px] font-medium">允许「只发不收」实例群聊触发</span>
+                <span class="block text-[11.5px] muted">默认关闭；开启后 send_only 实例也可响应群聊触发</span>
+              </span>
+              <input
+                v-model="botForm.send_only_allow_group"
+                type="checkbox"
+                role="switch"
+                switch
+                :aria-checked="botForm.send_only_allow_group ? 'true' : 'false'"
+                class="fh-switch mt-0.5"
+                @change="botMsg = ''"
+              />
+            </label>
+
+            <!-- 7. 群聊须 @机器人 或命中前缀才触发 -->
+            <label class="switch-row">
+              <span class="min-w-0">
+                <span class="block text-[13px] font-medium">群聊须 @机器人 或命中前缀才触发</span>
+                <span class="block text-[11.5px] muted">默认开启，避免群内普通聊天误触发回复</span>
+              </span>
+              <input
+                v-model="botForm.group_require_at_or_prefix"
+                type="checkbox"
+                role="switch"
+                switch
+                :aria-checked="botForm.group_require_at_or_prefix ? 'true' : 'false'"
+                class="fh-switch mt-0.5"
+                @change="botMsg = ''"
+              />
+            </label>
+          </div>
+
+          <!-- 8. 仅主人可触发 -->
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3 space-y-2">
+            <label class="flex cursor-pointer items-start justify-between gap-3">
+              <span class="min-w-0">
+                <span class="block text-[13px] font-medium">仅主人（owner_qq）可触发</span>
+                <span class="block text-[11.5px] muted">默认开启，仅响应下方配置的主人账号</span>
+              </span>
+              <input
+                v-model="botForm.owner_only"
+                type="checkbox"
+                role="switch"
+                switch
+                :aria-checked="botForm.owner_only ? 'true' : 'false'"
+                class="fh-switch mt-0.5"
+                @change="botMsg = ''"
+              />
+            </label>
+            <p
+              v-if="!botForm.owner_only"
+              class="rounded-lg border px-3 py-2 text-[12px] leading-5"
+              style="border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)"
+            >
+              非主人可普通对话及 <code class="font-mono">/help</code> <code class="font-mono">/ping</code> <code class="font-mono">/reset</code>，但 <code class="font-mono">/status</code> <code class="font-mono">/important</code> <code class="font-mono">/search</code> <code class="font-mono">/sources</code> <code class="font-mono">/persona</code> 始终仅限主人。
+            </p>
+          </div>
+
+          <!-- 9. 命令前缀 -->
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3">
+            <label class="block" for="bot-command-prefix">
+              <span class="text-[12.5px] font-medium">命令前缀</span>
+              <span id="bot-prefix-hint" class="mt-0.5 block text-[11.5px] muted">
+                1–4 个非空白字符（例如 <code class="font-mono">/</code>、<code class="font-mono">!</code>、<code class="font-mono">#</code>）
+              </span>
+            </label>
+            <input
+              id="bot-command-prefix"
+              v-model="botForm.command_prefix"
+              type="text"
+              required
+              maxlength="4"
+              pattern="\S{1,4}"
+              class="field mt-2 min-h-[44px] max-w-[200px] font-mono text-[13px]"
+              :aria-invalid="botPrefixTouched && Boolean(botPrefixError) ? 'true' : 'false'"
+              :aria-describedby="
+                botPrefixTouched && botPrefixError
+                  ? 'bot-prefix-hint bot-prefix-err'
+                  : 'bot-prefix-hint'
+              "
+              placeholder="/"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              @blur="botPrefixTouched = true"
+              @input="
+                botPrefixTouched = true;
+                botMsg = '';
+                botErr = '';
+              "
+            />
+            <p
+              v-if="botPrefixTouched && botPrefixError"
+              id="bot-prefix-err"
+              role="alert"
+              class="mt-1.5 text-[12px]"
+              style="color: var(--danger)"
+            >
+              {{ botPrefixError }}
+            </p>
+          </div>
+        </div>
+      </section>
+
       <section class="glass space-y-3 px-4 py-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1169,7 +1509,13 @@ onUnmounted(() => {
 
       <section class="glass space-y-1 px-4 py-3 text-[12px] muted">
         <p>版本：{{ info?.version || '—' }}</p>
-        <p>QQ 通道：{{ info?.onebot?.small_http }} → {{ info?.onebot?.ws_bind }}</p>
+        <p v-if="info?.onebot?.ws_bind || info?.onebot?.small_http">
+          OneBot 通道：{{
+            info?.onebot?.small_http
+              ? `${info.onebot.small_http} → ${info.onebot.ws_bind || '—'}`
+              : info?.onebot?.ws_bind
+          }}
+        </p>
         <p>识图：{{ info?.vision?.mode }}（最大边 {{ info?.vision?.max_edge_px }}px）</p>
         <p v-if="Object.keys(editable).length">面板覆盖项：{{ Object.keys(editable).join('、') }}</p>
       </section>

@@ -7,6 +7,7 @@ import {
   fmtTime,
   type CollectorRow,
   type ImportantRow,
+  type OneBotOnlineInstance,
   type ServerUpdateStatus,
   type SourceRow,
   type StatusResp,
@@ -48,6 +49,54 @@ const tiles = computed(() => {
     { label: '待确认', value: s?.pending_sources ?? 0, hint: '新来源' },
   ]
 })
+
+const onebotInstances = computed<OneBotOnlineInstance[]>(() => st.value?.onebot?.instances ?? [])
+
+const legacyOnebotEntries = computed(() => {
+  if (onebotInstances.value.length > 0) return []
+  const ob = st.value?.onebot
+  if (!ob) return []
+  const out: Array<{ key: string; label: string; value: string; connected: boolean }> = []
+  if (typeof ob.small === 'string' && ob.small) {
+    out.push({
+      key: 'small',
+      label: '通道 small',
+      value: ob.small,
+      connected: ob.small.toLowerCase() === 'online' || ob.small.toLowerCase() === 'connected',
+    })
+  }
+  if (typeof ob.big === 'string' && ob.big) {
+    out.push({
+      key: 'big',
+      label: '通道 big',
+      value: ob.big,
+      connected: ob.big.toLowerCase() === 'online' || ob.big.toLowerCase() === 'connected',
+    })
+  }
+  return out
+})
+
+function onebotModeLabel(mode: OneBotOnlineInstance['mode']): string {
+  switch (mode) {
+    case 'receive_only':
+      return '只收不发 · 严格只读'
+    case 'bidirectional':
+      return '可收可发'
+    case 'send_only':
+      return '只发不收'
+  }
+}
+
+function onebotModeBadge(mode: OneBotOnlineInstance['mode']): string {
+  switch (mode) {
+    case 'receive_only':
+      return 'badge badge-ok'
+    case 'bidirectional':
+      return 'badge badge-accent'
+    case 'send_only':
+      return 'badge badge-alt'
+  }
+}
 
 const pipeline = computed(() => {
   const s = st.value
@@ -180,6 +229,81 @@ onMounted(load)
           <dd class="text-sm tabular-nums"><CountUp :value="p.v" :duration="260" /></dd>
         </div>
       </dl>
+    </section>
+
+    <!-- OneBot v11 连接实例实时在线态 -->
+    <section v-if="!offlineMode" class="glass space-y-3 px-4 py-4">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <Radio class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+          <h2 class="text-[13px] font-medium">OneBot v11 连接实例</h2>
+        </div>
+        <span class="text-[11px] muted">
+          <template v-if="onebotInstances.length">
+            在线 {{ onebotInstances.filter((i) => i.connected).length }} / {{ onebotInstances.length }}
+          </template>
+          <template v-else-if="legacyOnebotEntries.length">
+            在线 {{ legacyOnebotEntries.filter((i) => i.connected).length }} / {{ legacyOnebotEntries.length }}
+          </template>
+          <template v-else>0 个实例</template>
+        </span>
+      </div>
+
+      <ul v-if="onebotInstances.length" class="grid gap-2.5 sm:grid-cols-2">
+        <li
+          v-for="inst in onebotInstances"
+          :key="inst.id"
+          class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-3"
+        >
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span
+              class="inline-block h-2 w-2 shrink-0 rounded-full"
+              :style="{ background: inst.connected ? 'var(--ok)' : 'var(--danger)' }"
+              aria-hidden="true"
+            />
+            <span class="truncate font-mono text-[13px] font-medium">{{ inst.id }}</span>
+            <span :class="onebotModeBadge(inst.mode)">{{ onebotModeLabel(inst.mode) }}</span>
+            <span class="ml-auto" :class="inst.connected ? 'badge badge-ok' : 'badge badge-danger'">
+              {{ inst.connected ? '在线' : '离线' }}
+            </span>
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px] muted">
+            <span v-if="inst.self_id" class="font-mono dim">self_id: {{ inst.self_id }}</span>
+            <span v-else class="muted">未上报 self_id</span>
+            <span v-if="inst.use_for_push" class="badge badge-alt">推送</span>
+            <span v-if="inst.bot_enabled" class="badge badge-accent">机器人</span>
+            <span v-if="!inst.can_send" class="badge">禁止发送</span>
+            <span v-if="inst.connected_at" class="ml-auto text-[11px] muted">
+              连接于 {{ fmtTime(inst.connected_at) }}
+            </span>
+          </div>
+        </li>
+      </ul>
+
+      <ul v-else-if="legacyOnebotEntries.length" class="grid gap-2.5 sm:grid-cols-2">
+        <li
+          v-for="entry in legacyOnebotEntries"
+          :key="entry.key"
+          class="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3.5 py-3"
+        >
+          <div class="flex items-center gap-2">
+            <span
+              class="inline-block h-2 w-2 shrink-0 rounded-full"
+              :style="{ background: entry.connected ? 'var(--ok)' : 'var(--danger)' }"
+              aria-hidden="true"
+            />
+            <span class="text-[13px] font-medium">{{ entry.label }}</span>
+          </div>
+          <span :class="entry.connected ? 'badge badge-ok' : 'badge'">{{ entry.value }}</span>
+        </li>
+      </ul>
+
+      <p
+        v-else
+        class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-4 py-5 text-center text-[12px] muted"
+      >
+        暂无在线 OneBot v11 连接实例
+      </p>
     </section>
 
     <section v-if="!offlineMode" class="glass space-y-3 px-4 py-4">

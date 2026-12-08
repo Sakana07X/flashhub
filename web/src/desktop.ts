@@ -31,10 +31,73 @@ export interface WechatUserConfig {
   bridge_url: string
 }
 
+export type OneBotMode = 'receive_only' | 'bidirectional' | 'send_only'
+export type OneBotTransport = 'reverse_ws' | 'forward_ws'
+
+export interface OneBotInstancePublicConfig {
+  id: string
+  name: string
+  enabled: boolean
+  auto_start: boolean
+  mode: OneBotMode
+  transport: OneBotTransport
+  listen: string
+  forward_url: string
+  has_access_token: boolean
+  access_token_masked: string
+  has_collector_token: boolean
+  collector_token_masked: string
+  upstream: string
+  use_for_push: boolean
+  bot_enabled: boolean
+}
+
+export interface OneBotInstanceInput {
+  id: string
+  name: string
+  enabled: boolean
+  auto_start: boolean
+  mode: OneBotMode
+  transport: OneBotTransport
+  listen: string
+  forward_url: string
+  access_token?: string
+  clear_access_token?: boolean
+  collector_token?: string
+  upstream: string
+  use_for_push: boolean
+  bot_enabled: boolean
+}
+
+export interface OneBotInstanceStatus {
+  id: string
+  name: string
+  running: boolean
+  configured: boolean
+  mode: OneBotMode
+  transport: OneBotTransport
+  listen: string
+  forward_url: string
+  ws_url: string
+  use_for_push: boolean
+  bot_enabled: boolean
+  client_connected: boolean
+  upstream_connected: boolean
+  self_id: string | null
+  pending: number
+  dead: number
+  forwarded: number
+  failed: number
+  blocked_sends: number
+  last_heartbeat_at: number | null
+  last_error: string | null
+}
+
 export interface DesktopPublicConfig {
   configured: boolean
   server: string | null
   relay: RelayPublicConfig
+  onebot_instances?: OneBotInstancePublicConfig[]
   wechat: WechatUserConfig
   update?: UpdatePolicyConfig
 }
@@ -88,6 +151,7 @@ export interface DesktopCollectorsStatus {
     last_heartbeat_at: number | null
     last_error: string | null
   }
+  onebot_instances?: OneBotInstanceStatus[]
   wechat: {
     enabled: boolean
     bridge_url: string
@@ -281,4 +345,32 @@ export async function getCollectorLogs(): Promise<string[]> {
   const invoke = getInvoke()
   if (!invoke) return []
   return invoke<string[]>('get_collector_logs')
+}
+
+export async function saveOneBotInstance(
+  instance: OneBotInstanceInput,
+): Promise<DesktopPublicConfig> {
+  const invoke = requireInvoke()
+  return invoke<DesktopPublicConfig>('save_onebot_instance', { instance })
+}
+
+export async function deleteOneBotInstance(id: string): Promise<DesktopPublicConfig> {
+  const invoke = requireInvoke()
+  return invoke<DesktopPublicConfig>('delete_onebot_instance', { id })
+}
+
+export async function startOneBotInstance(id: string): Promise<DesktopCollectorsStatus> {
+  const invoke = requireInvoke()
+  return invoke<DesktopCollectorsStatus>('start_onebot_instance', { id })
+}
+
+export async function stopOneBotInstance(id: string): Promise<DesktopCollectorsStatus> {
+  const invoke = requireInvoke()
+  return invoke<DesktopCollectorsStatus>('stop_onebot_instance', { id })
+}
+
+export async function getOneBotLogs(id: string): Promise<string[]> {
+  const invoke = getInvoke()
+  if (!invoke) return []
+  return invoke<string[]>('get_onebot_logs', { id })
 }

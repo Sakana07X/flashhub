@@ -78,6 +78,17 @@ export interface CollectorRow {
   meta: Record<string, any> | null
 }
 
+export interface OneBotOnlineInstance {
+  id: string
+  mode: 'receive_only' | 'bidirectional' | 'send_only'
+  connected: boolean
+  self_id: string | null
+  can_send: boolean
+  use_for_push: boolean
+  bot_enabled: boolean
+  connected_at: number
+}
+
 export interface StatusResp {
   ok: boolean
   version: string
@@ -89,7 +100,11 @@ export interface StatusResp {
   aggregate?: { pending_windows: number; batches: number }
   llm?: { enabled: boolean; judged: number; important: number; failed: number }
   rules?: number
-  onebot?: Record<string, string>
+  onebot?: {
+    small?: string
+    big?: string
+    instances?: OneBotOnlineInstance[]
+  }
   collectors?: CollectorRow[]
 }
 
@@ -139,6 +154,18 @@ export interface BindingRow {
   priority: number
 }
 
+export interface BotPolicyConfig {
+  enabled: boolean
+  builtin_commands: boolean
+  llm_qa: boolean
+  allow_private: boolean
+  allow_group: boolean
+  send_only_allow_group: boolean
+  group_require_at_or_prefix: boolean
+  owner_only: boolean
+  command_prefix: string
+}
+
 export interface SettingsPatch {
   owner_qq?: string
   llm_base_url?: string
@@ -151,6 +178,15 @@ export interface SettingsPatch {
   push_important_threshold?: number
   filter_min_length?: number
   filter_keywords?: string[]
+  bot_enabled?: boolean
+  bot_builtin_commands?: boolean
+  bot_llm_qa?: boolean
+  bot_allow_private?: boolean
+  bot_allow_group?: boolean
+  bot_send_only_allow_group?: boolean
+  bot_group_require_at_or_prefix?: boolean
+  bot_owner_only?: boolean
+  bot_command_prefix?: string
 }
 
 export interface RuleRow {
