@@ -620,8 +620,9 @@ async fn run_ingest_pipeline(st: &AppState, messages: Vec<Message>) -> (usize, u
                     let mut agg = st.agg.lock().await;
                     agg.push(message, now_ms())
                 };
-                if let Some(b) = flushed {
-                    tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                // 窗口到期时 push 会提前吐出旧批次，必须交给统一出口，否则该批会被静默丢弃。
+                if let Some(batch) = flushed {
+                    crate::dispatch_batch(st.clone(), batch).await;
                 }
             }
             Decision::Reject { reason } => {
@@ -636,7 +637,9 @@ async fn run_ingest_pipeline(st: &AppState, messages: Vec<Message>) -> (usize, u
 
 pub async fn ingest(State(st): State<AppState>, Json(body): Json<IngestRequest>) -> Response {
     let Some(platform) = normalize_platform(body.platform.as_deref()) else {
-        return validation_json("platform 非法：仅支持 qq / wechat 或 1-24 位 [a-z0-9_-]");
+        return validation_json(
+            "platform 仅支持 1-24 位小写字母、数字、下划线或连字符（如 qq、wechat）",
+        );
     };
     let max_batch = st.cfg.ingest.max_batch.max(1);
     if body.messages.len() > max_batch {
@@ -1554,5 +1557,67 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], true);
+    }
+
+    /// 窗口到期时 `Aggregator::push` 会提前吐出旧批次，必须交给统一出口计数，不能静默丢弃。
+    #[tokio::test]
+    async fn early_flushed_batch_is_dispatched_not_dropped() {
+        let (app, st) = test_app_with(Some(COLLECTOR_TOKEN), 200).await;
+        sources::preload_enabled(&st.pool, "qq", &["g-early".to_string()])
+            .await
+            .expect("预置 QQ 来源");
+        {
+            let mut rules = st.rules.write().await;
+            *rules = vec![Rule {
+                id: 1,
+                kind: "keyword".into(),
+                pattern: "作业".into(),
+                action: "include".into(),
+                priority: 10,
+                enabled: 1,
+            }];
+        }
+        // 窗口跨度为 0：同会话再推一条一定触发「窗口到期提前落批」
+        *st.agg.lock().await = Aggregator::new(0);
+
+        let first = collector_body(
+            "qq",
+            "group",
+            "g-early",
+            "通知群",
+            json!([{
+                "message_id": "early-1",
+                "sender_id": "20001",
+                "text": "第一条作业通知",
+                "ts": 1_i64,
+            }]),
+        );
+        let (status, body) = post_collector(&app, COLLECTOR_TOKEN, first).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["filtered_passed"], 1);
+        assert_eq!(st.stats.lock().await.batches, 0);
+        assert_eq!(st.agg.lock().await.pending(), 1);
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let second = collector_body(
+            "qq",
+            "group",
+            "g-early",
+            "通知群",
+            json!([{
+                "message_id": "early-2",
+                "sender_id": "20001",
+                "text": "第二条作业通知",
+                "ts": 2_i64,
+            }]),
+        );
+        let (status, body) = post_collector(&app, COLLECTOR_TOKEN, second).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["filtered_passed"], 1);
+        // 旧批次已被提前吐出并进入统一出口：batches 必须 +1，而不是被静默丢弃
+        assert_eq!(st.stats.lock().await.batches, 1);
+        // 新消息另起一个窗口
+        assert_eq!(st.agg.lock().await.pending(), 1);
     }
 }

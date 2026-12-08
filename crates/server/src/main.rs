@@ -259,6 +259,77 @@ fn spawn_rule_refresh(state: AppState) {
     });
 }
 
+/// 批次出窗口后的统一出口：计数 → 无 LLM 时只记日志 → 有 LLM 时异步判定并写入重要消息与推送队列。
+///
+/// 定时 `flush_expired` 与 `Aggregator::push` 的「窗口到期提前落批」都必须走这里，
+/// 否则 `push` 提前吐出的批次会被静默丢弃，永远进不了 LLM 判定与推送。
+pub(crate) async fn dispatch_batch(state: AppState, batch: flash_hub_core::aggregate::Batch) {
+    state.stats.lock().await.batches += 1;
+    let hot = state.snapshot().await;
+    let Some(llm) = hot.llm.clone() else {
+        tracing::info!(
+            group = %batch.group_id,
+            count = batch.messages.len(),
+            preview = %batch.joined_text().chars().take(80).collect::<String>(),
+            "批次已聚合（LLM 未配置，跳过判定）"
+        );
+        return;
+    };
+    let pool = state.pool.clone();
+    let stats = state.stats.clone();
+    let push_for_judge = state.push.clone();
+    let threshold = hot.push.important_threshold;
+    let categories = hot.categories.clone();
+    tokio::spawn(async move {
+        match flash_hub_core::llm::judge_with_categories(&llm, &batch, &categories).await {
+            Ok(j) => {
+                let mut s = stats.lock().await;
+                s.judged += 1;
+                drop(s);
+                tracing::info!(
+                    group = %batch.group_id,
+                    important = j.important,
+                    score = j.score,
+                    category = %j.category,
+                    summary = %j.summary,
+                    "判定完成"
+                );
+                if j.important && j.score >= threshold {
+                    let mid = batch.messages.last().and_then(|m| m.db_id).unwrap_or(0);
+                    if mid > 0 {
+                        let _ = sqlx::query(
+                            "INSERT INTO important (message_id, score, category, summary, action, deadline, notified, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                        )
+                        .bind(mid)
+                        .bind(j.score)
+                        .bind(&j.category)
+                        .bind(&j.summary)
+                        .bind(j.action.as_deref())
+                        .bind(j.deadline.as_deref())
+                        .bind(now_ms())
+                        .execute(&pool)
+                        .await;
+                        stats.lock().await.important += 1;
+                        let payload = PushPayload {
+                            group_id: batch.group_id.clone(),
+                            group_name: None,
+                            summary: j.summary.clone(),
+                            score: j.score,
+                            deadline: j.deadline.clone(),
+                        };
+                        let _ = push_for_judge.lock().await.enqueue(&payload).await;
+                    }
+                }
+            }
+            Err(e) => {
+                stats.lock().await.judge_failed += 1;
+                tracing::warn!(error = %e, "LLM 判定失败");
+            }
+        }
+    });
+}
+
 fn spawn_batch_flush(state: AppState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -269,72 +340,7 @@ fn spawn_batch_flush(state: AppState) {
                 agg.flush_expired(now_ms())
             };
             for batch in batches {
-                state.stats.lock().await.batches += 1;
-                let hot = state.snapshot().await;
-                let Some(llm) = hot.llm.clone() else {
-                    tracing::info!(
-                        group = %batch.group_id,
-                        count = batch.messages.len(),
-                        preview = %batch.joined_text().chars().take(80).collect::<String>(),
-                        "批次已聚合（LLM 未配置，跳过判定）"
-                    );
-                    continue;
-                };
-                let pool = state.pool.clone();
-                let stats = state.stats.clone();
-                let push_for_judge = state.push.clone();
-                let threshold = hot.push.important_threshold;
-                let categories = hot.categories.clone();
-                tokio::spawn(async move {
-                    match flash_hub_core::llm::judge_with_categories(&llm, &batch, &categories)
-                        .await
-                    {
-                        Ok(j) => {
-                            let mut s = stats.lock().await;
-                            s.judged += 1;
-                            drop(s);
-                            tracing::info!(
-                                group = %batch.group_id,
-                                important = j.important,
-                                score = j.score,
-                                category = %j.category,
-                                summary = %j.summary,
-                                "判定完成"
-                            );
-                            if j.important && j.score >= threshold {
-                                let mid = batch.messages.last().and_then(|m| m.db_id).unwrap_or(0);
-                                if mid > 0 {
-                                    let _ = sqlx::query(
-                                        "INSERT INTO important (message_id, score, category, summary, action, deadline, notified, created_at)
-                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-                                    )
-                                    .bind(mid)
-                                    .bind(j.score)
-                                    .bind(&j.category)
-                                    .bind(&j.summary)
-                                    .bind(j.action.as_deref())
-                                    .bind(j.deadline.as_deref())
-                                    .bind(now_ms())
-                                    .execute(&pool)
-                                    .await;
-                                    stats.lock().await.important += 1;
-                                    let payload = PushPayload {
-                                        group_id: batch.group_id.clone(),
-                                        group_name: None,
-                                        summary: j.summary.clone(),
-                                        score: j.score,
-                                        deadline: j.deadline.clone(),
-                                    };
-                                    let _ = push_for_judge.lock().await.enqueue(&payload).await;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            stats.lock().await.judge_failed += 1;
-                            tracing::warn!(error = %e, "LLM 判定失败");
-                        }
-                    }
-                });
+                dispatch_batch(state.clone(), batch).await;
             }
         }
     });
@@ -832,8 +838,8 @@ async fn handle_socket(socket: WebSocket, params: OneBotConnParams, st: AppState
                                                 let mut agg = st.agg.lock().await;
                                                 agg.push(message, now_ms())
                                             };
-                                            if let Some(b) = flushed {
-                                                tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                                            if let Some(batch) = flushed {
+                                                crate::dispatch_batch(st.clone(), batch).await;
                                             }
                                         }
                                         Decision::Reject { reason } => {
@@ -1250,5 +1256,21 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    /// 提前落批的批次必须走统一出口计数，不能被静默丢弃（OneBot WS 路径与 /api/ingest 共用）。
+    #[tokio::test]
+    async fn dispatch_batch_counts_batches_without_llm() {
+        let st = test_state(None).await;
+        let batch = flash_hub_core::aggregate::Batch {
+            group_id: "g-ws".into(),
+            platform: "qq".into(),
+            messages: Vec::new(),
+            started_at: 1,
+            ended_at: 1,
+        };
+        dispatch_batch(st.clone(), batch).await;
+        assert_eq!(st.stats.lock().await.batches, 1);
+        assert_eq!(st.stats.lock().await.judged, 0);
     }
 }
