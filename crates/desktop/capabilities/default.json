@@ -31,6 +31,11 @@
     "allow-delete-onebot-instance",
     "allow-start-onebot-instance",
     "allow-stop-onebot-instance",
-    "allow-get-onebot-logs"
+    "allow-get-onebot-logs",
+    "allow-save-wechat-config",
+    "allow-start-wechat-collector",
+    "allow-stop-wechat-collector",
+    "allow-rescan-wechat-keys",
+    "allow-get-wechat-logs"
   ]
 }

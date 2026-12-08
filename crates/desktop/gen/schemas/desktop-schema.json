@@ -231,6 +231,12 @@
           "markdownDescription": "允许读取桌面端更新状态与策略配置"
         },
         {
+          "description": "允许读取已脱敏的微信采集器运行日志",
+          "type": "string",
+          "const": "allow-get-wechat-logs",
+          "markdownDescription": "允许读取已脱敏的微信采集器运行日志"
+        },
+        {
           "description": "允许下载并安装桌面端更新",
           "type": "string",
           "const": "allow-install-update",
@@ -267,6 +273,12 @@
           "markdownDescription": "允许探测服务器并重连切换主窗口"
         },
         {
+          "description": "允许重扫或导入微信解密密钥",
+          "type": "string",
+          "const": "allow-rescan-wechat-keys",
+          "markdownDescription": "允许重扫或导入微信解密密钥"
+        },
+        {
           "description": "允许保存本机采集器配置",
           "type": "string",
           "const": "allow-save-collector-config",
@@ -297,6 +309,12 @@
           "markdownDescription": "允许保存桌面端更新策略配置"
         },
         {
+          "description": "允许保存微信原生采集器配置",
+          "type": "string",
+          "const": "allow-save-wechat-config",
+          "markdownDescription": "允许保存微信原生采集器配置"
+        },
+        {
           "description": "允许启动指定的通用 OneBot v11 实例",
           "type": "string",
           "const": "allow-start-onebot-instance",
@@ -309,6 +327,12 @@
           "markdownDescription": "允许启动内嵌 QQ Relay"
         },
         {
+          "description": "允许启动微信原生只读采集器",
+          "type": "string",
+          "const": "allow-start-wechat-collector",
+          "markdownDescription": "允许启动微信原生只读采集器"
+        },
+        {
           "description": "允许停止指定的通用 OneBot v11 实例",
           "type": "string",
           "const": "allow-stop-onebot-instance",
@@ -319,6 +343,12 @@
           "type": "string",
           "const": "allow-stop-qq-relay",
           "markdownDescription": "允许停止内嵌 QQ Relay"
+        },
+        {
+          "description": "允许停止微信原生只读采集器",
+          "type": "string",
+          "const": "allow-stop-wechat-collector",
+          "markdownDescription": "允许停止微信原生只读采集器"
         },
         {
           "description": "允许探测目标 FlashHub 服务器健康状态",

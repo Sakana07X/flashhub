@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 flash-hub-core = { path = "../core" }
 flash-hub-relay = { path = "../relay" }
+flash-hub-collector-wx = { path = "../collector-wx" }
 tauri = { version = "2", features = ["tray-icon"] }
 tokio = { workspace = true }
 reqwest = { workspace = true }

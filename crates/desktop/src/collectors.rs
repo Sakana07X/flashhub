@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use flash_hub_collector_wx::{
+    WxCollectorConfig, WxCollectorHandle, discover_environment, sanitize_wx_log, start_wx_collector,
+};
 use flash_hub_relay::{RelayConfig, RelayHandle, RelayMode, RelayTransport, now_ms, start_relay};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -13,8 +16,8 @@ use tokio::sync::Mutex;
 
 use crate::config::{
     DesktopConfig, DesktopPublicConfig, OneBotInstanceConfig, OneBotInstanceInput, RelayUserConfig,
-    WechatUserConfig, load_current_config, save_current_config, sync_legacy_relay_from_instances,
-    validate_onebot_instance,
+    WechatConfigInput, WechatUserConfig, load_current_config, save_current_config,
+    sync_legacy_relay_from_instances, validate_onebot_instance, validate_wechat_input,
 };
 use crate::offline::app_local_data_dir;
 
@@ -62,15 +65,47 @@ pub struct OneBotInstanceStatus {
     pub last_error: Option<String>,
 }
 
-/// 微信采集状态（`wx-bridge` 或 `native-planned` 预留槽）。
+/// 微信原生采集能力位（对齐锁定 IPC 契约）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WechatCapabilitiesStatus {
+    pub key_found: bool,
+    pub schema_ok: bool,
+    pub realtime: bool,
+    pub history: bool,
+    pub media: bool,
+}
+
+/// 微信采集状态（原生只读采集 `native` 或兼容 `wx-bridge`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WechatCollectorStatus {
     pub enabled: bool,
+    pub auto_start: bool,
+    pub running: bool,
+    pub configured: bool,
+    pub mode: String, // "native" | "wx-bridge"
     pub bridge_url: String,
     pub reachable: bool,
-    pub mode: String,
+    pub wechat_running: bool,
+    pub wechat_version: Option<String>,
+    pub data_dir: Option<String>,
+    pub account: Option<String>,
+    pub key_source: String, // "none" | "memory" | "pe_static" | "manual"
+    pub capabilities: WechatCapabilitiesStatus,
+    pub decrypted_dbs: u32,
+    pub pending: i64,
+    pub dead: i64,
+    pub forwarded: u64,
+    pub failed: u64,
+    pub last_heartbeat_at: Option<i64>,
     pub last_checked_at: Option<i64>,
     pub last_error: Option<String>,
+}
+
+/// 微信密钥重扫单参数结构体（避免 Tauri v2 驼峰参数陷阱）。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RescanWechatInput {
+    #[serde(default)]
+    pub manual_key: Option<String>,
 }
 
 /// 本机采集中心聚合状态。
@@ -95,6 +130,11 @@ pub struct CollectorManager {
     instance_errors: Mutex<HashMap<String, String>>,
     instance_logs: Mutex<HashMap<String, Vec<String>>>,
     wechat: Mutex<WechatProbeState>,
+    wx: Mutex<Option<Arc<WxCollectorHandle>>>,
+    /// 仅驻留内存，绝不写入 `desktop.json` 或日志。
+    wx_manual_key: Mutex<Option<String>>,
+    wx_error: Mutex<Option<String>>,
+    wx_logs: Mutex<Vec<String>>,
 }
 
 fn relay_db_path_for(id: &str, total_instances: usize) -> Result<PathBuf, String> {
@@ -342,19 +382,90 @@ impl CollectorManager {
         let fallback_configured = server_configured && !cfg.relay.collector_token.trim().is_empty();
         let qq_relay = to_legacy_qq_status(onebot_instances.first(), &cfg, fallback_configured);
 
-        let wx_state = self.wechat.lock().await.clone();
-        let mode = if cfg.wechat.enabled {
-            "wx-bridge".to_string()
+        let wx_norm = cfg.wechat.normalized();
+        let wx_token = cfg.effective_wechat_collector_token();
+        let wx_configured = if wx_norm.mode == "wx-bridge" {
+            server_configured && !wx_norm.bridge_url.is_empty()
         } else {
-            "native-planned".to_string()
+            server_configured && !wx_token.is_empty()
         };
-        let wechat = WechatCollectorStatus {
-            enabled: cfg.wechat.enabled,
-            bridge_url: cfg.wechat.bridge_url,
-            reachable: wx_state.reachable,
-            mode,
-            last_checked_at: wx_state.last_checked_at,
-            last_error: wx_state.last_error,
+
+        let wx_handle = self.wx.lock().await.clone();
+        let wechat = if let Some(handle) = wx_handle {
+            let st = handle.status().await;
+            WechatCollectorStatus {
+                enabled: wx_norm.enabled,
+                auto_start: wx_norm.auto_start,
+                running: st.running,
+                configured: wx_configured,
+                mode: wx_norm.mode,
+                bridge_url: wx_norm.bridge_url,
+                reachable: st.running && (st.capabilities.key_found || st.wechat_running),
+                wechat_running: st.wechat_running,
+                wechat_version: st.wechat_version,
+                data_dir: st.data_dir,
+                account: st.account,
+                key_source: st.key_source.as_str().to_string(),
+                capabilities: WechatCapabilitiesStatus {
+                    key_found: st.capabilities.key_found,
+                    schema_ok: st.capabilities.schema_ok,
+                    realtime: st.capabilities.realtime,
+                    history: st.capabilities.history,
+                    media: st.capabilities.media,
+                },
+                decrypted_dbs: st.decrypted_dbs,
+                pending: st.pending,
+                dead: st.dead,
+                forwarded: st.forwarded,
+                failed: st.failed,
+                last_heartbeat_at: st.last_heartbeat_at,
+                last_checked_at: st.last_checked_at,
+                last_error: st.last_error,
+            }
+        } else {
+            let wx_state = self.wechat.lock().await.clone();
+            let wx_err = self.wx_error.lock().await.clone();
+            let data_override = (!wx_norm.data_dir.is_empty()).then_some(wx_norm.data_dir.clone());
+            let acc_override = (!wx_norm.account.is_empty()).then_some(wx_norm.account.clone());
+            let disc = tokio::task::spawn_blocking(move || {
+                discover_environment(data_override.as_deref(), acc_override.as_deref())
+            })
+            .await
+            .unwrap_or_default();
+
+            let (reachable, last_checked_at, last_error) = if wx_norm.mode == "wx-bridge" {
+                (
+                    wx_state.reachable,
+                    wx_state.last_checked_at,
+                    wx_state.last_error,
+                )
+            } else {
+                (disc.wechat_running, None, wx_err)
+            };
+
+            WechatCollectorStatus {
+                enabled: wx_norm.enabled,
+                auto_start: wx_norm.auto_start,
+                running: false,
+                configured: wx_configured,
+                mode: wx_norm.mode,
+                bridge_url: wx_norm.bridge_url,
+                reachable,
+                wechat_running: disc.wechat_running,
+                wechat_version: disc.wechat_version,
+                data_dir: disc.data_dir.map(|p| p.display().to_string()),
+                account: disc.account,
+                key_source: "none".to_string(),
+                capabilities: WechatCapabilitiesStatus::default(),
+                decrypted_dbs: 0,
+                pending: 0,
+                dead: 0,
+                forwarded: 0,
+                failed: 0,
+                last_heartbeat_at: None,
+                last_checked_at,
+                last_error,
+            }
         };
 
         DesktopCollectorsStatus {
@@ -458,8 +569,8 @@ impl CollectorManager {
         }
     }
 
-    /// 优雅停止全部运行中的 OneBot 实例。
-    pub async fn stop_all(&self) {
+    /// 优雅停止全部运行中的 OneBot 实例（供旧版 `stop_qq_relay` 调用）。
+    pub async fn stop_all_onebot(&self) {
         let drained: Vec<(String, Arc<RelayHandle>)> = {
             let mut guard = self.instances.lock().await;
             guard.drain().collect()
@@ -471,7 +582,130 @@ impl CollectorManager {
         }
     }
 
-    /// 桌面端启动时自动拉起全部已启用且开启 `auto_start` 的实例。
+    /// 优雅停止全部运行中的采集器（OneBot 实例 + 微信原生采集器）。
+    pub async fn stop_all(&self) {
+        self.stop_all_onebot().await;
+        self.stop_wechat_collector().await;
+    }
+
+    /// 启动微信原生只读增量采集器。
+    pub async fn start_wechat_collector(&self, cfg: &DesktopConfig) -> Result<(), String> {
+        let Some(server) = cfg.effective_server() else {
+            return Err("请先配置有效的 FlashHub 服务器地址".to_string());
+        };
+        let wx_norm = cfg.wechat.normalized();
+        if wx_norm.mode != "native" {
+            return Err("当前微信采集模式为 wx-bridge，无法启动原生采集器".to_string());
+        }
+        let token = cfg.effective_wechat_collector_token();
+        if token.trim().is_empty() {
+            return Err("请先配置微信采集令牌（或先为任意 OneBot 实例填写采集令牌）".to_string());
+        }
+
+        let data_dir_root =
+            app_local_data_dir().ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
+        let manual_key = self.wx_manual_key.lock().await.clone();
+        let wx_cfg = WxCollectorConfig {
+            server,
+            collector_token: token,
+            state_db: data_dir_root.join("wx-state.sqlite"),
+            outbox_db: data_dir_root.join("wx-outbox.sqlite"),
+            work_dir: data_dir_root.join("wx-work"),
+            data_dir: (!wx_norm.data_dir.is_empty()).then_some(wx_norm.data_dir),
+            account: (!wx_norm.account.is_empty()).then_some(wx_norm.account),
+            backfill_hours: wx_norm.backfill_hours,
+            include_groups: wx_norm.include_groups,
+            include_private: wx_norm.include_private,
+            allowed_chats: wx_norm.allowed_chats,
+            manual_key,
+        };
+
+        let old = {
+            let mut guard = self.wx.lock().await;
+            guard.take()
+        };
+        if let Some(old_handle) = old {
+            let logs = old_handle.recent_logs();
+            *self.wx_logs.lock().await = logs;
+            old_handle.stop_graceful().await;
+        }
+
+        match start_wx_collector(wx_cfg).await {
+            Ok(handle) => {
+                *self.wx_error.lock().await = None;
+                let stale = {
+                    let mut guard = self.wx.lock().await;
+                    guard.replace(Arc::new(handle))
+                };
+                if let Some(stale_handle) = stale {
+                    stale_handle.stop_graceful().await;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let msg = sanitize_wx_log(&format!("启动微信原生采集器失败: {e}"));
+                *self.wx_error.lock().await = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// 优雅停止微信原生采集器。
+    pub async fn stop_wechat_collector(&self) {
+        let old = {
+            let mut guard = self.wx.lock().await;
+            guard.take()
+        };
+        if let Some(handle) = old {
+            let logs = handle.recent_logs();
+            *self.wx_logs.lock().await = logs;
+            handle.stop_graceful().await;
+        }
+    }
+
+    pub async fn is_wechat_running(&self) -> bool {
+        self.wx.lock().await.is_some()
+    }
+
+    /// 重扫微信解密密钥（可选接收仅驻留内存的 `manual_key`）。
+    pub async fn rescan_wechat_keys(&self, manual_key: Option<String>) -> Result<(), String> {
+        let cleaned = manual_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref mk) = cleaned {
+            flash_hub_collector_wx::key::manual::parse_manual_key_input(mk)
+                .map_err(|e| sanitize_wx_log(&format!("手动密钥格式无效: {e}")))?;
+            *self.wx_manual_key.lock().await = Some(mk.clone());
+        }
+
+        let handle = self.wx.lock().await.clone();
+        if let Some(h) = handle {
+            h.rescan_keys(cleaned)
+                .await
+                .map_err(|e| sanitize_wx_log(&format!("重扫微信密钥失败: {e}")))?;
+            *self.wx_error.lock().await = None;
+        } else if cleaned.is_some() {
+            let mut logs = self.wx_logs.lock().await;
+            if logs.len() >= 80 {
+                logs.remove(0);
+            }
+            logs.push("已在内存中更新手动密钥（启动微信采集器后自动验真）".to_string());
+        }
+        Ok(())
+    }
+
+    /// 读取最近 80 条已脱敏的微信采集器日志。
+    pub async fn recent_wechat_logs(&self) -> Vec<String> {
+        let handle = self.wx.lock().await.clone();
+        if let Some(h) = handle {
+            h.recent_logs()
+        } else {
+            self.wx_logs.lock().await.clone()
+        }
+    }
+
+    /// 桌面端启动时自动拉起全部已启用且开启 `auto_start` 的 OneBot 与微信原生采集实例。
     pub async fn start_auto_instances(&self, cfg: &DesktopConfig) {
         if !cfg.is_server_configured() {
             return;
@@ -484,6 +718,16 @@ impl CollectorManager {
             {
                 eprintln!("自动启动 OneBot 实例 {} 失败: {err}", inst.id);
             }
+        }
+
+        let wx = cfg.wechat.normalized();
+        if wx.enabled
+            && wx.auto_start
+            && wx.mode == "native"
+            && !cfg.effective_wechat_collector_token().trim().is_empty()
+            && let Err(err) = self.start_wechat_collector(cfg).await
+        {
+            eprintln!("自动启动微信原生采集器失败: {err}");
         }
     }
 
@@ -663,7 +907,8 @@ pub async fn save_collector_config(
 
     validate_legacy_collector_configs(&mut relay, &mut wechat)?;
     cfg.relay = relay.clone();
-    cfg.wechat = wechat;
+    cfg.wechat.enabled = wechat.enabled;
+    cfg.wechat.bridge_url = wechat.bridge_url;
 
     let mode = if relay.account.eq_ignore_ascii_case("big") {
         "receive_only".to_string()
@@ -734,7 +979,7 @@ pub async fn start_qq_relay(
 pub async fn stop_qq_relay(
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopCollectorsStatus, String> {
-    manager.stop_all().await;
+    manager.stop_all_onebot().await;
     Ok(manager.status().await)
 }
 
@@ -744,6 +989,67 @@ pub async fn probe_wx_bridge(
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopCollectorsStatus, String> {
     manager.probe_wx_bridge().await
+}
+
+/// 保存微信采集配置（严禁返回明文 `collector_token`）。
+#[tauri::command]
+pub async fn save_wechat_config(
+    config: WechatConfigInput,
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopPublicConfig, String> {
+    let mut cfg = load_current_config();
+    let validated = validate_wechat_input(config, &cfg.wechat)?;
+    cfg.wechat = validated.clone();
+    save_current_config(&cfg)?;
+
+    if manager.is_wechat_running().await {
+        if validated.enabled
+            && validated.mode == "native"
+            && cfg.is_server_configured()
+            && !cfg.effective_wechat_collector_token().trim().is_empty()
+        {
+            manager.start_wechat_collector(&cfg).await?;
+        } else {
+            manager.stop_wechat_collector().await;
+        }
+    }
+
+    Ok(cfg.to_public())
+}
+
+/// 启动微信原生只读采集器。
+#[tauri::command]
+pub async fn start_wechat_collector(
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopCollectorsStatus, String> {
+    let cfg = load_current_config();
+    manager.start_wechat_collector(&cfg).await?;
+    Ok(manager.status().await)
+}
+
+/// 停止微信原生只读采集器。
+#[tauri::command]
+pub async fn stop_wechat_collector(
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopCollectorsStatus, String> {
+    manager.stop_wechat_collector().await;
+    Ok(manager.status().await)
+}
+
+/// 重扫微信解密密钥（可选接收仅驻留内存的 `manual_key`）。
+#[tauri::command]
+pub async fn rescan_wechat_keys(
+    payload: RescanWechatInput,
+    manager: State<'_, CollectorManager>,
+) -> Result<DesktopCollectorsStatus, String> {
+    manager.rescan_wechat_keys(payload.manual_key).await?;
+    Ok(manager.status().await)
+}
+
+/// 返回最近 80 条已脱敏的微信采集运行日志。
+#[tauri::command]
+pub async fn get_wechat_logs(manager: State<'_, CollectorManager>) -> Result<Vec<String>, String> {
+    Ok(manager.recent_wechat_logs().await)
 }
 
 /// 返回最近 80 条已脱敏的采集运行日志（向后兼容旧版 IPC，取首条实例日志）。
@@ -812,5 +1118,26 @@ mod tests {
         let cleared = merge_onebot_input(clear_input, Some(&existing), &[]).unwrap();
         assert!(cleared.access_token.is_empty());
         assert_eq!(cleared.collector_token, "old-collector-secret");
+    }
+
+    #[tokio::test]
+    async fn rescan_wechat_keys_stores_manual_key_in_memory_and_sanitizes_logs() {
+        let mgr = CollectorManager::default();
+        let hex64 = "ab".repeat(32);
+        mgr.rescan_wechat_keys(Some(hex64.clone())).await.unwrap();
+        assert_eq!(
+            mgr.wx_manual_key.lock().await.as_deref(),
+            Some(hex64.as_str())
+        );
+        let logs = mgr.recent_wechat_logs().await;
+        assert!(!logs.is_empty());
+        assert!(!logs.iter().any(|l| l.contains(&hex64)));
+
+        // 无效 JSON 映射应被拒绝且不覆盖已有有效内存密钥
+        assert!(mgr.rescan_wechat_keys(Some("{bad".into())).await.is_err());
+        assert_eq!(
+            mgr.wx_manual_key.lock().await.as_deref(),
+            Some(hex64.as_str())
+        );
     }
 }

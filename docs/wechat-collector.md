@@ -1,6 +1,6 @@
 # 微信 4.x 采集方案（Q4 · 组合方案 v1）
 
-- 状态：C0 DB 链路已验证，C1–C5 待实施
+- 状态：C0 DB 链路已验证；第一期（`W-0 ~ W-3`：`crates/collector-wx` 原生只读增量解密与桌面端托管）已实现，C3 图片与 C5 富媒体深度解析待续
 - 目标版本：Windows 微信 4.2.x（验证基线 4.2.1.11）
 - 范围：用户本机只读采集 → 解密 → 增量解码 → 走既有 `POST /api/ingest` 入 FlashHub
 - 非目标：不注入、不修改微信、不打包任何腾讯二进制、不做消息发送
@@ -275,11 +275,12 @@ XOR 尾段
 
 ## 9. 与 FlashHub 的集成
 
-- 新增 `crates/collector-wx`，独立二进制 `flashhub-wx`，不进入服务端进程。
-- 出站只走既有 `POST /api/ingest`（见 `docs/api.md` 2.2），服务端零改动；服务端按 `platform=wechat` + `scope` + `external_id` 登记来源。
-- 能力位：`key_found` / `schema_ok` / `realtime` / `history` / `media`。
-- 桌面端只做状态展示与「开始/暂停/重扫密钥」，不做解密。
-- 配置：数据根、账号、启用的会话、回填窗口、限速。
+- 新增 `crates/collector-wx`（包名 `flash-hub-collector-wx`），内嵌于桌面端采集中心托管，不进入服务端进程。
+- 出站只走既有 `POST /api/ingest`（`platform="wechat"`，见 `docs/api.md`）与 `POST /api/collector/heartbeat`（`name="win-wx-native"`），服务端零改动；服务端按 `platform=wechat` + `scope` + `external_id` 登记来源。
+- 幂等键锁定为 `wx:{account}:{shard}:{local_id}`，本地复用 `flash_hub_core::outbox`（`wx-outbox.sqlite`）与游标库（`wx-state.sqlite`）实现断网补投与断点续传。
+- 能力位：`key_found` / `schema_ok` / `realtime` / `history` / `media`（第一期 `media=false`）。
+- 桌面端负责配置校验、状态展示与「启动/停止/重扫或导入密钥/查看脱敏日志」，密钥仅驻留内存，绝不落盘或写入日志。
+- 配置：工作模式（`native` / `wx-bridge`）、数据根、账号、首次回溯窗口（`0..=168` 小时，默认 `24`）、群聊/私聊开关、白名单会话、独立采集令牌（留空回退首条 OneBot 实例令牌）。
 
 ---
 
@@ -302,10 +303,10 @@ XOR 尾段
 | 阶段 | 工期 | 交付 | 验收 |
 | --- | --- | --- | --- |
 | C0 探针 | 1–2 天 | 在 4.2.1.11 验证环境跑通 key → 解密 → 图片；导出脱敏 fixture | 库 HMAC 全过；至少 1 张图解出 magic |
-| C1 Rust 单库增量 | 1 周 | `key` + `crypto` + `wal` + `wxprobe` CLI | 收消息 200 ms 内可见；重启不重不漏 |
-| C2 schema + ingest | 1 周 | 适配器、批量入库、游标、多账号 | 断网 10 分钟恢复后无重复 |
+| C1 Rust 单库增量（第一期已实现） | 1 周 | `key` + `crypto` + `wal`（`crates/collector-wx`） | 合成加密/WAL 增量 patch 端到端通过；重启不重不漏 |
+| C2 schema + ingest（第一期已实现） | 1 周 | 动态 `Msg_<md5>` 适配器、`contact.db` 解析、`ruzstd` 解码、Outbox 批量入库与心跳 | 断网恢复补投无重复，锁定 `wx:{account}:{shard}:{local_id}` |
 | C3 图片 | 3–5 天 | V2 解密 + 常驻抓 key + 面板按钮 | 点开图片后 3 秒内抓到 key |
-| C4 面板与降级 | 2–3 天 | 能力位、手动导入兜底 | 禁用 key 时文本仍可用 |
+| C4 面板与降级（第一期已实现） | 2–3 天 | 能力位、手动密钥导入兜底、桌面端托管与 5 条新 IPC | 手动密钥验真与脱敏日志全通 |
 | C5 解析覆盖 | 3–5 天 | appmsg / 引用 / 文件 / 语音 | 抽样 200 条类型识别 ≥95% |
 
 ---
@@ -325,11 +326,11 @@ XOR 尾段
 ## 13. 待办
 
 - [x] C0（DB 链路）：4.2.1.11 验证环境下取 key、26 库解密、消息解码已验证
+- [x] C1 / C2 / C4 第一期：`crates/collector-wx` 核心增量解密引擎、Schema/联系人解析、断网 Outbox 补投与桌面端托管落地
 - [ ] C0（图片）：V2 容器与映射已确认，图片 key 需在渲染时捕获
-- [ ] 采集 WAL 帧样本、V2 图片样本、`Msg_` 表结构，做成脱敏 fixture
-- [ ] 决定 `.cfpatch` 是否进 v1
+- [ ] 采集真实环境 WAL 帧样本、V2 图片样本做成脱敏 fixture（当前已内置跨平台合成 SQLCipher 4 + WAL 端到端测试）
 - [ ] 确认 `/api/ingest` 的媒体字段是否需要扩展
-- [ ] 补 `THIRD_PARTY_NOTICES.md`
+- [x] 补 `THIRD_PARTY_NOTICES.md`
 
 ---
 

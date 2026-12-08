@@ -36,9 +36,20 @@ fn default_true() -> bool {
     true
 }
 
+fn default_wx_mode() -> String {
+    "native".to_string()
+}
+
+fn default_wx_backfill_hours() -> u32 {
+    24
+}
+
 fn default_wx_bridge() -> String {
     "http://127.0.0.1:9000".to_string()
 }
+
+pub const MIN_WX_BACKFILL_HOURS: u32 = 0;
+pub const MAX_WX_BACKFILL_HOURS: u32 = 168;
 
 fn default_update_mode() -> String {
     DEFAULT_UPDATE_MODE.to_string()
@@ -173,11 +184,29 @@ pub struct OneBotInstancePublicConfig {
     pub bot_enabled: bool,
 }
 
-/// 微信采集器配置（`wx-bridge` / Q4 预留）。
+/// 微信采集器配置（`native` 原生只读采集 / `wx-bridge` 兼容桥接；全字段带 default 兼容旧版 JSON）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WechatUserConfig {
+    #[serde(default = "default_wx_mode")]
+    pub mode: String, // "native" | "wx-bridge"
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub data_dir: String,
+    #[serde(default)]
+    pub account: String,
+    #[serde(default = "default_wx_backfill_hours")]
+    pub backfill_hours: u32,
+    #[serde(default = "default_true")]
+    pub include_groups: bool,
+    #[serde(default)]
+    pub include_private: bool,
+    #[serde(default)]
+    pub allowed_chats: Vec<String>,
+    #[serde(default)]
+    pub collector_token: String,
     #[serde(default = "default_wx_bridge")]
     pub bridge_url: String,
 }
@@ -185,10 +214,193 @@ pub struct WechatUserConfig {
 impl Default for WechatUserConfig {
     fn default() -> Self {
         Self {
+            mode: default_wx_mode(),
             enabled: false,
+            auto_start: false,
+            data_dir: String::new(),
+            account: String::new(),
+            backfill_hours: default_wx_backfill_hours(),
+            include_groups: true,
+            include_private: false,
+            allowed_chats: Vec::new(),
+            collector_token: String::new(),
             bridge_url: default_wx_bridge(),
         }
     }
+}
+
+/// 暴露给前端的脱敏微信采集配置（绝不返回明文 `collector_token`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WechatPublicConfig {
+    pub mode: String,
+    pub enabled: bool,
+    pub auto_start: bool,
+    pub data_dir: String,
+    pub account: String,
+    pub backfill_hours: u32,
+    pub include_groups: bool,
+    pub include_private: bool,
+    pub allowed_chats: Vec<String>,
+    pub has_collector_token: bool,
+    pub collector_token_masked: String,
+    pub bridge_url: String,
+}
+
+/// 前端保存微信采集配置时的输入参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WechatConfigInput {
+    #[serde(default = "default_wx_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub data_dir: String,
+    #[serde(default)]
+    pub account: String,
+    #[serde(default = "default_wx_backfill_hours")]
+    pub backfill_hours: u32,
+    #[serde(default = "default_true")]
+    pub include_groups: bool,
+    #[serde(default)]
+    pub include_private: bool,
+    #[serde(default)]
+    pub allowed_chats: Vec<String>,
+    #[serde(default)]
+    pub collector_token: Option<String>,
+    #[serde(default)]
+    pub clear_collector_token: Option<bool>,
+    #[serde(default = "default_wx_bridge")]
+    pub bridge_url: String,
+}
+
+impl WechatUserConfig {
+    pub fn normalized(&self) -> Self {
+        let mode = match self.mode.trim().to_ascii_lowercase().as_str() {
+            "wx-bridge" => "wx-bridge".to_string(),
+            _ => "native".to_string(),
+        };
+        let backfill_hours = self
+            .backfill_hours
+            .clamp(MIN_WX_BACKFILL_HOURS, MAX_WX_BACKFILL_HOURS);
+        let bridge_url = {
+            let trimmed = self.bridge_url.trim();
+            if trimmed.is_empty() {
+                default_wx_bridge()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Self {
+            mode,
+            enabled: self.enabled,
+            auto_start: self.auto_start,
+            data_dir: self.data_dir.trim().to_string(),
+            account: self.account.trim().to_string(),
+            backfill_hours,
+            include_groups: self.include_groups,
+            include_private: self.include_private,
+            allowed_chats: self
+                .allowed_chats
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            collector_token: self.collector_token.trim().to_string(),
+            bridge_url,
+        }
+    }
+
+    pub fn to_public(&self) -> WechatPublicConfig {
+        let norm = self.normalized();
+        let tok = norm.collector_token.trim();
+        WechatPublicConfig {
+            mode: norm.mode,
+            enabled: norm.enabled,
+            auto_start: norm.auto_start,
+            data_dir: norm.data_dir,
+            account: norm.account,
+            backfill_hours: norm.backfill_hours,
+            include_groups: norm.include_groups,
+            include_private: norm.include_private,
+            allowed_chats: norm.allowed_chats,
+            has_collector_token: !tok.is_empty(),
+            collector_token_masked: mask_secret(tok),
+            bridge_url: norm.bridge_url,
+        }
+    }
+}
+
+/// 校验并合并微信配置输入（保留或清空 `collector_token`）。
+pub fn validate_wechat_input(
+    input: WechatConfigInput,
+    existing: &WechatUserConfig,
+) -> Result<WechatUserConfig, String> {
+    let mode = input.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "native" | "wx-bridge") {
+        return Err("微信采集模式仅允许 native 或 wx-bridge".to_string());
+    }
+    if !(MIN_WX_BACKFILL_HOURS..=MAX_WX_BACKFILL_HOURS).contains(&input.backfill_hours) {
+        return Err(format!(
+            "首次回溯小时数必须在 {MIN_WX_BACKFILL_HOURS} 到 {MAX_WX_BACKFILL_HOURS} 之间"
+        ));
+    }
+
+    let bridge_raw = input.bridge_url.trim();
+    let bridge_url = if bridge_raw.is_empty() {
+        if mode == "wx-bridge" {
+            return Err("wx-bridge 模式下 bridge_url 不能为空".to_string());
+        }
+        default_wx_bridge()
+    } else {
+        let parsed =
+            tauri::Url::parse(bridge_raw).map_err(|e| format!("微信 bridge 地址无效: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.has_host()
+            || parsed.host_str().is_none_or(str::is_empty)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err("微信 bridge 地址格式无效（仅支持 http/https 且不可内嵌凭据）".to_string());
+        }
+        parsed.as_str().trim_end_matches('/').to_string()
+    };
+
+    let collector_token = if input.clear_collector_token == Some(true) {
+        String::new()
+    } else if let Some(tok) = input
+        .collector_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tok.to_string()
+    } else {
+        existing.collector_token.trim().to_string()
+    };
+
+    let mut allowed_chats = Vec::new();
+    for item in input.allowed_chats {
+        let t = item.trim().to_string();
+        if !t.is_empty() && !allowed_chats.contains(&t) {
+            allowed_chats.push(t);
+        }
+    }
+
+    Ok(WechatUserConfig {
+        mode,
+        enabled: input.enabled,
+        auto_start: input.auto_start,
+        data_dir: input.data_dir.trim().to_string(),
+        account: input.account.trim().to_string(),
+        backfill_hours: input.backfill_hours,
+        include_groups: input.include_groups,
+        include_private: input.include_private,
+        allowed_chats,
+        collector_token,
+        bridge_url,
+    })
 }
 
 /// 桌面端更新策略配置（手动提示 / 周期自动更新）。
@@ -245,7 +457,7 @@ pub struct DesktopPublicConfig {
     pub configured: bool,
     pub relay: RelayPublicConfig,
     pub onebot_instances: Vec<OneBotInstancePublicConfig>,
-    pub wechat: WechatUserConfig,
+    pub wechat: WechatPublicConfig,
     pub update: UpdateUserConfig,
 }
 
@@ -531,6 +743,24 @@ impl DesktopConfig {
             .and_then(|raw| normalize_server_url(raw).ok())
     }
 
+    /// 返回微信采集运行时实际使用的 `collector_token`：
+    /// 优先使用 `wechat.collector_token`，留空时自动回退至首条配置了令牌的 OneBot 实例或旧 `relay`。
+    pub fn effective_wechat_collector_token(&self) -> String {
+        let own = self.wechat.collector_token.trim();
+        if !own.is_empty() {
+            return own.to_string();
+        }
+        if let Some(tok) = self
+            .onebot_instances
+            .iter()
+            .map(|inst| inst.collector_token.trim())
+            .find(|s| !s.is_empty())
+        {
+            return tok.to_string();
+        }
+        self.relay.collector_token.trim().to_string()
+    }
+
     /// 转换为不含明文密钥的前端公开视图。
     pub fn to_public(&self) -> DesktopPublicConfig {
         let token = self.relay.collector_token.trim();
@@ -551,7 +781,7 @@ impl DesktopConfig {
                 .iter()
                 .map(OneBotInstanceConfig::to_public)
                 .collect(),
-            wechat: self.wechat.clone(),
+            wechat: self.wechat.to_public(),
             update: self.effective_update_config(),
         }
     }
@@ -989,6 +1219,140 @@ mod tests {
                 mode: "manual".into(),
                 interval_hours: 24,
             }
+        );
+    }
+
+    #[test]
+    fn wechat_config_compat_validation_masking_and_token_fallback() {
+        // 兼容旧版仅包含 enabled + bridge_url 的配置
+        let legacy: WechatUserConfig =
+            serde_json::from_str(r#"{"enabled":true,"bridge_url":"http://127.0.0.1:9001"}"#)
+                .unwrap();
+        assert_eq!(legacy.mode, "native");
+        assert!(legacy.enabled);
+        assert_eq!(legacy.backfill_hours, 24);
+        assert!(legacy.include_groups);
+        assert!(!legacy.include_private);
+        assert_eq!(legacy.bridge_url, "http://127.0.0.1:9001");
+
+        // 公开视图必须严格脱敏 collector_token
+        let mut cfg = DesktopConfig::default();
+        cfg.onebot_instances
+            .push(sample_instance("qq1", "127.0.0.1:6198"));
+        assert_eq!(cfg.effective_wechat_collector_token(), "col-secret-123");
+
+        let saved = validate_wechat_input(
+            WechatConfigInput {
+                mode: "native".into(),
+                enabled: true,
+                auto_start: true,
+                data_dir: " ./wx_data ".into(),
+                account: " wxid_1 ".into(),
+                backfill_hours: 48,
+                include_groups: true,
+                include_private: true,
+                allowed_chats: vec![" 123@chatroom ".into(), "".into(), "123@chatroom".into()],
+                collector_token: Some("wx-secret-token-999".into()),
+                clear_collector_token: None,
+                bridge_url: String::new(),
+            },
+            &cfg.wechat,
+        )
+        .unwrap();
+        assert_eq!(saved.allowed_chats, vec!["123@chatroom".to_string()]);
+        assert_eq!(saved.collector_token, "wx-secret-token-999");
+
+        cfg.wechat = saved.clone();
+        assert_eq!(
+            cfg.effective_wechat_collector_token(),
+            "wx-secret-token-999"
+        );
+        let pub_wx = cfg.to_public().wechat;
+        assert!(pub_wx.has_collector_token);
+        assert!(!pub_wx.collector_token_masked.contains("999"));
+
+        // 空 collector_token 保留原值；clear_collector_token=true 清空
+        let preserved = validate_wechat_input(
+            WechatConfigInput {
+                mode: "native".into(),
+                enabled: true,
+                auto_start: false,
+                data_dir: String::new(),
+                account: String::new(),
+                backfill_hours: 0,
+                include_groups: true,
+                include_private: false,
+                allowed_chats: vec![],
+                collector_token: Some("   ".into()),
+                clear_collector_token: None,
+                bridge_url: "http://127.0.0.1:9000".into(),
+            },
+            &saved,
+        )
+        .unwrap();
+        assert_eq!(preserved.collector_token, "wx-secret-token-999");
+
+        let cleared = validate_wechat_input(
+            WechatConfigInput {
+                mode: "wx-bridge".into(),
+                enabled: false,
+                auto_start: false,
+                data_dir: String::new(),
+                account: String::new(),
+                backfill_hours: 168,
+                include_groups: true,
+                include_private: false,
+                allowed_chats: vec![],
+                collector_token: None,
+                clear_collector_token: Some(true),
+                bridge_url: "http://127.0.0.1:9000/".into(),
+            },
+            &preserved,
+        )
+        .unwrap();
+        assert!(cleared.collector_token.is_empty());
+        assert_eq!(cleared.bridge_url, "http://127.0.0.1:9000");
+
+        // 越界 backfill_hours 与非法 mode 被拒绝
+        assert!(
+            validate_wechat_input(
+                WechatConfigInput {
+                    mode: "bogus".into(),
+                    enabled: false,
+                    auto_start: false,
+                    data_dir: String::new(),
+                    account: String::new(),
+                    backfill_hours: 24,
+                    include_groups: true,
+                    include_private: false,
+                    allowed_chats: vec![],
+                    collector_token: None,
+                    clear_collector_token: None,
+                    bridge_url: String::new(),
+                },
+                &cleared,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_wechat_input(
+                WechatConfigInput {
+                    mode: "native".into(),
+                    enabled: false,
+                    auto_start: false,
+                    data_dir: String::new(),
+                    account: String::new(),
+                    backfill_hours: 169,
+                    include_groups: true,
+                    include_private: false,
+                    allowed_chats: vec![],
+                    collector_token: None,
+                    clear_collector_token: None,
+                    bridge_url: String::new(),
+                },
+                &cleared,
+            )
+            .is_err()
         );
     }
 }

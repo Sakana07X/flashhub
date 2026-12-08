@@ -54,6 +54,11 @@ const REMOTE_DESKTOP_PERMISSIONS: &[&str] = &[
     "allow-start-onebot-instance",
     "allow-stop-onebot-instance",
     "allow-get-onebot-logs",
+    "allow-save-wechat-config",
+    "allow-start-wechat-collector",
+    "allow-stop-wechat-collector",
+    "allow-rescan-wechat-keys",
+    "allow-get-wechat-logs",
 ];
 
 #[derive(Default)]
@@ -363,6 +368,11 @@ fn main() {
             collectors::start_onebot_instance,
             collectors::stop_onebot_instance,
             collectors::get_onebot_logs,
+            collectors::save_wechat_config,
+            collectors::start_wechat_collector,
+            collectors::stop_wechat_collector,
+            collectors::rescan_wechat_keys,
+            collectors::get_wechat_logs,
         ]);
 
     builder = builder.setup(move |app| {

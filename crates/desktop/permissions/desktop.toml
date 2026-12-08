@@ -102,3 +102,28 @@ commands.allow = ["stop_onebot_instance"]
 identifier = "allow-get-onebot-logs"
 description = "允许读取指定通用 OneBot v11 实例的脱敏运行日志"
 commands.allow = ["get_onebot_logs"]
+
+[[permission]]
+identifier = "allow-save-wechat-config"
+description = "允许保存微信原生采集器配置"
+commands.allow = ["save_wechat_config"]
+
+[[permission]]
+identifier = "allow-start-wechat-collector"
+description = "允许启动微信原生只读采集器"
+commands.allow = ["start_wechat_collector"]
+
+[[permission]]
+identifier = "allow-stop-wechat-collector"
+description = "允许停止微信原生只读采集器"
+commands.allow = ["stop_wechat_collector"]
+
+[[permission]]
+identifier = "allow-rescan-wechat-keys"
+description = "允许重扫或导入微信解密密钥"
+commands.allow = ["rescan_wechat_keys"]
+
+[[permission]]
+identifier = "allow-get-wechat-logs"
+description = "允许读取已脱敏的微信采集器运行日志"
+commands.allow = ["get_wechat_logs"]

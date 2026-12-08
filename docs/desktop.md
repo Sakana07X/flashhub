@@ -35,7 +35,16 @@
     }
   ],
   "wechat": {
+    "mode": "native",
     "enabled": false,
+    "auto_start": false,
+    "data_dir": "",
+    "account": "",
+    "backfill_hours": 24,
+    "include_groups": true,
+    "include_private": false,
+    "allowed_chats": [],
+    "collector_token": "",
     "bridge_url": "http://127.0.0.1:9000"
   },
   "update": {
@@ -60,19 +69,19 @@
 - 桌面端及工作区 `reqwest` 默认启用 `system-proxy` 与 `rustls-tls-native-roots`（同时保留 `rustls-tls` 内置 webpki 兜底），自动继承 Windows / macOS / Linux 系统代理与企业/本机根证书；
 - 健康探测错误翻译优先识别远端或中间网络导致的握手/连接重置（`handshake eof`、`unexpected eof`、`connection reset`、`10054`、`broken pipe`、`强迫关闭`），准确提示检查域名/端口策略或代理设置，避免被宽泛误判为「TLS 证书校验失败」。
 
-## 本机采集中心（多实例通用 OneBot v11 + 微信预留槽）
+## 本机采集中心（多实例通用 OneBot v11 + 微信 4.2.x 原生只读采集）
 
-桌面端通过 `flash-hub-relay` 内嵌多实例通用 OneBot v11 运行态（`crates/desktop/src/collectors.rs`），适配任意标准 OneBot v11 协议端（如 NapCat、LLOneBot、Lagrange 等），与独立 CLI 共用 `crates/relay/src/lib.rs`：
+桌面端同时托管多实例通用 OneBot v11 运行态（`crates/desktop/src/collectors.rs` + `crates/relay/src/lib.rs`）与微信 4.2.x 原生只读增量采集运行态（`crates/collector-wx`）：
 
-- **独立队列库**：每个实例使用独立队列 `%LOCALAPPDATA%\flashhub\relay-<id>.sqlite`（单实例迁移且旧 `relay.sqlite` 已存在时可复用旧文件）；
+- **独立队列库**：OneBot 实例使用 `%LOCALAPPDATA%\flashhub\relay-<id>.sqlite`（单实例迁移且旧 `relay.sqlite` 已存在时可复用旧文件）；微信采集使用 `%LOCALAPPDATA%\flashhub\wx-state.sqlite`、`wx-outbox.sqlite` 与私有明文工作副本目录 `wx-work\`；
 - **校验与安全边界**：
   - `id` 必须匹配 `^[a-zA-Z0-9_-]{1,32}$`，`name` 长度为 `1..=40` 字符；
   - `mode` 仅允许 `receive_only` / `bidirectional` / `send_only`；其中 `receive_only` 强制归一化 `use_for_push = false` 与 `bot_enabled = false`，且绝不连上游发送 WS、拦截一切下行动作帧；
   - `transport` 仅允许 `reverse_ws`（`listen` 强制本机回环 `SocketAddr` 且不可与其它已启用反向 WS 实例撞端口）或 `forward_ws`（`forward_url` 仅允许 `ws://` / `wss://`）；
-  - `access_token` 与 `collector_token` 仅保存在本机配置，对外公开视图（`DesktopPublicConfig`）仅返回 `has_*` 与脱敏掩码；最近 80 条日志自动脱敏 `access_token=...`；
-- **心跳上报**：各实例启动时以 `heartbeat_name = "onebot-{id}"` 每 30 秒向 `{server}/api/collector/heartbeat` 上报队列、连接态、`self_id`、`blocked_sends` 等遥测；
-- **自动拉起**：满足 `is_server_configured()` 且实例 `enabled && auto_start`、令牌非空时，桌面端启动后自动拉起对应实例；
-- **微信采集插槽**：当前支持配置并探测本机 `wx-bridge`（`GET {bridge_url}/health`，404 时回落 `GET {bridge_url}/`，3 秒超时），未启用时标记为 `native-planned` 预留槽。
+  - `access_token`、`collector_token` 仅保存在本机配置，对外公开视图（`DesktopPublicConfig`）仅返回 `has_*` 与脱敏掩码；手动输入的微信解密密钥仅驻留内存，绝不写盘；最近 80 条日志自动脱敏 `access_token=...`、`collector_token=...` 及十六进制密钥；
+- **心跳上报**：OneBot 实例以 `heartbeat_name = "onebot-{id}"`、微信原生采集以 `"win-wx-native"` 每 30 秒向 `{server}/api/collector/heartbeat` 上报队列、连接态、能力位与计数；
+- **自动拉起**：满足 `is_server_configured()` 且实例 `enabled && auto_start`、有效令牌非空时，桌面端启动后自动拉起对应 OneBot 实例与 `native` 模式微信采集器；
+- **微信采集模式**：`native` 模式执行本机只读探测、内存/静态/手动取 Key、首页 HMAC 验真、SQLCipher 4 页解密与 WAL 增量解码并入本地 Outbox；`wx-bridge` 模式保留对第三方桥接地址的健康探测（3 秒超时）。
 
 > **许可边界**：桌面端与发行包绝不打包任何第三方 QQ / 微信专有协议端二进制。
 
@@ -146,6 +155,11 @@
 | `start_onebot_instance` | `{ id }` | `Promise<DesktopCollectorsStatus>` | 启动指定 ID 的 OneBot v11 实例 |
 | `stop_onebot_instance` | `{ id }` | `Promise<DesktopCollectorsStatus>` | 优雅停止指定 ID 的 OneBot v11 实例并释放端口与 SQLite WAL |
 | `get_onebot_logs` | `{ id }` | `Promise<string[]>` | 返回指定实例最近 80 条已脱敏的运行日志 |
+| `save_wechat_config` | `{ config: WechatConfigInput }` | `Promise<DesktopPublicConfig>` | 校验并保存微信采集配置（空 `collector_token` 保留原值，`clear_collector_token: true` 清空，返回脱敏配置） |
+| `start_wechat_collector` | 无 | `Promise<DesktopCollectorsStatus>` | 启动微信 4.2.x 原生只读增量采集器 |
+| `stop_wechat_collector` | 无 | `Promise<DesktopCollectorsStatus>` | 优雅停止微信原生采集器并释放本地 SQLite 连接池 |
+| `rescan_wechat_keys` | `{ payload: { manual_key } }` | `Promise<DesktopCollectorsStatus>` | 重扫微信进程内存/静态常量，或导入仅驻留内存的 `manual_key` 立即验真 |
+| `get_wechat_logs` | 无 | `Promise<string[]>` | 返回最近 80 条已脱敏的微信采集运行日志 |
 | `save_collector_config` | `{ relay, wechat }` | `Promise<DesktopPublicConfig>` | 旧版单实例保存接口（向后兼容，同步更新对应 `onebot_instances` 条目） |
 | `start_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 旧版单实例启动接口（启动首条 OneBot 实例） |
 | `stop_qq_relay` | 无 | `Promise<DesktopCollectorsStatus>` | 旧版单实例停止接口（停止全部运行中实例） |
