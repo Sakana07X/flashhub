@@ -68,7 +68,8 @@ const desktopConfig = ref<DesktopPublicConfig | null>(null)
 const status = ref<DesktopCollectorsStatus | null>(null)
 const loading = ref(true)
 const savingInstance = ref(false)
-const wxToggleBusy = ref(false)
+const wechatAction = ref<'start' | 'stop' | null>(null)
+const wxToggleBusy = computed(() => wechatAction.value !== null)
 const wxScanBusy = ref(false)
 const wxMediaBusy = ref(false)
 const wxProbeBusy = ref(false)
@@ -162,7 +163,6 @@ const form = ref<InstanceFormState>(defaultFormState(1))
 
 interface WechatFormState {
   mode: WechatCollectorMode
-  enabled: boolean
   auto_start: boolean
   data_dir: string
   account: string
@@ -179,7 +179,6 @@ interface WechatFormState {
 function defaultWechatFormState(): WechatFormState {
   return {
     mode: 'native',
-    enabled: false,
     auto_start: false,
     data_dir: '',
     account: '',
@@ -257,6 +256,20 @@ const wechatCapabilityItems = computed(() => {
     { key: 'history', label: '历史回填', active: caps.history },
     { key: 'media', label: '图片解密', active: caps.media },
   ]
+})
+
+const wechatToggleIsDanger = computed(() =>
+  wechatAction.value === 'stop'
+    ? true
+    : wechatAction.value === 'start'
+      ? false
+      : wechatStatus.value.running,
+)
+
+const wechatToggleLabel = computed(() => {
+  if (wechatAction.value === 'start') return '启动中…'
+  if (wechatAction.value === 'stop') return '停止中…'
+  return wechatStatus.value.running ? '停止采集' : '启动采集'
 })
 
 function keySourceLabel(source?: string | null): string {
@@ -512,7 +525,6 @@ function syncWechatFormFromConfig(raw?: Partial<WechatPublicConfig> | null) {
       : 24
   wechatForm.value = {
     mode: normalizeWechatMode(raw?.mode),
-    enabled: Boolean(raw?.enabled ?? false),
     auto_start: Boolean(raw?.auto_start ?? false),
     data_dir: raw?.data_dir ?? '',
     account: raw?.account ?? '',
@@ -865,7 +877,6 @@ function buildWechatConfigPayload(): { payload?: WechatConfigInput; error?: stri
 
   const payload: WechatConfigInput = {
     mode: wechatForm.value.mode,
-    enabled: wechatForm.value.enabled,
     auto_start: wechatForm.value.auto_start,
     data_dir: wechatForm.value.data_dir.trim(),
     account: wechatForm.value.account.trim(),
@@ -923,7 +934,7 @@ async function onToggleWechat() {
     )
     return
   }
-  wxToggleBusy.value = true
+  wechatAction.value = wasRunning ? 'stop' : 'start'
   err.value = ''
   msg.value = ''
   const reqSeq = ++syncSeq
@@ -936,7 +947,7 @@ async function onToggleWechat() {
   } catch (e: unknown) {
     err.value = formatDesktopError(e, '切换微信采集运行态失败')
   } finally {
-    wxToggleBusy.value = false
+    wechatAction.value = null
   }
 }
 
@@ -2061,7 +2072,6 @@ onUnmounted(() => {
                 <span :class="wechatStatus.running ? 'badge badge-ok' : 'badge'">
                   {{ wechatStatus.running ? '运行中' : '已停止' }}
                 </span>
-                <span v-if="!wechatStatus.enabled" class="badge">未启用</span>
                 <span v-if="wechatStatus.mode === 'wx-bridge'" :class="wechatStatus.reachable ? 'badge badge-ok' : 'badge badge-warn'">
                   {{ wechatStatus.reachable ? 'Bridge 已连通' : 'Bridge 未连通' }}
                 </span>
@@ -2110,21 +2120,14 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="btn min-h-[40px]"
-                :class="wechatStatus.running ? 'btn-danger' : 'btn-primary'"
+                :class="wechatToggleIsDanger ? 'btn-danger' : 'btn-primary'"
                 :disabled="wxToggleBusy"
+                :aria-busy="wxToggleBusy ? 'true' : undefined"
                 @click="onToggleWechat"
               >
-                <Square v-if="wechatStatus.running" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <Square v-if="wechatToggleIsDanger" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <Play v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  {{
-                    wxToggleBusy
-                      ? '处理中…'
-                      : wechatStatus.running
-                        ? '停止采集'
-                        : '启动采集'
-                  }}
-                </span>
+                <span>{{ wechatToggleLabel }}</span>
               </button>
 
               <button
@@ -2400,7 +2403,7 @@ onUnmounted(() => {
                   编辑微信采集配置
                 </h3>
                 <p class="mt-0.5 text-[11.5px] muted">
-                  本页控制本机微信采集启停、游标回填与接入凭据；消息过滤与通知判定归属管理端。
+                  本页控制本机微信自启策略、采集范围、游标回填与接入凭据；消息过滤与通知判定归属管理端。
                 </p>
               </div>
               <button
@@ -2481,68 +2484,56 @@ onUnmounted(() => {
                 </div>
               </fieldset>
 
-              <!-- 4 项全开关控制 -->
-              <div class="grid gap-2.5 sm:grid-cols-2">
-                <label class="switch-row">
-                  <span class="min-w-0">
-                    <span class="block text-[13px] font-medium">启用微信采集</span>
-                    <span class="block text-[11.5px] muted">默认关闭，需由用户显式开启</span>
-                  </span>
-                  <input
-                    v-model="wechatForm.enabled"
-                    name="wechat_enabled"
-                    type="checkbox"
-                    role="switch"
-                    :aria-checked="wechatForm.enabled ? 'true' : 'false'"
-                    class="fh-switch mt-0.5"
-                  />
-                </label>
+              <!-- 3 项正交开关控制（单列排版，避免奇数项留白） -->
+              <fieldset class="space-y-2">
+                <legend class="text-[12px] font-medium dim">采集行为与范围</legend>
+                <div class="grid gap-2.5">
+                  <label class="switch-row">
+                    <span class="min-w-0">
+                      <span class="block text-[13px] font-medium">随桌面端自动启动</span>
+                      <span class="block text-[11.5px] muted">打开 FlashHub 桌面端并已登录时自动拉起采集</span>
+                    </span>
+                    <input
+                      v-model="wechatForm.auto_start"
+                      name="wechat_auto_start"
+                      type="checkbox"
+                      role="switch"
+                      :aria-checked="wechatForm.auto_start ? 'true' : 'false'"
+                      class="fh-switch mt-0.5"
+                    />
+                  </label>
 
-                <label class="switch-row">
-                  <span class="min-w-0">
-                    <span class="block text-[13px] font-medium">随桌面端自动启动</span>
-                    <span class="block text-[11.5px] muted">打开 FlashHub 桌面客户端时自动拉起采集</span>
-                  </span>
-                  <input
-                    v-model="wechatForm.auto_start"
-                    name="wechat_auto_start"
-                    type="checkbox"
-                    role="switch"
-                    :aria-checked="wechatForm.auto_start ? 'true' : 'false'"
-                    class="fh-switch mt-0.5"
-                  />
-                </label>
+                  <label class="switch-row">
+                    <span class="min-w-0">
+                      <span class="block text-[13px] font-medium">采集群聊消息</span>
+                      <span class="block text-[11.5px] muted">捕获本地群聊新增文本与通知消息</span>
+                    </span>
+                    <input
+                      v-model="wechatForm.include_groups"
+                      name="wechat_include_groups"
+                      type="checkbox"
+                      role="switch"
+                      :aria-checked="wechatForm.include_groups ? 'true' : 'false'"
+                      class="fh-switch mt-0.5"
+                    />
+                  </label>
 
-                <label class="switch-row">
-                  <span class="min-w-0">
-                    <span class="block text-[13px] font-medium">采集群聊消息</span>
-                    <span class="block text-[11.5px] muted">捕获本地群聊新增文本与通知消息</span>
-                  </span>
-                  <input
-                    v-model="wechatForm.include_groups"
-                    name="wechat_include_groups"
-                    type="checkbox"
-                    role="switch"
-                    :aria-checked="wechatForm.include_groups ? 'true' : 'false'"
-                    class="fh-switch mt-0.5"
-                  />
-                </label>
-
-                <label class="switch-row">
-                  <span class="min-w-0">
-                    <span class="block text-[13px] font-medium">采集私聊消息</span>
-                    <span class="block text-[11.5px] muted">捕获本地私聊会话新增消息</span>
-                  </span>
-                  <input
-                    v-model="wechatForm.include_private"
-                    name="wechat_include_private"
-                    type="checkbox"
-                    role="switch"
-                    :aria-checked="wechatForm.include_private ? 'true' : 'false'"
-                    class="fh-switch mt-0.5"
-                  />
-                </label>
-              </div>
+                  <label class="switch-row">
+                    <span class="min-w-0">
+                      <span class="block text-[13px] font-medium">采集私聊消息</span>
+                      <span class="block text-[11.5px] muted">捕获本地私聊会话新增消息</span>
+                    </span>
+                    <input
+                      v-model="wechatForm.include_private"
+                      name="wechat_include_private"
+                      type="checkbox"
+                      role="switch"
+                      :aria-checked="wechatForm.include_private ? 'true' : 'false'"
+                      class="fh-switch mt-0.5"
+                    />
+                  </label>
+                </div>
+              </fieldset>
 
               <!-- 参数区：回填窗口 -->
               <div class="space-y-1">

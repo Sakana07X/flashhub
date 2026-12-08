@@ -58,7 +58,7 @@ export interface WechatPublicConfig {
 
 export interface WechatConfigInput {
   mode: WechatCollectorMode
-  enabled: boolean
+  enabled?: boolean
   auto_start: boolean
   data_dir: string
   account: string
