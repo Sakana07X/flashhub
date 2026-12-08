@@ -138,13 +138,16 @@
       ]
     }
 
-- `scope` 仅接受 `group` / `private`，其他值返回 VALIDATION
+- `scope` 仅接受 `group` / `private`，其他值返回 `400 VALIDATION`
 - `external_id` 不能为空；私聊时会内部改写成 `private:<external_id>` 作为会话键
-- `platform` 缺省 `qq`；`self_id` 取第一条消息的，缺省 `collector`
+- `platform` 去空白并转小写后校验：支持 `qq` 与 `wechat`，也接受 `[a-z0-9_-]{1,24}` 形式的自定义采集端标识；缺省 `qq`，非法返回 `400 VALIDATION`
+- `messages` 单批条数不得超过 `ingest.max_batch`（配置默认 200，服务端至少按 1 计），超限整批不入库并返回 `400 VALIDATION`
+- `self_id` 取第一条消息的，缺省 `collector`
+- 新入库消息会继续进入**规则过滤 → 窗口聚合 → LLM 重要性判定与推送**管线（与 OneBot 反向 WS 入站路径一致）；`pending` / `ignored` 来源、以及因 `message_id` 重复被跳过的消息不会重复触发过滤、聚合与推送
 
 响应：
 
-    200 {"ok":true,"accepted":3,"duplicated":1,"pending_source":false,"ignored":0}
+    200 {"ok":true,"accepted":3,"duplicated":1,"pending_source":false,"ignored":false,"filtered_passed":2,"filtered_rejected":1}
 
 | 字段 | 含义 |
 |---|---|
@@ -152,6 +155,12 @@
 | `duplicated` | 因 message_id 已存在被跳过 |
 | `pending_source` | 来源未确认，本条只更新预览未入库 |
 | `ignored` | 来源被标记 ignored，直接丢弃 |
+| `filtered_passed` | 本批新入库消息中通过规则过滤并进入聚合窗口的条数 |
+| `filtered_rejected` | 本批新入库消息中被规则过滤拒绝的条数 |
+
+校验失败（`scope` / `platform` / `external_id` / 批量超限）统一返回 `400` 与统一错误信封：
+
+    400 {"ok":false,"error":{"code":"VALIDATION","message":"..."}}
 
 ### 2.3 POST /api/collector/heartbeat（采集端心跳）
 

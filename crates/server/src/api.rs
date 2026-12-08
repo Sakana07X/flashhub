@@ -523,6 +523,7 @@ fn mask(s: &str) -> String {
     format!("{head}{}{tail}", "*".repeat(n - 4))
 }
 
+use flash_hub_core::filter::{Decision, evaluate};
 use flash_hub_core::ingest::ingest_batch;
 use flash_hub_core::model::{Message, Segment};
 use flash_hub_core::sources::Scope;
@@ -574,21 +575,83 @@ pub struct IngestMessage {
     pub self_id: Option<String>,
 }
 
-pub async fn ingest(State(st): State<AppState>, Json(body): Json<IngestRequest>) -> Json<Value> {
-    let platform = body.platform.unwrap_or_else(|| "qq".into());
+/// 采集端 `platform` 归一化：去空白转小写，仅放行 `qq` / `wechat` 与 `[a-z0-9_-]{1,24}`。
+fn normalize_platform(raw: Option<&str>) -> Option<String> {
+    let Some(raw) = raw else {
+        return Some("qq".to_string());
+    };
+    let platform = raw.trim().to_ascii_lowercase();
+    let valid = !platform.is_empty()
+        && platform.len() <= 24
+        && platform
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    valid.then_some(platform)
+}
+
+fn validation_json(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"ok": false, "error": {"code": "VALIDATION", "message": message.into()}})),
+    )
+        .into_response()
+}
+
+/// 采集端新入库消息的后续管线：规则过滤 → 窗口聚合（落批后才进 LLM 判定与推送）。
+///
+/// 与 OneBot 反向 WS 的入库路径保持一致，返回 (passed, rejected) 计数。
+async fn run_ingest_pipeline(st: &AppState, messages: Vec<Message>) -> (usize, usize) {
+    if messages.is_empty() {
+        return (0, 0);
+    }
+    // 每批只取一次运行时配置与规则快照，避免逐条加锁。
+    let hot = st.snapshot().await;
+    let rules = st.rules.read().await.clone();
+    let mut passed = 0usize;
+    let mut rejected = 0usize;
+    for message in messages {
+        let db_id = message.db_id.unwrap_or_default();
+        match evaluate(&message, &hot.filter, &rules) {
+            Decision::Pass { reason } => {
+                passed += 1;
+                st.stats.lock().await.passed += 1;
+                tracing::info!(db_id, %reason, "采集来源消息通过过滤");
+                let flushed = {
+                    let mut agg = st.agg.lock().await;
+                    agg.push(message, now_ms())
+                };
+                if let Some(b) = flushed {
+                    tracing::info!(group = %b.group_id, count = b.messages.len(), "窗口超时提前落批");
+                }
+            }
+            Decision::Reject { reason } => {
+                rejected += 1;
+                st.stats.lock().await.rejected += 1;
+                tracing::debug!(db_id, %reason, "采集来源消息被过滤");
+            }
+        }
+    }
+    (passed, rejected)
+}
+
+pub async fn ingest(State(st): State<AppState>, Json(body): Json<IngestRequest>) -> Response {
+    let Some(platform) = normalize_platform(body.platform.as_deref()) else {
+        return validation_json("platform 非法：仅支持 qq / wechat 或 1-24 位 [a-z0-9_-]");
+    };
+    let max_batch = st.cfg.ingest.max_batch.max(1);
+    if body.messages.len() > max_batch {
+        return validation_json(format!(
+            "单批消息数 {} 超过上限 {max_batch}",
+            body.messages.len()
+        ));
+    }
     let scope = match body.scope.as_str() {
         "group" => Scope::Group,
         "private" => Scope::Private,
-        _ => {
-            return Json(
-                json!({"ok": false, "error": {"code": "VALIDATION", "message": "scope 非法"}}),
-            );
-        }
+        _ => return validation_json("scope 非法"),
     };
     if body.external_id.trim().is_empty() {
-        return Json(
-            json!({"ok": false, "error": {"code": "VALIDATION", "message": "external_id 不能为空"}}),
-        );
+        return validation_json("external_id 不能为空");
     }
     let self_id = body
         .messages
@@ -626,16 +689,21 @@ pub async fn ingest(State(st): State<AppState>, Json(body): Json<IngestRequest>)
     )
     .await
     {
-        Ok(s) => Json(json!({
-            "ok": true,
-            "accepted": s.accepted,
-            "duplicated": s.duplicated,
-            "pending_source": s.pending_source,
-            "ignored": s.ignored,
-        })),
-        Err(e) => {
-            Json(json!({"ok": false, "error": {"code": "INTERNAL", "message": e.to_string()}}))
+        Ok(s) => {
+            // 只有真正新入库的消息才进过滤/聚合：重复投递不会重复判定，也不会重复推送。
+            let (filtered_passed, filtered_rejected) = run_ingest_pipeline(&st, s.stored).await;
+            Json(json!({
+                "ok": true,
+                "accepted": s.accepted,
+                "duplicated": s.duplicated,
+                "pending_source": s.pending_source,
+                "ignored": s.ignored,
+                "filtered_passed": filtered_passed,
+                "filtered_rejected": filtered_rejected,
+            }))
+            .into_response()
         }
+        Err(e) => Json(internal_json(e.to_string())).into_response(),
     }
 }
 
@@ -656,6 +724,8 @@ mod tests {
     use flash_hub_core::onebot::api::OneBotHttp;
     use flash_hub_core::onebot::ws_sink::{OneBotRegistry, Sender};
     use flash_hub_core::push::PushService;
+    use flash_hub_core::rules::Rule;
+    use flash_hub_core::sources;
     use flash_hub_core::store;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -665,8 +735,14 @@ mod tests {
     use tower::ServiceExt;
 
     const MASTER_TOKEN: &str = "api-test-master-token";
+    const COLLECTOR_TOKEN: &str = "collector-test-token";
 
     async fn test_app() -> (Router, AppState) {
+        test_app_with(None, IngestConfig::default().max_batch).await
+    }
+
+    /// 采集端用例：显式配置 collector_token 与 ingest.max_batch，其余与 `test_app` 一致。
+    async fn test_app_with(collector_token: Option<&str>, max_batch: usize) -> (Router, AppState) {
         let dir =
             std::env::temp_dir().join(format!("flashhub-api-{}", devices::generate_device_id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -698,7 +774,10 @@ mod tests {
                 },
             },
             owner: OwnerConfig { qq: "10001".into() },
-            ingest: IngestConfig::default(),
+            ingest: IngestConfig {
+                max_batch,
+                ..IngestConfig::default()
+            },
             filter: FilterConfig::default(),
             llm: LlmConfig {
                 base_url: String::new(),
@@ -736,7 +815,7 @@ mod tests {
             stats: Arc::new(Mutex::new(Stats::default())),
             hot: Arc::new(RwLock::new(Arc::new(hot))),
             push: Arc::new(Mutex::new(pusher)),
-            collector_token: None,
+            collector_token: collector_token.map(str::to_string),
             pair_limiter: PairRateLimiter::default(),
             onebot,
             updater,
@@ -1268,5 +1347,212 @@ mod tests {
                 "command_prefix": "!",
             })
         );
+    }
+    fn collector_body(
+        platform: &str,
+        scope: &str,
+        external_id: &str,
+        name: &str,
+        messages: Value,
+    ) -> Value {
+        json!({
+            "platform": platform,
+            "scope": scope,
+            "external_id": external_id,
+            "name": name,
+            "messages": messages,
+        })
+    }
+
+    async fn post_collector(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/ingest")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-collector-token", token)
+            .body(Body::from(body.to_string()))
+            .expect("req");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    }
+
+    /// 采集端新入库消息必须继续走规则过滤 → 窗口聚合，重投不得二次判定。
+    #[tokio::test]
+    async fn ingest_feeds_filter_and_aggregator_pipeline() {
+        let (app, st) = test_app_with(Some(COLLECTOR_TOKEN), 200).await;
+        sources::preload_enabled(&st.pool, "wechat", &["room-1".to_string()])
+            .await
+            .expect("预置微信来源");
+        sources::preload_enabled(&st.pool, "qq", &["g-1".to_string()])
+            .await
+            .expect("预置 QQ 来源");
+        {
+            let mut rules = st.rules.write().await;
+            *rules = vec![Rule {
+                id: 1,
+                kind: "keyword".into(),
+                pattern: "作业".into(),
+                action: "include".into(),
+                priority: 10,
+                enabled: 1,
+            }];
+        }
+
+        let wechat = collector_body(
+            "wechat",
+            "group",
+            "room-1",
+            "实验室群",
+            json!([{
+                "message_id": "wx-1",
+                "sender_id": "wxid_abc",
+                "sender_name": "张三",
+                "text": "明天10点交作业",
+                "ts": 1_764_899_999_000_i64,
+            }]),
+        );
+        let (status, body) = post_collector(&app, COLLECTOR_TOKEN, wechat.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["accepted"], 1);
+        assert_eq!(body["duplicated"], 0);
+        assert_eq!(body["filtered_passed"], 1);
+        assert_eq!(body["filtered_rejected"], 0);
+        assert_eq!(st.stats.lock().await.passed, 1);
+        assert!(st.agg.lock().await.pending() >= 1);
+
+        // 重投同一 message_id：判重，且不再进入过滤与聚合
+        let (status, again) = post_collector(&app, COLLECTOR_TOKEN, wechat).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["accepted"], 0);
+        assert_eq!(again["duplicated"], 1);
+        assert_eq!(again["filtered_passed"], 0);
+        assert_eq!(again["filtered_rejected"], 0);
+        assert_eq!(st.stats.lock().await.passed, 1);
+        assert_eq!(st.agg.lock().await.pending(), 1);
+
+        // QQ 来源同样进管线（platform 前后空白会被归一化）
+        let qq = collector_body(
+            " QQ ",
+            "group",
+            "g-1",
+            "通知群",
+            json!([{
+                "message_id": "qq-1",
+                "sender_id": "20001",
+                "sender_name": "李四",
+                "text": "周五前提交作业",
+                "ts": 1_764_900_000_000_i64,
+            }]),
+        );
+        let (status, body) = post_collector(&app, COLLECTOR_TOKEN, qq).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"], 1);
+        assert_eq!(body["filtered_passed"], 1);
+        assert_eq!(st.stats.lock().await.passed, 2);
+        assert_eq!(st.agg.lock().await.pending(), 2);
+
+        // 未命中规则：进过滤但被拒绝，不产生聚合窗口
+        let (status, rejected) = post_collector(
+            &app,
+            COLLECTOR_TOKEN,
+            collector_body(
+                "wechat",
+                "group",
+                "room-1",
+                "实验室群",
+                json!([{
+                    "message_id": "wx-2",
+                    "sender_id": "wxid_abc",
+                    "text": "中午吃什么好呢",
+                    "ts": 1_764_900_001_000_i64,
+                }]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rejected["accepted"], 1);
+        assert_eq!(rejected["filtered_passed"], 0);
+        assert_eq!(rejected["filtered_rejected"], 1);
+        assert_eq!(st.stats.lock().await.rejected, 1);
+        assert_eq!(st.agg.lock().await.pending(), 2);
+    }
+
+    /// 超 `ingest.max_batch` 与非法 platform 一律 400 VALIDATION。
+    #[tokio::test]
+    async fn ingest_validates_batch_limit_and_platform() {
+        let (app, st) = test_app_with(Some(COLLECTOR_TOKEN), 2).await;
+        sources::preload_enabled(&st.pool, "qq", &["g-1".to_string()])
+            .await
+            .expect("预置 QQ 来源");
+
+        let msg = |id: &str| {
+            json!({
+                "message_id": id,
+                "sender_id": "20001",
+                "text": "作业提交提醒",
+                "ts": 1_i64,
+            })
+        };
+
+        let (status, body) = post_collector(
+            &app,
+            COLLECTOR_TOKEN,
+            collector_body(
+                "qq",
+                "group",
+                "g-1",
+                "通知群",
+                json!([msg("q1"), msg("q2"), msg("q3")]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"]["code"], "VALIDATION");
+
+        // 恰好达到上限时放行
+        let (status, body) = post_collector(
+            &app,
+            COLLECTOR_TOKEN,
+            collector_body(
+                "qq",
+                "group",
+                "g-1",
+                "通知群",
+                json!([msg("q1"), msg("q2")]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"], 2);
+        assert_eq!(body["filtered_passed"], 0);
+
+        let too_long = "a".repeat(25);
+        for platform in ["we chat!", "", too_long.as_str()] {
+            let (status, body) = post_collector(
+                &app,
+                COLLECTOR_TOKEN,
+                collector_body(platform, "group", "g-1", "通知群", json!([])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "platform={platform}");
+            assert_eq!(body["error"]["code"], "VALIDATION");
+        }
+
+        // 合法自定义平台（1-24 位 [a-z0-9_-]）不会被拒
+        let (status, body) = post_collector(
+            &app,
+            COLLECTOR_TOKEN,
+            collector_body("wechat-2", "group", "g-1", "通知群", json!([])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
     }
 }

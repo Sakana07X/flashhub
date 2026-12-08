@@ -177,6 +177,10 @@ pub struct BatchStats {
     pub duplicated: usize,
     pub pending_source: bool,
     pub ignored: bool,
+    /// 本批真正新入库的消息（已回填 `db_id`），供调用方继续走过滤 → 聚合 → LLM 判定。
+    ///
+    /// 重复消息、`pending` 与 `ignored` 来源不进入这里，避免同一条消息被重复判定与推送。
+    pub stored: Vec<Message>,
 }
 
 /// 通用采集器入口：先登记来源，enabled 才落库。
@@ -244,6 +248,13 @@ pub async fn ingest_batch(
             stats.duplicated += 1;
         } else {
             stats.accepted += 1;
+            let mut stored = m.clone();
+            stored.platform = platform.to_string();
+            if stored.group_name.is_none() {
+                stored.group_name = name.map(str::to_string);
+            }
+            stored.db_id = Some(res.last_insert_rowid());
+            stats.stored.push(stored);
         }
     }
     Ok(stats)
@@ -290,5 +301,104 @@ mod tests {
             ingest.handle("bidirectional", ev2, raw).await.unwrap(),
             IngestOutcome::PendingSource
         ));
+    }
+
+    fn sample(platform: &str, group: &str, message_id: &str, text: &str, ts: i64) -> Message {
+        Message {
+            platform: platform.into(),
+            self_id: "bot-1".into(),
+            group_id: group.into(),
+            group_name: None,
+            sender_id: "u1".into(),
+            sender_name: Some("张三".into()),
+            message_id: message_id.into(),
+            text: text.into(),
+            ts,
+            segments: vec![],
+            db_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_batch_collects_only_newly_stored_messages() {
+        let pool = test_pool().await;
+        let external_id = "lab-room-1".to_string();
+        sources::preload_enabled(&pool, "wechat", std::slice::from_ref(&external_id))
+            .await
+            .expect("来源预置应成功");
+
+        let batch = vec![
+            sample("wechat", &external_id, "wx-1", "明天十点实验室集合", 1_000),
+            sample("wechat", &external_id, "wx-2", "记得带报名表", 2_000),
+        ];
+        let stats = ingest_batch(
+            &pool,
+            "wechat",
+            Scope::Group,
+            &external_id,
+            Some("实验室群"),
+            &batch,
+        )
+        .await
+        .expect("批量入库应成功");
+
+        assert_eq!(stats.accepted, 2);
+        assert_eq!(stats.duplicated, 0);
+        assert!(!stats.pending_source && !stats.ignored);
+        assert_eq!(stats.stored.len(), 2);
+        for (stored, origin) in stats.stored.iter().zip(batch.iter()) {
+            assert_eq!(stored.message_id, origin.message_id);
+            assert_eq!(stored.platform, "wechat");
+            assert_eq!(stored.group_name.as_deref(), Some("实验室群"));
+            let db_id = stored.db_id.expect("新入库消息必须回填 db_id");
+            let row: (String,) = sqlx::query_as("SELECT message_id FROM messages WHERE id = ?1")
+                .bind(db_id)
+                .fetch_one(&pool)
+                .await
+                .expect("新入库消息应能在库中查到");
+            assert_eq!(row.0, origin.message_id);
+        }
+
+        // 重投同一批：全部判重，stored 必须为空，绝不重复触发过滤与聚合
+        let again = ingest_batch(
+            &pool,
+            "wechat",
+            Scope::Group,
+            &external_id,
+            Some("实验室群"),
+            &batch,
+        )
+        .await
+        .expect("重投应成功");
+        assert_eq!(again.accepted, 0);
+        assert_eq!(again.duplicated, 2);
+        assert!(again.stored.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ingest_batch_pending_source_never_collects_messages() {
+        let pool = test_pool().await;
+        let batch = vec![sample(
+            "wechat",
+            "fresh-room",
+            "wx-9",
+            "待确认来源的消息",
+            1_000,
+        )];
+        let stats = ingest_batch(
+            &pool,
+            "wechat",
+            Scope::Group,
+            "fresh-room",
+            Some("新群"),
+            &batch,
+        )
+        .await
+        .expect("批量入库应成功");
+
+        assert!(stats.pending_source);
+        assert_eq!(stats.accepted, 0);
+        assert_eq!(stats.duplicated, 0);
+        assert!(stats.stored.is_empty());
     }
 }
