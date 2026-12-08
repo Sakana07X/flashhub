@@ -9,6 +9,7 @@
 //! 本模块不保存任何明文密钥到日志；日志会自动脱敏查询参数中的 `access_token`。
 
 use std::collections::VecDeque;
+use std::error::Error as StdError;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -529,6 +530,76 @@ pub fn sanitize_log_text(input: &str) -> String {
     out
 }
 
+/// 规范化 WS 请求地址（无路径时自动补 `/`），防止 tungstenite 发出 `GET ?query` 非法请求行。
+pub fn normalize_ws_request_url(raw: &str) -> anyhow::Result<String> {
+    let parsed =
+        reqwest::Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("WS 地址格式无效: {e}"))?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        anyhow::bail!("WS 地址仅支持 ws:// 或 wss:// 协议");
+    }
+    if !parsed.has_host() || parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("WS 地址缺少有效主机名");
+    }
+    Ok(parsed.to_string())
+}
+
+fn collect_error_chain(err: &dyn StdError) -> Vec<String> {
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(next) = source {
+        let s = next.to_string();
+        if parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        source = next.source();
+    }
+    parts
+}
+
+fn classify_http_error_chain(is_timeout: bool, is_connect: bool, parts: &[String]) -> String {
+    let chain_raw = parts.join(" | ");
+    let chain = chain_raw.to_ascii_lowercase();
+    let raw = if is_timeout || chain.contains("timed out") || chain.contains("timeout") {
+        "连接超时，请检查服务器地址或网络连通性".to_string()
+    } else if chain.contains("handshake eof")
+        || chain.contains("unexpected eof")
+        || chain.contains("connection reset")
+        || chain.contains("10054")
+        || chain.contains("broken pipe")
+        || chain.contains("强迫关闭")
+    {
+        "TLS 握手被远端或中间网络重置，请检查域名/端口策略或代理设置".to_string()
+    } else if chain.contains("certificate")
+        || chain.contains("unknown issuer")
+        || chain.contains("expired")
+        || chain.contains("not valid")
+        || chain.contains("invalid peer")
+        || chain.contains("webpki")
+        || chain.contains("cert")
+    {
+        "TLS 证书校验失败，请确认服务器 HTTPS 证书有效".to_string()
+    } else if chain.contains("dns")
+        || chain.contains("failed to lookup")
+        || chain.contains("no such host")
+        || chain.contains("could not resolve")
+    {
+        "域名解析失败，请检查服务器域名拼写".to_string()
+    } else if chain.contains("refused") || chain.contains("10061") {
+        "连接被拒绝，请确认 FlashHub 服务端已启动且端口正确".to_string()
+    } else if is_connect {
+        format!("无法连接到服务器，请检查地址、端口或代理设置: {chain_raw}")
+    } else {
+        format!("请求服务端失败: {chain_raw}")
+    };
+    sanitize_log_text(&raw)
+}
+
+/// 遍历完整 `std::error::Error::source()` 错误链，翻译常见 TLS/网络故障并脱敏输出。
+pub fn format_http_error(err: &reqwest::Error) -> String {
+    let parts = collect_error_chain(err);
+    classify_http_error_chain(err.is_timeout(), err.is_connect(), &parts)
+}
+
 /// 当前毫秒时间戳；失败时退回 0（只会让退避提前，不影响正确性）。
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -604,7 +675,11 @@ pub async fn post_one(
         }
         None => {}
     }
-    let resp = req.body(payload.to_string()).send().await?;
+    let resp = req
+        .body(payload.to_string())
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", format_http_error(&e)))?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -1195,8 +1270,9 @@ async fn run_heartbeat(ctx: HeartbeatContext) {
                 telemetry.record_error(format!("心跳上报失败: HTTP {code}"));
             }
             Err(e) => {
-                tracing::warn!("采集器心跳发送失败: {e}");
-                telemetry.record_error(format!("心跳上报失败: {e}"));
+                let detail = format_http_error(&e);
+                tracing::warn!("采集器心跳发送失败: {detail}");
+                telemetry.record_error(format!("心跳上报失败: {detail}"));
             }
         }
     }
@@ -1472,7 +1548,8 @@ fn build_forward_ws_request(
     url: &str,
     access_token: Option<&str>,
 ) -> anyhow::Result<HttpRequest<()>> {
-    let mut req = url
+    let normalized = normalize_ws_request_url(url)?;
+    let mut req = normalized
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("构造正向 WS 请求失败: {e}"))?;
     if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1617,7 +1694,8 @@ struct BridgeContext {
 }
 
 fn build_upstream_request(url: &str, cfg: &RelayConfig) -> anyhow::Result<HttpRequest<()>> {
-    let mut req = url
+    let normalized = normalize_ws_request_url(url)?;
+    let mut req = normalized
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("构造上游 WS 请求失败: {e}"))?;
     let headers = req.headers_mut();
@@ -2136,5 +2214,44 @@ forward_url = "ws://127.0.0.1:3001"
             .await
             .expect("stop should abort stalled upstream handshake promptly");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_ws_request_url_appends_root_slash_when_missing() {
+        assert_eq!(
+            normalize_ws_request_url("ws://127.0.0.1:3001?access_token=abc").unwrap(),
+            "ws://127.0.0.1:3001/?access_token=abc"
+        );
+        assert_eq!(
+            normalize_ws_request_url("wss://hub.example.org").unwrap(),
+            "wss://hub.example.org/"
+        );
+        let req = build_forward_ws_request("ws://127.0.0.1:3001?access_token=abc", None).unwrap();
+        assert_eq!(req.uri().path(), "/");
+        assert_eq!(
+            req.uri().path_and_query().map(|pq| pq.as_str()),
+            Some("/?access_token=abc")
+        );
+    }
+
+    #[test]
+    fn classify_http_error_chain_translates_tls_reset_and_redacts_secrets() {
+        let reset = classify_http_error_chain(
+            false,
+            true,
+            &[
+                "error sending request for url".into(),
+                "TLS handshake eof (os error 10054)".into(),
+            ],
+        );
+        assert!(reset.contains("TLS 握手被远端或中间网络重置"));
+
+        let fallback = classify_http_error_chain(
+            false,
+            false,
+            &["Bearer secret-jwt-xyz access_token=secret_tok".into()],
+        );
+        assert!(!fallback.contains("secret-jwt-xyz"));
+        assert!(!fallback.contains("secret_tok"));
     }
 }

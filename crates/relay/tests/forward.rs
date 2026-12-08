@@ -788,3 +788,191 @@ async fn two_concurrent_forward_ws_instances_do_not_conflict() {
     tokio::join!(handle_a.stop(), handle_b.stop());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn forward_ws_normalizes_rootless_url_and_forwards_bidirectionally() {
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        ErrorResponse, Request as ServerReq, Response as ServerResp,
+    };
+
+    let dir = fresh_dir("forward-ws-rootless");
+    let ingest_hits = Arc::new(AtomicUsize::new(0));
+    let up_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let received_action: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    // 1. 直接使用 tokio_tungstenite::accept_hdr_async 的原生回环服务端
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let captured_uri_srv = captured_uri.clone();
+    let received_action_srv = received_action.clone();
+    let action_sent_notify = Arc::new(tokio::sync::Notify::new());
+    let action_sent_srv = action_sent_notify.clone();
+
+    let ws_task = tokio::spawn(async move {
+        let Ok((stream, _)) = ws_listener.accept().await else {
+            return;
+        };
+        let uri_slot = captured_uri_srv.clone();
+        let ws = tokio_tungstenite::accept_hdr_async(
+            stream,
+            move |req: &ServerReq, resp: ServerResp| -> Result<ServerResp, ErrorResponse> {
+                let pq = req
+                    .uri()
+                    .path_and_query()
+                    .map(|v| v.as_str().to_string())
+                    .unwrap_or_default();
+                if let Ok(mut guard) = uri_slot.try_lock() {
+                    *guard = Some(pq.clone());
+                }
+                let authorized = pq.starts_with('/') && pq == "/?access_token=secret_tok";
+                if !authorized {
+                    let err_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+                        .status(401)
+                        .body(Some("unauthorized".to_string()))
+                        .unwrap();
+                    return Err(err_resp);
+                }
+                Ok(resp)
+            },
+        )
+        .await
+        .expect("accept_hdr_async should succeed");
+
+        let (mut sink, mut stream) = ws.split();
+        sink.send(WsMsg::Text(sample_group_msg(901, "无路径WS上行").into()))
+            .await
+            .unwrap();
+        action_sent_srv.notify_one();
+
+        while let Some(Ok(msg)) = stream.next().await {
+            if let WsMsg::Text(t) = msg
+                && let Ok(v) = serde_json::from_str::<Value>(&t)
+            {
+                *received_action_srv.lock().await = Some(v.clone());
+                if let Some(echo) = v.get("echo").cloned() {
+                    let _ = sink
+                        .send(WsMsg::Text(
+                            json!({"status": "ok", "retcode": 0, "echo": echo})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+            }
+        }
+    });
+
+    // 2. Mock FlashHub 服务端（/api/ingest + /onebot/{account}）
+    #[derive(Clone)]
+    struct MockHub {
+        ingest_hits: Arc<AtomicUsize>,
+        up_msgs: Arc<Mutex<Vec<Value>>>,
+        action_trigger: Arc<tokio::sync::Notify>,
+    }
+    let app = Router::new()
+        .route(
+            "/api/ingest",
+            post(
+                |State(st): State<MockHub>, Json(_): Json<Value>| async move {
+                    st.ingest_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route(
+            "/onebot/{account}",
+            get(
+                |State(st): State<MockHub>, ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |mut sock| async move {
+                        st.action_trigger.notified().await;
+                        let _ = sock
+                            .send(AxumWsMsg::Text(
+                                json!({"action": "send_group_msg", "echo": "echo-rootless-1"})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(AxumWsMsg::Text(t))) = sock.next().await {
+                            if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                                st.up_msgs.lock().await.push(v);
+                            }
+                        }
+                    })
+                },
+            ),
+        )
+        .with_state(MockHub {
+            ingest_hits: ingest_hits.clone(),
+            up_msgs: up_msgs.clone(),
+            action_trigger: action_sent_notify.clone(),
+        });
+
+    let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(srv_listener, app).await;
+    });
+
+    // 3. 配置无路径的 forward_url：ws://127.0.0.1:<port>?access_token=secret_tok
+    let c = RelayConfig {
+        listen: String::new(),
+        db: dir.join("fw-rootless.sqlite"),
+        server: format!("http://{srv_addr}"),
+        token: Some("test-token".into()),
+        bearer_token: None,
+        account: "bot_rootless".into(),
+        batch: 20,
+        poll_secs: 1,
+        upstream: None,
+        heartbeat_name: None,
+        mode: RelayMode::Bidirectional,
+        transport: RelayTransport::ForwardWs,
+        forward_url: Some(format!("ws://{ws_addr}?access_token=secret_tok")),
+        access_token: None,
+        use_for_push: true,
+        bot_enabled: true,
+    };
+
+    let handle = start_relay(c).await.unwrap();
+
+    for _ in 0..40 {
+        let has_echo = up_msgs
+            .lock()
+            .await
+            .iter()
+            .any(|v| v.get("echo").and_then(Value::as_str) == Some("echo-rootless-1"));
+        if ingest_hits.load(Ordering::SeqCst) >= 1 && has_echo {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let got_uri = captured_uri.lock().await.clone();
+    assert_eq!(got_uri.as_deref(), Some("/?access_token=secret_tok"));
+    assert!(got_uri.unwrap().starts_with('/'));
+    assert_eq!(ingest_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        received_action
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|v| v.get("action"))
+            .and_then(Value::as_str),
+        Some("send_group_msg")
+    );
+    let ups = up_msgs.lock().await.clone();
+    assert!(
+        ups.iter()
+            .any(|v| v.get("raw_message").and_then(Value::as_str) == Some("无路径WS上行"))
+    );
+    assert!(
+        ups.iter()
+            .any(|v| v.get("echo").and_then(Value::as_str) == Some("echo-rootless-1"))
+    );
+
+    handle.stop().await;
+    ws_task.abort();
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

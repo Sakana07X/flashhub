@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -164,6 +164,7 @@ pub struct CollectorManager {
     wechat: Mutex<WechatProbeState>,
     wx_probe: Mutex<WxProbeSnapshot>,
     wx_disc_cache: Mutex<Option<WxDiscoveryCacheEntry>>,
+    wx_lifecycle_lock: Mutex<()>,
     wx: Mutex<Option<Arc<WxCollectorHandle>>>,
     /// 仅驻留内存的用户会话令牌，绝不写入 `desktop.json` 或日志。
     session_token: Mutex<Option<String>>,
@@ -759,6 +760,18 @@ impl CollectorManager {
 
     /// 启动微信原生只读增量采集器。
     pub async fn start_wechat_collector(&self, cfg: &DesktopConfig) -> Result<(), String> {
+        let data_dir_root =
+            app_local_data_dir().ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
+        self.start_wechat_collector_in_dir(cfg, &data_dir_root)
+            .await
+    }
+
+    async fn start_wechat_collector_in_dir(
+        &self,
+        cfg: &DesktopConfig,
+        data_dir_root: &Path,
+    ) -> Result<(), String> {
+        let _lifecycle_guard = self.wx_lifecycle_lock.lock().await;
         self.invalidate_wx_discovery_cache().await;
         let Some(server) = cfg.effective_server() else {
             return Err("请先配置有效的 FlashHub 服务器地址".to_string());
@@ -779,8 +792,9 @@ impl CollectorManager {
                 }
             };
 
-        let data_dir_root =
-            app_local_data_dir().ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
+        // 先停止旧采集器（保持在 self.wx 中直到彻底停机完成并回捞媒体密钥与日志）
+        self.stop_wechat_collector_locked().await;
+
         let manual_key = self.wx_manual_key.lock().await.clone();
         let initial_media_key = *self.wx_media_key.lock().await;
         let wx_cfg = WxCollectorConfig {
@@ -799,16 +813,6 @@ impl CollectorManager {
             manual_key,
             initial_media_key,
         };
-
-        let old = {
-            let mut guard = self.wx.lock().await;
-            guard.take()
-        };
-        if let Some(old_handle) = old {
-            let logs = old_handle.recent_logs();
-            *self.wx_logs.lock().await = logs;
-            old_handle.stop_graceful().await;
-        }
 
         match start_wx_collector(wx_cfg).await {
             Ok(handle) => {
@@ -830,21 +834,59 @@ impl CollectorManager {
         }
     }
 
-    /// 优雅停止微信原生采集器。
-    pub async fn stop_wechat_collector(&self) {
+    async fn stop_wechat_collector_locked(&self) {
         self.invalidate_wx_discovery_cache().await;
-        let old = {
-            let mut guard = self.wx.lock().await;
-            guard.take()
-        };
-        if let Some(handle) = old {
+        let handle = self.wx.lock().await.clone();
+        if let Some(handle) = handle {
+            handle.stop_graceful().await;
             if let Some(k) = handle.media_key_copy().await {
                 *self.wx_media_key.lock().await = Some(k);
             }
             let logs = handle.recent_logs();
             *self.wx_logs.lock().await = logs;
-            handle.stop_graceful().await;
+            let mut guard = self.wx.lock().await;
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
+                guard.take();
+            }
         }
+    }
+
+    /// 优雅停止微信原生采集器。
+    pub async fn stop_wechat_collector(&self) {
+        let _lifecycle_guard = self.wx_lifecycle_lock.lock().await;
+        self.stop_wechat_collector_locked().await;
+    }
+
+    /// 保存微信配置后协调运行中的原生采集器（热重启或停机）。
+    pub async fn reconcile_wechat_after_save(
+        &self,
+        cfg: &DesktopConfig,
+        explicit_disable: bool,
+    ) -> Result<(), String> {
+        let data_dir_root =
+            app_local_data_dir().ok_or_else(|| "无法定位本地应用数据目录".to_string())?;
+        self.reconcile_wechat_after_save_in_dir(cfg, explicit_disable, &data_dir_root)
+            .await
+    }
+
+    async fn reconcile_wechat_after_save_in_dir(
+        &self,
+        cfg: &DesktopConfig,
+        explicit_disable: bool,
+        data_dir_root: &Path,
+    ) -> Result<(), String> {
+        self.invalidate_wx_discovery_cache().await;
+        if self.is_wechat_running().await {
+            let wx = cfg.wechat.normalized();
+            let has_auth = !wx.collector_token.trim().is_empty() || self.has_session_token().await;
+            if !explicit_disable && wx.mode == "native" && cfg.is_server_configured() && has_auth {
+                self.start_wechat_collector_in_dir(cfg, data_dir_root)
+                    .await?;
+            } else {
+                self.stop_wechat_collector().await;
+            }
+        }
+        Ok(())
     }
 
     pub async fn is_wechat_running(&self) -> bool {
@@ -1521,23 +1563,15 @@ pub async fn save_wechat_config(
     config: WechatConfigInput,
     manager: State<'_, CollectorManager>,
 ) -> Result<DesktopPublicConfig, String> {
-    let (cfg, validated) = update_current_config(|cfg| {
+    let explicit_disable = config.enabled == Some(false);
+    let (cfg, _validated) = update_current_config(|cfg| {
         let validated = validate_wechat_input(config, &cfg.wechat)?;
         cfg.wechat = validated.clone();
         Ok((cfg.clone(), validated))
     })?;
-    manager.invalidate_wx_discovery_cache().await;
-
-    if manager.is_wechat_running().await {
-        let has_auth =
-            !validated.collector_token.trim().is_empty() || manager.has_session_token().await;
-        if validated.enabled && validated.mode == "native" && cfg.is_server_configured() && has_auth
-        {
-            manager.start_wechat_collector(&cfg).await?;
-        } else {
-            manager.stop_wechat_collector().await;
-        }
-    }
+    manager
+        .reconcile_wechat_after_save(&cfg, explicit_disable)
+        .await?;
 
     Ok(cfg.to_public())
 }
@@ -1912,5 +1946,86 @@ mod tests {
             .await
             .unwrap();
         assert!(st.wechat.capabilities.media);
+    }
+
+    #[tokio::test]
+    async fn save_wechat_config_with_omitted_enabled_hot_restarts_without_stopping() {
+        let dir = std::env::temp_dir().join(format!(
+            "flashhub-desktop-wx-save-reconcile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing_wx_data = dir.join("missing_wx_data");
+        let mut cfg = DesktopConfig {
+            server: Some("http://127.0.0.1:9".into()),
+            wechat: WechatUserConfig {
+                mode: "native".into(),
+                enabled: false,
+                auto_start: false,
+                data_dir: missing_wx_data.to_string_lossy().into_owned(),
+                account: "wxid_test".into(),
+                collector_token: "wx-tok-test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mgr = CollectorManager::default();
+        *mgr.wx_media_key.lock().await = Some([0x33; 16]);
+        mgr.start_wechat_collector_in_dir(&cfg, &dir).await.unwrap();
+        assert!(mgr.is_wechat_running().await);
+
+        // 模拟前端省略 enabled（None）保存回溯窗口：不得误停运行中的原生采集器，且应保留 enabled/media_key
+        let input_omit = WechatConfigInput {
+            mode: "native".into(),
+            enabled: None,
+            auto_start: false,
+            data_dir: missing_wx_data.to_string_lossy().into_owned(),
+            account: "wxid_test".into(),
+            backfill_hours: 48,
+            include_groups: true,
+            include_private: false,
+            allowed_chats: vec![],
+            collector_token: None,
+            clear_collector_token: None,
+            bridge_url: String::new(),
+        };
+        let explicit_disable = input_omit.enabled == Some(false);
+        cfg.wechat = validate_wechat_input(input_omit, &cfg.wechat).unwrap();
+        mgr.reconcile_wechat_after_save_in_dir(&cfg, explicit_disable, &dir)
+            .await
+            .unwrap();
+        assert!(
+            mgr.is_wechat_running().await,
+            "enabled: None 保存配置不应误停运行中的原生采集器"
+        );
+        assert_eq!(*mgr.wx_media_key.lock().await, Some([0x33; 16]));
+
+        // 显式传入 enabled: Some(false) 时才停机并回捞日志
+        let input_disable = WechatConfigInput {
+            mode: "native".into(),
+            enabled: Some(false),
+            auto_start: false,
+            data_dir: missing_wx_data.to_string_lossy().into_owned(),
+            account: "wxid_test".into(),
+            backfill_hours: 48,
+            include_groups: true,
+            include_private: false,
+            allowed_chats: vec![],
+            collector_token: None,
+            clear_collector_token: None,
+            bridge_url: String::new(),
+        };
+        let explicit_disable = input_disable.enabled == Some(false);
+        cfg.wechat = validate_wechat_input(input_disable, &cfg.wechat).unwrap();
+        mgr.reconcile_wechat_after_save_in_dir(&cfg, explicit_disable, &dir)
+            .await
+            .unwrap();
+        assert!(!mgr.is_wechat_running().await);
+        assert!(!mgr.recent_wechat_logs().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

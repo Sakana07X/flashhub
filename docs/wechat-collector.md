@@ -205,8 +205,8 @@ frame:
 
 - 每个变更页：`decrypt_page(enc_key, frame.page, pgno)` → `seek((pgno-1)*4096)` 写入明文副本。
 - 一批应用完再原子替换；崩溃则丢弃副本、从 `db + wal` 重建（v1 不做 journal）。
-- 持久化 `(account, rel_path, last_frame, last_csum, db_mtime)`。
-- 取消息：`SELECT local_id, server_id, create_time, type, compress_content, packed_info FROM Msg_<md5> WHERE local_id > ? ORDER BY local_id LIMIT 500`。
+- 持久化 `(account, rel_path, last_frame, last_csum, db_mtime)`；消息表游标按 `(account, "{rel_path}:{shard_md5}")` 隔离（防止 `message_0.db` 与历史归档 `message_1.db` 同名分片游标碰撞）。
+- 取消息：`SELECT local_id, server_id, create_time, type, compress_content, packed_info FROM Msg_<md5> WHERE local_id > ? ORDER BY local_id LIMIT 500`，单批解码后在单事务内批量入队 `wx-outbox.sqlite`（启用 `wal_autocheckpoint=1000` 与 `journal_size_limit=64 MiB`，每 60 秒执行一次线性 `O(N)` 体积淘汰）。
 - 幂等键：`wx:{account}:{shard}:{local_id}`（规则一经上线不得变更，防止历史重入）。
 
 ### 6.4 延迟预算

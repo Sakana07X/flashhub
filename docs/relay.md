@@ -5,7 +5,7 @@
 ## 双传输模式
 
 - **反向 WS（`reverse_ws`，默认）**：`relay` 监听本机回环地址（`listen`），同时开放 `/onebot/{account}` 与 `/` 两个接入路径（另保留 `/healthz`），等待协议端连入。
-- **正向 WS（`forward_ws`）**：`relay` 主动以 `tokio_tungstenite` 连接协议端暴露的 `forward_url`（`ws://` 或 `wss://`，10 秒握手超时，断线按 `1s → 30s` 指数退避重连）。
+- **正向 WS（`forward_ws`）**：`relay` 主动以 `tokio_tungstenite` 连接协议端暴露的 `forward_url`（`ws://` 或 `wss://`，无路径时自动规范化补 `/` 如 `ws://host:port/?access_token=...`，10 秒握手超时，断线按 `1s → 30s` 指数退避重连）。
 - **标准 `access_token` 鉴权**：若配置非空 `access_token`，`reverse_ws` 在 WS 升级前校验 `Authorization: Bearer <tok>` 请求头或 `?access_token=<tok>` 查询参数（不匹配返回 HTTP `401`）；`forward_ws` 主动连接时携带 `Authorization: Bearer <tok>` 请求头。日志会自动脱敏查询参数中的 `access_token=...`。
 
 ## 三模式严格边界

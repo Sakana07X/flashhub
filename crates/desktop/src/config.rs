@@ -274,7 +274,7 @@ pub struct WechatConfigInput {
     #[serde(default = "default_wx_mode")]
     pub mode: String,
     #[serde(default)]
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub auto_start: bool,
     #[serde(default)]
@@ -410,9 +410,11 @@ pub fn validate_wechat_input(
         }
     }
 
+    let enabled = input.enabled.unwrap_or(existing.enabled) || input.auto_start;
+
     Ok(WechatUserConfig {
         mode,
-        enabled: input.enabled,
+        enabled,
         auto_start: input.auto_start,
         data_dir: input.data_dir.trim().to_string(),
         account: input.account.trim().to_string(),
@@ -1287,7 +1289,7 @@ mod tests {
         let saved = validate_wechat_input(
             WechatConfigInput {
                 mode: "native".into(),
-                enabled: true,
+                enabled: Some(true),
                 auto_start: true,
                 data_dir: " ./wx_data ".into(),
                 account: " wxid_1 ".into(),
@@ -1302,6 +1304,7 @@ mod tests {
             &cfg.wechat,
         )
         .unwrap();
+        assert!(saved.enabled);
         assert_eq!(saved.allowed_chats, vec!["123@chatroom".to_string()]);
         assert_eq!(saved.collector_token, "wx-secret-token-999");
 
@@ -1310,11 +1313,40 @@ mod tests {
         assert!(pub_wx.has_collector_token);
         assert!(!pub_wx.collector_token_masked.contains("999"));
 
+        // 省略 enabled（反序列化为 None）时保留既有 enabled=true；开启 auto_start 时自动置 enabled=true
+        let omitted_input: WechatConfigInput = serde_json::from_str(
+            r#"{"mode":"native","auto_start":false,"backfill_hours":12,"include_groups":true,"include_private":false}"#,
+        )
+        .unwrap();
+        assert_eq!(omitted_input.enabled, None);
+        let kept_enabled = validate_wechat_input(omitted_input, &saved).unwrap();
+        assert!(kept_enabled.enabled);
+
+        let auto_on_from_disabled = validate_wechat_input(
+            WechatConfigInput {
+                mode: "native".into(),
+                enabled: None,
+                auto_start: true,
+                data_dir: String::new(),
+                account: String::new(),
+                backfill_hours: 24,
+                include_groups: true,
+                include_private: false,
+                allowed_chats: vec![],
+                collector_token: None,
+                clear_collector_token: None,
+                bridge_url: String::new(),
+            },
+            &WechatUserConfig::default(),
+        )
+        .unwrap();
+        assert!(auto_on_from_disabled.enabled);
+
         // 空 collector_token 保留原值；clear_collector_token=true 清空
         let preserved = validate_wechat_input(
             WechatConfigInput {
                 mode: "native".into(),
-                enabled: true,
+                enabled: Some(true),
                 auto_start: false,
                 data_dir: String::new(),
                 account: String::new(),
@@ -1334,7 +1366,7 @@ mod tests {
         let cleared = validate_wechat_input(
             WechatConfigInput {
                 mode: "wx-bridge".into(),
-                enabled: false,
+                enabled: Some(false),
                 auto_start: false,
                 data_dir: String::new(),
                 account: String::new(),
@@ -1349,6 +1381,7 @@ mod tests {
             &preserved,
         )
         .unwrap();
+        assert!(!cleared.enabled);
         assert!(cleared.collector_token.is_empty());
         assert_eq!(cleared.bridge_url, "http://127.0.0.1:9000");
 
@@ -1357,7 +1390,7 @@ mod tests {
             validate_wechat_input(
                 WechatConfigInput {
                     mode: "bogus".into(),
-                    enabled: false,
+                    enabled: Some(false),
                     auto_start: false,
                     data_dir: String::new(),
                     account: String::new(),
@@ -1377,7 +1410,7 @@ mod tests {
             validate_wechat_input(
                 WechatConfigInput {
                     mode: "native".into(),
-                    enabled: false,
+                    enabled: Some(false),
                     auto_start: false,
                     data_dir: String::new(),
                     account: String::new(),

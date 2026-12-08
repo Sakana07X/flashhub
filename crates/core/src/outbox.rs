@@ -68,7 +68,41 @@ pub async fn init(pool: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+    sqlx::query("PRAGMA wal_autocheckpoint = 1000;")
+        .execute(pool)
+        .await?;
+    sqlx::query("PRAGMA journal_size_limit = 67108864;")
+        .execute(pool)
+        .await?;
     Ok(())
+}
+
+/// 批量入队。同一 external_id 只留一条；单事务内写入，返回实际新增行数。
+pub async fn enqueue_batch(
+    pool: &SqlitePool,
+    items: &[(String, String)],
+    now_ms: i64,
+) -> anyhow::Result<u64> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    let mut inserted = 0u64;
+    for (external_id, payload_json) in items {
+        let r = sqlx::query(
+            "INSERT OR IGNORE INTO pending_ingest
+                (external_id, payload_json, attempts, next_at, created_at, state)
+             VALUES (?1, ?2, 0, ?3, ?3, 'pending')",
+        )
+        .bind(external_id)
+        .bind(payload_json)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        inserted += r.rows_affected();
+    }
+    tx.commit().await?;
+    Ok(inserted)
 }
 
 /// 入队。同一 external_id 只留一条；返回是否真的新增。
@@ -169,6 +203,7 @@ pub async fn evict_with_limit(
     now_ms: i64,
     max_bytes: i64,
 ) -> anyhow::Result<u64> {
+    const SCAN_BATCH: i64 = 500;
     let cutoff = now_ms - MAX_AGE_SECS * 1000;
     let mut removed = sqlx::query("DELETE FROM pending_ingest WHERE created_at < ?1")
         .bind(cutoff)
@@ -176,26 +211,63 @@ pub async fn evict_with_limit(
         .await?
         .rows_affected();
 
-    loop {
-        let total: i64 =
-            sqlx::query_scalar("SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM pending_ingest")
-                .fetch_one(pool)
-                .await?;
-        if total <= max_bytes {
-            break;
-        }
-        // 一次只淘汰最旧的一条，避免超限一点点就整批丢掉
-        let r = sqlx::query(
-            "DELETE FROM pending_ingest WHERE id =
-                (SELECT id FROM pending_ingest ORDER BY id ASC LIMIT 1)",
-        )
-        .execute(pool)
-        .await?;
-        if r.rows_affected() == 0 {
-            break;
-        }
-        removed += 1;
+    let mut tx = pool.begin().await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM pending_ingest")
+            .fetch_one(&mut *tx)
+            .await?;
+    if total <= max_bytes {
+        tx.commit().await?;
+        return Ok(removed);
     }
+
+    let mut drop_bytes: i64 = 0;
+    let mut last_id: Option<i64> = None;
+    let mut cutoff_id: Option<i64> = None;
+
+    'scan: loop {
+        let rows: Vec<(i64, i64)> = if let Some(after_id) = last_id {
+            sqlx::query_as(
+                "SELECT id, LENGTH(payload_json) FROM pending_ingest
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )
+            .bind(after_id)
+            .bind(SCAN_BATCH)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, LENGTH(payload_json) FROM pending_ingest
+                 ORDER BY id ASC
+                 LIMIT ?1",
+            )
+            .bind(SCAN_BATCH)
+            .fetch_all(&mut *tx)
+            .await?
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for (id, len) in rows {
+            last_id = Some(id);
+            drop_bytes += len;
+            cutoff_id = Some(id);
+            if total - drop_bytes <= max_bytes {
+                break 'scan;
+            }
+        }
+    }
+
+    if let Some(cid) = cutoff_id {
+        let r = sqlx::query("DELETE FROM pending_ingest WHERE id <= ?1")
+            .bind(cid)
+            .execute(&mut *tx)
+            .await?;
+        removed += r.rows_affected();
+    }
+    tx.commit().await?;
     Ok(removed)
 }
 
@@ -317,5 +389,68 @@ mod tests {
         assert_eq!(rows.len(), 1, "入队后应能取到 1 条");
         assert_eq!(mark_sent(&pool, &[rows[0].id]).await.unwrap(), 1);
         assert!(due(&pool, T0, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enqueue_batch_dedupes_and_handles_empty() {
+        let pool = fresh().await;
+        assert_eq!(enqueue_batch(&pool, &[], T0).await.unwrap(), 0);
+
+        let batch1 = vec![
+            ("k1".to_string(), "{\"n\":1}".to_string()),
+            ("k2".to_string(), "{\"n\":2}".to_string()),
+            ("k1".to_string(), "{\"n\":99}".to_string()),
+        ];
+        assert_eq!(enqueue_batch(&pool, &batch1, T0).await.unwrap(), 2);
+
+        let batch2 = vec![
+            ("k2".to_string(), "{\"n\":22}".to_string()),
+            ("k3".to_string(), "{\"n\":3}".to_string()),
+        ];
+        assert_eq!(enqueue_batch(&pool, &batch2, T0).await.unwrap(), 1);
+
+        let s = stats(&pool).await.unwrap();
+        assert_eq!(s.pending, 3);
+        let rows = due(&pool, T0, 10).await.unwrap();
+        let got: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.external_id.as_str(), r.payload_json.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("k1", "{\"n\":1}"),
+                ("k2", "{\"n\":2}"),
+                ("k3", "{\"n\":3}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_with_limit_large_batch_exact_boundary_and_fast() {
+        let pool = fresh().await;
+        let payload = "x".repeat(100);
+        let items: Vec<(String, String)> = (0..1500)
+            .map(|i| (format!("ext-{i:04}"), payload.clone()))
+            .collect();
+        assert_eq!(enqueue_batch(&pool, &items, T0).await.unwrap(), 1500);
+
+        let started = std::time::Instant::now();
+        // 1500 * 100 = 150_000 字节；上限 50_000 字节 → 应精准删掉最旧 1000 条，剩最新 500 条
+        let removed_exact = evict_with_limit(&pool, T0, 50_000).await.unwrap();
+        assert_eq!(removed_exact, 1000);
+        assert_eq!(stats(&pool).await.unwrap().pending, 500);
+
+        // 上限降 1 字节至 49_999 → 应再删 1 条（ext-1000），剩 499 条（49_900 字节）
+        let removed_one = evict_with_limit(&pool, T0, 49_999).await.unwrap();
+        assert_eq!(removed_one, 1);
+        assert_eq!(stats(&pool).await.unwrap().pending, 499);
+        let first_remaining = due(&pool, T0, 1).await.unwrap();
+        assert_eq!(first_remaining[0].external_id, "ext-1001");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "大批量淘汰耗时异常: {:?}",
+            started.elapsed()
+        );
     }
 }

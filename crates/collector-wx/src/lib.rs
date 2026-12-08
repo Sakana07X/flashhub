@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 
 pub use discover::{DiscoveryResult, discover_environment};
 pub use key::KeySource;
-pub use sink::{HEARTBEAT_NAME, sanitize_wx_log};
+pub use sink::{HEARTBEAT_NAME, format_http_error, sanitize_wx_log};
 
 use crypto::DerivedDbKeyCache;
 use poll::{CollectorEngine, run_watcher_loop};
@@ -181,7 +181,10 @@ impl WxCollectorHandle {
         {
             *self.engine.manual_key.lock().await = Some(mk);
         }
-        self.engine.run_key_discovery_and_sync(true).await?;
+        let shutdown_rx = self.shutdown_tx.subscribe();
+        self.engine
+            .run_key_discovery_and_sync(true, &shutdown_rx)
+            .await?;
         let _ = self.rescan_tx.try_send(());
         Ok(self.status().await)
     }
@@ -250,7 +253,7 @@ impl WxCollectorHandle {
         self.engine.telemetry.recent_logs()
     }
 
-    /// 优雅停机并释放本地 SQLite 连接池。
+    /// 优雅停机并释放本地 SQLite 连接池（有界 ≤3 秒，超时强制 abort）。
     pub async fn stop_graceful(&self) {
         let _ = self.shutdown_tx.send(true);
         self.engine.telemetry.push_log("正在停止微信原生采集器...");
@@ -258,8 +261,11 @@ impl WxCollectorHandle {
             let mut guard = self.tasks.lock().await;
             std::mem::take(&mut *guard)
         };
-        for h in handles {
-            let _ = h.await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        for mut h in handles {
+            if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
+                h.abort();
+            }
         }
         self.engine.state_pool.close().await;
         self.engine.outbox_pool.close().await;

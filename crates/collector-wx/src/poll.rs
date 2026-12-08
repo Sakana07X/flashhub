@@ -19,7 +19,7 @@ use crate::key::mem_scan::scan_weixin_process;
 use crate::key::verify::{collect_db_salts, verify_candidates_against_dbs};
 use crate::schema::contact::{ContactBook, load_contact_book};
 use crate::schema::{compute_initial_cursor, fetch_messages_after, inspect_message_db};
-use crate::sink::{RuntimeMetaSnapshot, WxTelemetry, enqueue_decoded_message};
+use crate::sink::{RuntimeMetaSnapshot, WxTelemetry, enqueue_decoded_batch};
 use crate::state;
 use crate::wal::{SyncDbOutcome, sync_db_to_plaintext};
 use crate::{WxCapabilities, WxCollectorConfig};
@@ -43,11 +43,39 @@ pub struct CollectorEngine {
 }
 
 impl CollectorEngine {
-    pub async fn run_key_discovery_and_sync(&self, force_rescan: bool) -> anyhow::Result<()> {
-        let disc = discover_environment(self.cfg.data_dir.as_deref(), self.cfg.account.as_deref());
+    pub async fn run_key_discovery_and_sync(
+        &self,
+        force_rescan: bool,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
+        let data_dir_cfg = self.cfg.data_dir.clone();
+        let account_cfg = self.cfg.account.clone();
+        let disc = tokio::task::spawn_blocking(move || {
+            discover_environment(data_dir_cfg.as_deref(), account_cfg.as_deref())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("环境探测任务异常: {e}"))?;
+
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
         self.telemetry
             .last_checked_at
             .store(now_ms(), Ordering::Relaxed);
+
+        let has_media_key = self.media_key.lock().await.is_some();
+        let prev_meta = self.telemetry.meta_snapshot();
+        let current_key_source = *self.key_source.lock().await;
+        let preserved_key_source = if current_key_source != KeySource::None {
+            current_key_source.as_str().to_string()
+        } else {
+            prev_meta.key_source.clone()
+        };
 
         let Some(account) = disc.account.clone() else {
             self.telemetry.update_meta(RuntimeMetaSnapshot {
@@ -56,7 +84,10 @@ impl CollectorEngine {
                 data_dir: disc.data_dir.as_ref().map(|p| p.display().to_string()),
                 account: None,
                 key_source: KeySource::None.as_str().to_string(),
-                capabilities: WxCapabilities::default(),
+                capabilities: WxCapabilities {
+                    media: has_media_key,
+                    ..Default::default()
+                },
             });
             if disc.data_dir.is_none() {
                 self.telemetry
@@ -68,9 +99,26 @@ impl CollectorEngine {
             return Ok(());
         };
 
+        // 阶段 1：环境探测完成后立即刷新运行/版本/路径/账号元数据（保留既有 key_source 与 media）
+        self.telemetry.update_meta(RuntimeMetaSnapshot {
+            wechat_running: disc.wechat_running,
+            wechat_version: disc.wechat_version.clone(),
+            data_dir: disc.data_dir.as_ref().map(|p| p.display().to_string()),
+            account: Some(account.clone()),
+            key_source: preserved_key_source,
+            capabilities: WxCapabilities {
+                media: has_media_key || prev_meta.capabilities.media,
+                ..prev_meta.capabilities
+            },
+        });
+
         let verified = self
-            .collect_verified_keys(&account, &disc, force_rescan)
+            .collect_verified_keys(&account, &disc, force_rescan, shutdown_rx)
             .await;
+
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
 
         let key_source = *self.key_source.lock().await;
         let key_found = !verified.is_empty();
@@ -97,9 +145,33 @@ impl CollectorEngine {
             return Ok(());
         }
 
-        // 执行本轮 WAL 增量同步 + 消息解码入库
-        let (schema_ok, any_synced) = self.sync_account_dbs(&account, &disc, &verified).await?;
+        // 阶段 2：密钥验真通过后、进入耗时的库同步前立即刷新 key_source / key_found / decrypted_dbs
+        let prev_caps = self.telemetry.meta_snapshot().capabilities;
+        self.telemetry.update_meta(RuntimeMetaSnapshot {
+            wechat_running: disc.wechat_running,
+            wechat_version: disc.wechat_version.clone(),
+            data_dir: disc.data_dir.as_ref().map(|p| p.display().to_string()),
+            account: Some(account.clone()),
+            key_source: key_source.as_str().to_string(),
+            capabilities: WxCapabilities {
+                key_found: true,
+                schema_ok: prev_caps.schema_ok,
+                realtime: prev_caps.realtime,
+                history: prev_caps.history,
+                media: has_media_key || prev_caps.media,
+            },
+        });
 
+        // 阶段 3：执行本轮 WAL 增量同步 + 消息解码入库
+        let (schema_ok, any_synced) = self
+            .sync_account_dbs(&account, &disc, &verified, shutdown_rx)
+            .await?;
+
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
+        let has_media_key = self.media_key.lock().await.is_some();
         self.telemetry.update_meta(RuntimeMetaSnapshot {
             wechat_running: disc.wechat_running,
             wechat_version: disc.wechat_version,
@@ -125,19 +197,38 @@ impl CollectorEngine {
         account: &str,
         disc: &DiscoveryResult,
         force_rescan: bool,
+        shutdown_rx: &watch::Receiver<bool>,
     ) -> HashMap<String, DerivedDbKeys> {
+        if *shutdown_rx.borrow() {
+            return HashMap::new();
+        }
         let mut cache = self.key_cache.lock().await;
         let manual = self.manual_key.lock().await.clone();
 
         // 若未强制重扫且缓存已有有效命中，直接对现有库核对一次（仅读首页 4KB 并校验缓存 salt）
         if !force_rescan && !cache.is_empty() {
-            let report = verify_candidates_against_dbs(account, &disc.db_files, &[], &mut cache);
-            if !report.verified_dbs.is_empty() {
-                if report.key_source != KeySource::None {
-                    *self.key_source.lock().await = report.key_source;
+            let acc_owned = account.to_string();
+            let db_files = disc.db_files.clone();
+            let mut cache_snap = cache.clone();
+            if let Ok((report, next_cache)) = tokio::task::spawn_blocking(move || {
+                let report =
+                    verify_candidates_against_dbs(&acc_owned, &db_files, &[], &mut cache_snap);
+                (report, cache_snap)
+            })
+            .await
+            {
+                *cache = next_cache;
+                if !report.verified_dbs.is_empty() {
+                    if report.key_source != KeySource::None {
+                        *self.key_source.lock().await = report.key_source;
+                    }
+                    return report.verified_dbs;
                 }
-                return report.verified_dbs;
             }
+        }
+
+        if *shutdown_rx.borrow() {
+            return HashMap::new();
         }
 
         // 1. 优先尝试手动提供的密钥（若存在）
@@ -146,15 +237,29 @@ impl CollectorEngine {
         {
             match parse_manual_key_input(manual_raw) {
                 Ok(cands) => {
-                    let report =
-                        verify_candidates_against_dbs(account, &disc.db_files, &cands, &mut cache);
-                    if !report.verified_dbs.is_empty() {
-                        *self.key_source.lock().await = KeySource::Manual;
-                        self.telemetry.push_log(format!(
-                            "手动密钥验真通过: {} 个数据库",
-                            report.verified_dbs.len()
-                        ));
-                        return report.verified_dbs;
+                    let acc_owned = account.to_string();
+                    let db_files = disc.db_files.clone();
+                    let mut cache_snap = cache.clone();
+                    if let Ok((report, next_cache)) = tokio::task::spawn_blocking(move || {
+                        let report = verify_candidates_against_dbs(
+                            &acc_owned,
+                            &db_files,
+                            &cands,
+                            &mut cache_snap,
+                        );
+                        (report, cache_snap)
+                    })
+                    .await
+                    {
+                        *cache = next_cache;
+                        if !report.verified_dbs.is_empty() {
+                            *self.key_source.lock().await = KeySource::Manual;
+                            self.telemetry.push_log(format!(
+                                "手动密钥验真通过: {} 个数据库",
+                                report.verified_dbs.len()
+                            ));
+                            return report.verified_dbs;
+                        }
                     }
                     self.telemetry
                         .record_error("手动密钥未通过任何数据库首页 HMAC 验真");
@@ -166,23 +271,45 @@ impl CollectorEngine {
             }
         }
 
+        if *shutdown_rx.borrow() {
+            return HashMap::new();
+        }
+
         // 2. 自动扫描微信进程内存 + Weixin.dll 静态常量
         if !disc.wechat_pids.is_empty() {
-            let db_salts = collect_db_salts(&disc.db_files);
-            let outcome = scan_weixin_process(
-                &disc.wechat_pids,
-                disc.install_path.as_deref(),
-                disc.wechat_version.as_deref(),
-                &db_salts,
-            );
-            if !outcome.candidates.is_empty() {
-                let report = verify_candidates_against_dbs(
-                    account,
-                    &disc.db_files,
-                    &outcome.candidates,
-                    &mut cache,
+            let pids = disc.wechat_pids.clone();
+            let install_path = disc.install_path.clone();
+            let wechat_version = disc.wechat_version.clone();
+            let db_files = disc.db_files.clone();
+            let acc_owned = account.to_string();
+            let mut cache_snap = cache.clone();
+
+            if let Ok((report_opt, next_cache)) = tokio::task::spawn_blocking(move || {
+                let db_salts = collect_db_salts(&db_files);
+                let outcome = scan_weixin_process(
+                    &pids,
+                    install_path.as_deref(),
+                    wechat_version.as_deref(),
+                    &db_salts,
                 );
-                if !report.verified_dbs.is_empty() {
+                let report_opt = if !outcome.candidates.is_empty() {
+                    Some(verify_candidates_against_dbs(
+                        &acc_owned,
+                        &db_files,
+                        &outcome.candidates,
+                        &mut cache_snap,
+                    ))
+                } else {
+                    None
+                };
+                (report_opt, cache_snap)
+            })
+            .await
+            {
+                *cache = next_cache;
+                if let Some(report) = report_opt
+                    && !report.verified_dbs.is_empty()
+                {
                     let src = report.key_source;
                     *self.key_source.lock().await = src;
                     self.telemetry.push_log(format!(
@@ -209,6 +336,7 @@ impl CollectorEngine {
         account: &str,
         disc: &DiscoveryResult,
         verified: &HashMap<String, DerivedDbKeys>,
+        shutdown_rx: &watch::Receiver<bool>,
     ) -> anyhow::Result<(bool, bool)> {
         let account_work_dir = self.cfg.work_dir.join(account);
         std::fs::create_dir_all(&account_work_dir)?;
@@ -218,6 +346,9 @@ impl CollectorEngine {
 
         // 先同步 contact.db 和 message_*.db 到明文工作副本
         for entry in &disc.db_files {
+            if *shutdown_rx.borrow() {
+                return Ok((false, any_updated));
+            }
             if entry.rel_path != "contact/contact.db"
                 && !entry.rel_path.starts_with("message/message_")
             {
@@ -231,7 +362,25 @@ impl CollectorEngine {
                 .await
                 .unwrap_or(None);
 
-            match sync_db_to_plaintext(keys, entry, &plain_path, prev_cursor.as_ref()) {
+            let keys_clone = keys.clone();
+            let entry_clone = entry.clone();
+            let plain_path_clone = plain_path.clone();
+            let sync_outcome = tokio::task::spawn_blocking(move || {
+                sync_db_to_plaintext(
+                    &keys_clone,
+                    &entry_clone,
+                    &plain_path_clone,
+                    prev_cursor.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("WAL 同步任务异常: {e}"))?;
+
+            if *shutdown_rx.borrow() {
+                return Ok((false, any_updated));
+            }
+
+            match sync_outcome {
                 Ok(SyncDbOutcome::Unchanged) => {}
                 Ok(SyncDbOutcome::Updated {
                     cursor,
@@ -259,6 +408,10 @@ impl CollectorEngine {
                         .record_error(format!("同步 {} 失败: {e}", entry.rel_path));
                 }
             }
+        }
+
+        if *shutdown_rx.borrow() {
+            return Ok((false, any_updated));
         }
 
         // 加载或刷新联系人映射
@@ -297,6 +450,9 @@ impl CollectorEngine {
             .collect();
 
         for entry in &disc.db_files {
+            if *shutdown_rx.borrow() {
+                return Ok((schema_ok, any_updated));
+            }
             if !entry.rel_path.starts_with("message/message_")
                 || !verified.contains_key(&entry.rel_path)
             {
@@ -326,6 +482,9 @@ impl CollectorEngine {
             }
 
             for table in &inspect.tables {
+                if *shutdown_rx.borrow() {
+                    return Ok((schema_ok, any_updated));
+                }
                 let chat_username = local_contacts
                     .resolve_md5(&table.shard_md5)
                     .map(str::to_string)
@@ -344,10 +503,12 @@ impl CollectorEngine {
                     continue;
                 }
 
+                // 按 <rel_path>:<shard_md5> 隔离游标，防止 message_0.db 与历史归档 message_1.db 撞车
+                let cursor_shard = format!("{}:{}", entry.rel_path, table.shard_md5);
+
                 // 查询或按 backfill_hours 初始化该分片游标
                 let mut cursor_id =
-                    match state::load_msg_cursor(&self.state_pool, account, &table.shard_md5).await
-                    {
+                    match state::load_msg_cursor(&self.state_pool, account, &cursor_shard).await {
                         Ok(Some(id)) => id,
                         Ok(None) => {
                             let cutoff_sec = (now_ms() / 1000)
@@ -363,7 +524,7 @@ impl CollectorEngine {
                             state::save_msg_cursor(
                                 &self.state_pool,
                                 account,
-                                &table.shard_md5,
+                                &cursor_shard,
                                 init_id,
                             )
                             .await?;
@@ -377,6 +538,9 @@ impl CollectorEngine {
                     };
 
                 loop {
+                    if *shutdown_rx.borrow() {
+                        return Ok((schema_ok, any_updated));
+                    }
                     let rows =
                         match fetch_messages_after(&plain_db, table, cursor_id, FETCH_BATCH_LIMIT)
                             .await
@@ -394,22 +558,26 @@ impl CollectorEngine {
                         break;
                     }
                     let mut batch_max_id = cursor_id;
+                    let mut decoded_batch = Vec::with_capacity(rows.len());
                     for row in &rows {
                         batch_max_id = batch_max_id.max(row.local_id);
                         if let Some(decoded) =
                             decode_raw_row(row, &chat_username, &local_contacts, &inspect.name2id)
                         {
-                            enqueue_decoded_message(
-                                &self.outbox_pool,
-                                account,
-                                &table.shard_md5,
-                                &decoded,
-                            )
-                            .await?;
+                            decoded_batch.push(decoded);
                         }
                     }
+                    if !decoded_batch.is_empty() {
+                        enqueue_decoded_batch(
+                            &self.outbox_pool,
+                            account,
+                            &table.shard_md5,
+                            &decoded_batch,
+                        )
+                        .await?;
+                    }
                     cursor_id = batch_max_id;
-                    state::save_msg_cursor(&self.state_pool, account, &table.shard_md5, cursor_id)
+                    state::save_msg_cursor(&self.state_pool, account, &cursor_shard, cursor_id)
                         .await?;
                     if (rows.len() as i64) < FETCH_BATCH_LIMIT {
                         break;
@@ -423,23 +591,30 @@ impl CollectorEngine {
 
     /// 检查 `db_storage/` 中 `.db` 与 `-wal` 文件 mtime 是否发生任何变化。
     pub async fn detect_file_changes(&self) -> bool {
-        let disc = discover_environment(self.cfg.data_dir.as_deref(), self.cfg.account.as_deref());
-        let mut current: HashMap<String, u128> = HashMap::new();
-        for entry in &disc.db_files {
-            if entry.rel_path != "contact/contact.db"
-                && !entry.rel_path.starts_with("message/message_")
-            {
-                continue;
+        let data_dir_cfg = self.cfg.data_dir.clone();
+        let account_cfg = self.cfg.account.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            let disc = discover_environment(data_dir_cfg.as_deref(), account_cfg.as_deref());
+            let mut map: HashMap<String, u128> = HashMap::new();
+            for entry in &disc.db_files {
+                if entry.rel_path != "contact/contact.db"
+                    && !entry.rel_path.starts_with("message/message_")
+                {
+                    continue;
+                }
+                map.insert(
+                    format!("db:{}", entry.rel_path),
+                    file_mtime_ns(&entry.abs_path),
+                );
+                map.insert(
+                    format!("wal:{}", entry.rel_path),
+                    file_mtime_ns(&entry.wal_path),
+                );
             }
-            current.insert(
-                format!("db:{}", entry.rel_path),
-                file_mtime_ns(&entry.abs_path),
-            );
-            current.insert(
-                format!("wal:{}", entry.rel_path),
-                file_mtime_ns(&entry.wal_path),
-            );
-        }
+            map
+        })
+        .await
+        .unwrap_or_default();
 
         let mut guard = self.last_mtimes.lock().await;
         if *guard == current {
@@ -484,14 +659,20 @@ pub async fn run_watcher_loop(
     let mut watched_dir: Option<PathBuf> = None;
 
     // 启动即执行一轮发现与同步
-    if let Err(e) = engine.run_key_discovery_and_sync(false).await {
+    if let Err(e) = engine.run_key_discovery_and_sync(false, &shutdown_rx).await {
         engine.telemetry.record_error(format!("首轮同步异常: {e}"));
     }
+    if *shutdown_rx.borrow() {
+        return;
+    }
 
-    let disc = discover_environment(
-        engine.cfg.data_dir.as_deref(),
-        engine.cfg.account.as_deref(),
-    );
+    let data_dir_cfg = engine.cfg.data_dir.clone();
+    let account_cfg = engine.cfg.account.clone();
+    let disc = tokio::task::spawn_blocking(move || {
+        discover_environment(data_dir_cfg.as_deref(), account_cfg.as_deref())
+    })
+    .await
+    .unwrap_or_default();
     if let Some(dir) = disc.db_storage_dir {
         _watcher = spawn_fs_watcher(&dir, fs_tx.clone());
         watched_dir = Some(dir);
@@ -505,15 +686,22 @@ pub async fn run_watcher_loop(
             break;
         }
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => break,
             Some(()) = rescan_rx.recv() => {
-                if let Err(e) = engine.run_key_discovery_and_sync(true).await {
+                if let Err(e) = engine.run_key_discovery_and_sync(true, &shutdown_rx).await {
                     engine.telemetry.record_error(format!("重扫密钥异常: {e}"));
                 }
-                let next_disc = discover_environment(
-                    engine.cfg.data_dir.as_deref(),
-                    engine.cfg.account.as_deref(),
-                );
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let data_dir_cfg = engine.cfg.data_dir.clone();
+                let account_cfg = engine.cfg.account.clone();
+                let next_disc = tokio::task::spawn_blocking(move || {
+                    discover_environment(data_dir_cfg.as_deref(), account_cfg.as_deref())
+                })
+                .await
+                .unwrap_or_default();
                 if next_disc.db_storage_dir != watched_dir {
                     _watcher = next_disc.db_storage_dir.as_deref().and_then(|d| spawn_fs_watcher(d, fs_tx.clone()));
                     watched_dir = next_disc.db_storage_dir;
@@ -521,17 +709,23 @@ pub async fn run_watcher_loop(
             }
             Some(()) = fs_rx.recv() => {
                 // 50ms debounce 合并连续 WAL 写入通知
-                tokio::time::sleep(NOTIFY_DEBOUNCE).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(NOTIFY_DEBOUNCE) => {}
+                }
                 while fs_rx.try_recv().is_ok() {}
-                if engine.detect_file_changes().await
-                    && let Err(e) = engine.run_key_discovery_and_sync(false).await
+                if !*shutdown_rx.borrow()
+                    && engine.detect_file_changes().await
+                    && let Err(e) = engine.run_key_discovery_and_sync(false, &shutdown_rx).await
                 {
                     engine.telemetry.record_error(format!("增量同步异常: {e}"));
                 }
             }
             _ = fallback_tick.tick() => {
-                if engine.detect_file_changes().await
-                    && let Err(e) = engine.run_key_discovery_and_sync(false).await
+                if !*shutdown_rx.borrow()
+                    && engine.detect_file_changes().await
+                    && let Err(e) = engine.run_key_discovery_and_sync(false, &shutdown_rx).await
                 {
                     engine.telemetry.record_error(format!("轮询同步异常: {e}"));
                 }

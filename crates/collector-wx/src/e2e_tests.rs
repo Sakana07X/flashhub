@@ -433,7 +433,11 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
         key_source: Mutex::new(KeySource::None),
     };
 
-    engine.run_key_discovery_and_sync(false).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    engine
+        .run_key_discovery_and_sync(false, &shutdown_rx)
+        .await
+        .unwrap();
 
     let meta = telemetry.meta_snapshot();
     assert!(
@@ -554,7 +558,10 @@ async fn end_to_end_synthetic_sqlcipher4_wal_decode_and_outbox() {
         crate::wal::SyncDbOutcome::Unchanged => panic!("预期应同步新增已提交 WAL 帧"),
     }
 
-    engine.run_key_discovery_and_sync(false).await.unwrap();
+    engine
+        .run_key_discovery_and_sync(false, &shutdown_rx)
+        .await
+        .unwrap();
     let s2 = outbox::stats(&outbox_pool).await.unwrap();
     assert_eq!(s2.pending, 5, "增量后应共 5 条待发且历史 4 条不重复");
 
@@ -791,5 +798,333 @@ async fn bearer_token_auth_headers_work_for_ingest_and_heartbeat() {
 
     srv_task.abort();
     outbox_pool.close().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn cross_db_shard_cursor_isolation_prevents_archive_backfill() {
+    let base = std::env::temp_dir().join(format!(
+        "flashhub-wx-crossdb-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let data_root = base.join("xwechat_files");
+    let account = "wxid_crossdb_test";
+    let db_storage = data_root.join(account).join("db_storage");
+    let plain_seed = base.join("seed");
+    std::fs::create_dir_all(&plain_seed).unwrap();
+    std::fs::create_dir_all(db_storage.join("contact")).unwrap();
+    std::fs::create_dir_all(db_storage.join("message")).unwrap();
+
+    let group_id = "654321@chatroom";
+    let shard = md5_hex(group_id);
+    let table_name = format!("Msg_{shard}");
+    let now_sec = now_ms() / 1000;
+
+    // 1. contact.db
+    let plain_contact = plain_seed.join("contact.db");
+    {
+        create_empty_sqlite_with_reserve_80(&plain_contact);
+        let opts = SqliteConnectOptions::new()
+            .filename(&plain_contact)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE contact (username TEXT PRIMARY KEY, remark TEXT, nick_name TEXT, alias TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO contact (username, remark, nick_name, alias) VALUES
+             ('654321@chatroom', '', '归档隔离测试群', ''),
+             ('wxid_alice', 'Alice', 'Alice', '')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    // 2. message_0.db：近期消息 local_id 1..=10（均在 24h 窗口内）
+    let plain_msg0 = plain_seed.join("message_0.db");
+    {
+        create_empty_sqlite_with_reserve_80(&plain_msg0);
+        let opts = SqliteConnectOptions::new()
+            .filename(&plain_msg0)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE Name2Id (user_name TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO Name2Id (user_name) VALUES ('wxid_alice'), ('654321@chatroom')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE \"{table_name}\" (
+                local_id INTEGER PRIMARY KEY,
+                server_id INTEGER,
+                create_time INTEGER NOT NULL,
+                local_type INTEGER NOT NULL,
+                message_content BLOB,
+                packed_info BLOB,
+                real_sender_id INTEGER
+            )"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for id in 1..=10i64 {
+            let txt = format!("wxid_alice:\nrecent-msg-{id}");
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO \"{table_name}\" VALUES (?1, ?2, ?3, 1, ?4, X'', 1)"
+            )))
+            .bind(id)
+            .bind(1000 + id)
+            .bind(now_sec - 600 + id)
+            .bind(txt.as_bytes())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    }
+
+    // 3. message_1.db：同名 Msg_<same_md5> 表，含 200 条超过 72h 的历史归档消息
+    let plain_msg1 = plain_seed.join("message_1.db");
+    {
+        create_empty_sqlite_with_reserve_80(&plain_msg1);
+        let opts = SqliteConnectOptions::new()
+            .filename(&plain_msg1)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE Name2Id (user_name TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO Name2Id (user_name) VALUES ('wxid_alice'), ('654321@chatroom')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE \"{table_name}\" (
+                local_id INTEGER PRIMARY KEY,
+                server_id INTEGER,
+                create_time INTEGER NOT NULL,
+                local_type INTEGER NOT NULL,
+                message_content BLOB,
+                packed_info BLOB,
+                real_sender_id INTEGER
+            )"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for id in 1..=200i64 {
+            let txt = format!("wxid_alice:\narchive-msg-{id}");
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO \"{table_name}\" VALUES (?1, ?2, ?3, 1, ?4, X'', 1)"
+            )))
+            .bind(id)
+            .bind(2000 + id)
+            .bind(now_sec - 96 * 3600 + id)
+            .bind(txt.as_bytes())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    }
+
+    // 4. 加密落盘
+    let passphrase = "test-wx-crossdb-passphrase";
+    let salt_contact = [0x11u8; SALT_SIZE];
+    let salt_msg0 = [0x22u8; SALT_SIZE];
+    let salt_msg1 = [0x33u8; SALT_SIZE];
+    let keys_contact = derive_db_keys(
+        derive_enc_key(passphrase.as_bytes(), &salt_contact).unwrap(),
+        salt_contact,
+    )
+    .unwrap();
+    let keys_msg0 = derive_db_keys(
+        derive_enc_key(passphrase.as_bytes(), &salt_msg0).unwrap(),
+        salt_msg0,
+    )
+    .unwrap();
+    let keys_msg1 = derive_db_keys(
+        derive_enc_key(passphrase.as_bytes(), &salt_msg1).unwrap(),
+        salt_msg1,
+    )
+    .unwrap();
+
+    encrypt_sqlite_file(
+        &plain_contact,
+        &db_storage.join("contact").join("contact.db"),
+        &keys_contact,
+    );
+    encrypt_sqlite_file(
+        &plain_msg0,
+        &db_storage.join("message").join("message_0.db"),
+        &keys_msg0,
+    );
+    encrypt_sqlite_file(
+        &plain_msg1,
+        &db_storage.join("message").join("message_1.db"),
+        &keys_msg1,
+    );
+
+    let state_db = base.join("wx-state.sqlite");
+    let outbox_db = base.join("wx-outbox.sqlite");
+    let work_dir = base.join("wx-work");
+    let state_pool = store::open(&state_db).await.unwrap();
+    state::init(&state_pool).await.unwrap();
+    let outbox_pool = store::open(&outbox_db).await.unwrap();
+    outbox::init(&outbox_pool).await.unwrap();
+
+    let cfg = Arc::new(WxCollectorConfig {
+        server: "http://127.0.0.1:9".into(),
+        collector_token: "tok-crossdb".into(),
+        bearer_token: None,
+        state_db,
+        outbox_db,
+        work_dir,
+        data_dir: Some(data_root.display().to_string()),
+        account: Some(account.into()),
+        backfill_hours: 24,
+        include_groups: true,
+        include_private: false,
+        allowed_chats: Vec::new(),
+        manual_key: Some(passphrase.into()),
+        initial_media_key: None,
+    });
+    let telemetry = Arc::new(WxTelemetry::default());
+    let engine = CollectorEngine {
+        cfg,
+        state_pool: state_pool.clone(),
+        outbox_pool: outbox_pool.clone(),
+        telemetry,
+        key_cache: Mutex::new(DerivedDbKeyCache::new()),
+        manual_key: Mutex::new(Some(passphrase.into())),
+        media_key: Mutex::new(None),
+        last_mtimes: Mutex::new(HashMap::new()),
+        contacts_cache: Mutex::new(None),
+        key_source: Mutex::new(KeySource::None),
+    };
+
+    let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    engine
+        .run_key_discovery_and_sync(false, &shutdown_rx)
+        .await
+        .unwrap();
+
+    // 仅 message_0.db 的 10 条近期消息入队；message_1.db 历史归档 0 条入队
+    let stats = outbox::stats(&outbox_pool).await.unwrap();
+    assert_eq!(stats.pending, 10, "应仅入队 message_0.db 的 10 条近期消息");
+    let queued = outbox::due(&outbox_pool, now_ms() + 1000, 50)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 10);
+    for (idx, row) in queued.iter().enumerate() {
+        let v: Value = serde_json::from_str(&row.payload_json).unwrap();
+        let text = v["messages"][0]["text"].as_str().unwrap();
+        assert_eq!(text, format!("recent-msg-{}", idx + 1));
+    }
+
+    assert_eq!(
+        state::load_msg_cursor(
+            &state_pool,
+            account,
+            &format!("message/message_0.db:{shard}")
+        )
+        .await
+        .unwrap(),
+        Some(10)
+    );
+    assert_eq!(
+        state::load_msg_cursor(
+            &state_pool,
+            account,
+            &format!("message/message_1.db:{shard}")
+        )
+        .await
+        .unwrap(),
+        Some(200)
+    );
+
+    state_pool.close().await;
+    outbox_pool.close().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn stop_graceful_exits_promptly_when_server_is_blackhole() {
+    let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh_addr = blackhole.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = blackhole.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let base = std::env::temp_dir().join(format!(
+        "flashhub-wx-stop-blackhole-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let data_dir = base.join("missing_wx_data");
+    std::fs::create_dir_all(&base).unwrap();
+
+    let outbox_db = base.join("wx-outbox.sqlite");
+    {
+        let pool = store::open(&outbox_db).await.unwrap();
+        outbox::init(&pool).await.unwrap();
+        outbox::enqueue(&pool, "wx:acc:shard:1", "{}", now_ms())
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    let cfg = WxCollectorConfig {
+        server: format!("http://{bh_addr}"),
+        collector_token: "tok-blackhole".into(),
+        bearer_token: None,
+        state_db: base.join("wx-state.sqlite"),
+        outbox_db,
+        work_dir: base.join("wx-work"),
+        data_dir: Some(data_dir.display().to_string()),
+        account: Some("wxid_bh".into()),
+        backfill_hours: 24,
+        include_groups: true,
+        include_private: false,
+        allowed_chats: Vec::new(),
+        manual_key: None,
+        initial_media_key: None,
+    };
+
+    let handle = crate::start_wx_collector(cfg).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(4), handle.stop_graceful())
+        .await
+        .expect("stop_graceful 必须在 4 秒内完成");
+
+    accept_task.abort();
     let _ = std::fs::remove_dir_all(&base);
 }

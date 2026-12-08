@@ -6,7 +6,7 @@ use crate::key::KeySource;
 
 use super::page::{DerivedDbKeys, SALT_SIZE};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DerivedDbKeyCache {
     entries: HashMap<(String, String, [u8; SALT_SIZE]), DerivedDbKeys>,
     sources: HashMap<(String, String, [u8; SALT_SIZE]), KeySource>,

@@ -163,9 +163,9 @@
 | `start_onebot_instance` | `{ id }` | `Promise<DesktopCollectorsStatus>` | 启动指定 ID 的 OneBot v11 实例 |
 | `stop_onebot_instance` | `{ id }` | `Promise<DesktopCollectorsStatus>` | 优雅停止指定 ID 的 OneBot v11 实例并释放端口与 SQLite WAL |
 | `get_onebot_logs` | `{ id }` | `Promise<string[]>` | 返回指定实例最近 80 条已脱敏的运行日志 |
-| `save_wechat_config` | `{ config: WechatConfigInput }` | `Promise<DesktopPublicConfig>` | 校验并保存微信采集配置（空 `collector_token` 保留原值，`clear_collector_token: true` 清空，返回脱敏配置） |
+| `save_wechat_config` | `{ config: WechatConfigInput }` | `Promise<DesktopPublicConfig>` | 校验并保存微信采集配置（`enabled` 可省略以保留当前启用状态，开启 `auto_start` 自动置 `enabled=true`；空 `collector_token` 保留原值，`clear_collector_token: true` 清空，返回脱敏配置；运行中默认热重启，仅切到 `wx-bridge`、显式 `enabled=false` 或鉴权失效时停机） |
 | `start_wechat_collector` | 无 | `Promise<DesktopCollectorsStatus>` | 启动微信 4.2.x 原生只读增量采集器 |
-| `stop_wechat_collector` | 无 | `Promise<DesktopCollectorsStatus>` | 优雅停止微信原生采集器并释放本地 SQLite 连接池 |
+| `stop_wechat_collector` | 无 | `Promise<DesktopCollectorsStatus>` | 优雅停止微信原生采集器（有界 ≤3 秒停机并释放本地 SQLite 连接池） |
 | `rescan_wechat_keys` | `{ payload: { manual_key } }` | `Promise<DesktopCollectorsStatus>` | 重扫微信进程内存/静态常量，或导入仅驻留内存的 `manual_key` 立即验真 |
 | `capture_wechat_media_key` | 无 | `Promise<DesktopCollectorsStatus>` | 按需从只读内存捕获微信 16 字节图片解密密钥（运行中或未启动态均可调用，仅驻留内存） |
 | `get_wechat_logs` | 无 | `Promise<string[]>` | 返回最近 80 条已脱敏的微信采集运行日志 |

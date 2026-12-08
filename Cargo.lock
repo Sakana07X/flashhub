@@ -1237,7 +1237,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "flash-hub-cli"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "flash-hub-core",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "flash-hub-collector-wx"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "anyhow",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "flash-hub-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "hex",
@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "flash-hub-desktop"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "flash-hub-collector-wx",
  "flash-hub-core",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "flash-hub-relay"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "flash-hub-server"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "axum",
