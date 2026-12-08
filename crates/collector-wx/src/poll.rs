@@ -202,14 +202,18 @@ impl CollectorEngine {
         if *shutdown_rx.borrow() {
             return HashMap::new();
         }
-        let mut cache = self.key_cache.lock().await;
         let manual = self.manual_key.lock().await.clone();
 
-        // 若未强制重扫且缓存已有有效命中，直接对现有库核对一次（仅读首页 4KB 并校验缓存 salt）
-        if !force_rescan && !cache.is_empty() {
+        // 若未强制重扫且缓存已有有效命中，短锁克隆快照并在 spawn_blocking 后短锁回写合并
+        let cached_snapshot = if !force_rescan {
+            let guard = self.key_cache.lock().await;
+            (!guard.is_empty()).then(|| guard.clone())
+        } else {
+            None
+        };
+        if let Some(mut cache_snap) = cached_snapshot {
             let acc_owned = account.to_string();
             let db_files = disc.db_files.clone();
-            let mut cache_snap = cache.clone();
             if let Ok((report, next_cache)) = tokio::task::spawn_blocking(move || {
                 let report =
                     verify_candidates_against_dbs(&acc_owned, &db_files, &[], &mut cache_snap);
@@ -217,7 +221,7 @@ impl CollectorEngine {
             })
             .await
             {
-                *cache = next_cache;
+                self.key_cache.lock().await.merge_from(&next_cache);
                 if !report.verified_dbs.is_empty() {
                     if report.key_source != KeySource::None {
                         *self.key_source.lock().await = report.key_source;
@@ -239,7 +243,7 @@ impl CollectorEngine {
                 Ok(cands) => {
                     let acc_owned = account.to_string();
                     let db_files = disc.db_files.clone();
-                    let mut cache_snap = cache.clone();
+                    let mut cache_snap = self.key_cache.lock().await.clone();
                     if let Ok((report, next_cache)) = tokio::task::spawn_blocking(move || {
                         let report = verify_candidates_against_dbs(
                             &acc_owned,
@@ -251,7 +255,7 @@ impl CollectorEngine {
                     })
                     .await
                     {
-                        *cache = next_cache;
+                        self.key_cache.lock().await.merge_from(&next_cache);
                         if !report.verified_dbs.is_empty() {
                             *self.key_source.lock().await = KeySource::Manual;
                             self.telemetry.push_log(format!(
@@ -282,7 +286,7 @@ impl CollectorEngine {
             let wechat_version = disc.wechat_version.clone();
             let db_files = disc.db_files.clone();
             let acc_owned = account.to_string();
-            let mut cache_snap = cache.clone();
+            let mut cache_snap = self.key_cache.lock().await.clone();
 
             if let Ok((report_opt, next_cache)) = tokio::task::spawn_blocking(move || {
                 let db_salts = collect_db_salts(&db_files);
@@ -306,7 +310,7 @@ impl CollectorEngine {
             })
             .await
             {
-                *cache = next_cache;
+                self.key_cache.lock().await.merge_from(&next_cache);
                 if let Some(report) = report_opt
                     && !report.verified_dbs.is_empty()
                 {

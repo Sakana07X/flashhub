@@ -772,6 +772,14 @@ impl CollectorManager {
         data_dir_root: &Path,
     ) -> Result<(), String> {
         let _lifecycle_guard = self.wx_lifecycle_lock.lock().await;
+        self.start_wechat_collector_locked(cfg, data_dir_root).await
+    }
+
+    async fn start_wechat_collector_locked(
+        &self,
+        cfg: &DesktopConfig,
+        data_dir_root: &Path,
+    ) -> Result<(), String> {
         self.invalidate_wx_discovery_cache().await;
         let Some(server) = cfg.effective_server() else {
             return Err("请先配置有效的 FlashHub 服务器地址".to_string());
@@ -875,15 +883,16 @@ impl CollectorManager {
         explicit_disable: bool,
         data_dir_root: &Path,
     ) -> Result<(), String> {
+        let _lifecycle_guard = self.wx_lifecycle_lock.lock().await;
         self.invalidate_wx_discovery_cache().await;
-        if self.is_wechat_running().await {
+        if self.wx.lock().await.is_some() {
             let wx = cfg.wechat.normalized();
             let has_auth = !wx.collector_token.trim().is_empty() || self.has_session_token().await;
             if !explicit_disable && wx.mode == "native" && cfg.is_server_configured() && has_auth {
-                self.start_wechat_collector_in_dir(cfg, data_dir_root)
+                self.start_wechat_collector_locked(cfg, data_dir_root)
                     .await?;
             } else {
-                self.stop_wechat_collector().await;
+                self.stop_wechat_collector_locked().await;
             }
         }
         Ok(())

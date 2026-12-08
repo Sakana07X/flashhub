@@ -101,7 +101,7 @@ fn classify_http_error_chain(is_timeout: bool, is_connect: bool, parts: &[String
         || chain.contains("not valid")
         || chain.contains("invalid peer")
         || chain.contains("webpki")
-        || chain.contains("cert")
+        || chain.contains("x509")
     {
         "TLS 证书校验失败，请确认服务器 HTTPS 证书有效".to_string()
     } else if chain.contains("dns")
@@ -541,6 +541,18 @@ mod tests {
             &["invalid peer certificate: UnknownIssuer".into()],
         );
         assert!(cert.contains("TLS 证书校验失败"));
+
+        let x509_err =
+            classify_http_error_chain(false, true, &["x509: failed to parse trust anchor".into()]);
+        assert!(x509_err.contains("TLS 证书校验失败"));
+
+        let non_cert_substr = classify_http_error_chain(
+            false,
+            false,
+            &["error sending request for url (https://concert.example.org/uncertain)".into()],
+        );
+        assert!(!non_cert_substr.contains("TLS 证书校验失败"));
+        assert!(non_cert_substr.contains("请求服务端失败"));
 
         let dns = classify_http_error_chain(
             false,

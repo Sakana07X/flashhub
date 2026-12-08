@@ -73,4 +73,15 @@ impl DerivedDbKeyCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        for ((account, rel_path, salt), keys) in &other.entries {
+            let source = other
+                .sources
+                .get(&(account.clone(), rel_path.clone(), *salt))
+                .copied()
+                .unwrap_or(KeySource::None);
+            self.insert_with_source(account, rel_path, keys.clone(), source);
+        }
+    }
 }

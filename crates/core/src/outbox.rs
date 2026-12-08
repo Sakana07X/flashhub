@@ -453,4 +453,36 @@ mod tests {
             started.elapsed()
         );
     }
+
+    #[tokio::test]
+    async fn store_open_applies_wal_pragmas_on_every_connection() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "flashhub-store-pragma-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pool = db::open(&dir.join("p.sqlite")).await.expect("open");
+
+        // 并发借用两条连接，确保并非仅初始化那条连接生效，新连接也自动带上 WAL 限制
+        let mut c1 = pool.acquire().await.unwrap();
+        let mut c2 = pool.acquire().await.unwrap();
+        for conn in [&mut *c1, &mut *c2] {
+            let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit;")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            let ckpt: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint;")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(limit, 67_108_864);
+            assert_eq!(ckpt, 1000);
+        }
+        drop(c1);
+        drop(c2);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
