@@ -35,7 +35,7 @@ use poll::{CollectorEngine, run_watcher_loop};
 use sink::{WxTelemetry, run_forwarder_loop, run_heartbeat_loop};
 
 /// 微信原生采集器运行配置。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WxCollectorConfig {
     pub server: String,
     pub collector_token: String,
@@ -50,6 +50,35 @@ pub struct WxCollectorConfig {
     pub allowed_chats: Vec<String>,
     /// 仅驻留内存，绝不落盘或写入日志。
     pub manual_key: Option<String>,
+}
+
+impl std::fmt::Debug for WxCollectorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token_dbg = if self.collector_token.trim().is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        let key_dbg = self
+            .manual_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|_| "<redacted>");
+        f.debug_struct("WxCollectorConfig")
+            .field("server", &self.server)
+            .field("collector_token", &token_dbg)
+            .field("state_db", &self.state_db)
+            .field("outbox_db", &self.outbox_db)
+            .field("work_dir", &self.work_dir)
+            .field("data_dir", &self.data_dir)
+            .field("account", &self.account)
+            .field("backfill_hours", &self.backfill_hours)
+            .field("include_groups", &self.include_groups)
+            .field("include_private", &self.include_private)
+            .field("allowed_chats", &self.allowed_chats)
+            .field("manual_key", &key_dbg)
+            .finish()
+    }
 }
 
 /// 能力位（对应文档 §9 与桌面端 IPC）。

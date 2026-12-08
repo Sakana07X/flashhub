@@ -47,13 +47,13 @@ pub fn build_ingest_payload(account: &str, shard: &str, msg: &DecodedWxMessage) 
     (key, payload)
 }
 
-/// 对日志和错误文本严格脱敏：遮罩 `x'<hex>'`、64/96 位十六进制密钥与 `collector_token`。
+/// 对日志和错误文本严格脱敏：遮罩 `x'<hex>'`、任意 >=32 位十六进制密钥/盐值与 `collector_token`。
 pub fn sanitize_wx_log(raw: &str) -> String {
     let mut text = raw.to_string();
-    if let Ok(re_x) = Regex::new(r"(?i)x'[0-9a-f]{32,}'") {
+    if let Ok(re_x) = Regex::new(r"(?i)x'[0-9a-f]{16,}'") {
         text = re_x.replace_all(&text, "x'***'").into_owned();
     }
-    if let Ok(re_hex) = Regex::new(r"(?i)\b[0-9a-f]{64,96}\b") {
+    if let Ok(re_hex) = Regex::new(r"(?i)\b[0-9a-f]{32,}\b") {
         text = re_hex.replace_all(&text, "[REDACTED_HEX]").into_owned();
     }
     if let Ok(re_tok) = Regex::new(r"(?i)(collector_token|x-collector-token)\s*[:=]\s*[^\s,;]+") {

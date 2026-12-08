@@ -106,6 +106,7 @@ async fn inspect_pool(pool: &sqlx::SqlitePool) -> anyhow::Result<MessageDbInspec
         let mut user_col = None;
         for c in cols {
             if let Ok(name) = c.try_get::<String, _>("name")
+                && is_safe_sql_ident(&name)
                 && matches!(name.to_ascii_lowercase().as_str(), "user_name" | "username")
             {
                 user_col = Some(name);
@@ -152,7 +153,9 @@ async fn inspect_pool(pool: &sqlx::SqlitePool) -> anyhow::Result<MessageDbInspec
         let mut raw_cols = Vec::new();
         let mut lower_map: HashMap<String, String> = HashMap::new();
         for r in cols_rows {
-            if let Ok(name) = r.try_get::<String, _>("name") {
+            if let Ok(name) = r.try_get::<String, _>("name")
+                && is_safe_sql_ident(&name)
+            {
                 lower_map.insert(name.to_ascii_lowercase(), name.clone());
                 raw_cols.push(name);
             }

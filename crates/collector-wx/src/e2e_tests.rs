@@ -636,12 +636,35 @@ fn decode_and_log_sanitization_helpers_work() {
     );
 
     let secret96 = format!("{}{}", "ab".repeat(32), "cd".repeat(16));
+    let hex32 = "12".repeat(16);
+    let hex128 = "34".repeat(64);
     let dirty = format!(
-        "key=x'{secret96}' collector_token=my-secret-tok raw={}",
+        "key=x'{secret96}' collector_token=my-secret-tok raw64={} salt32={hex32} long128={hex128}",
         "ef".repeat(32)
     );
     let clean = sanitize_wx_log(&dirty);
     assert!(!clean.contains("abab"));
     assert!(!clean.contains("my-secret-tok"));
     assert!(!clean.contains("efef"));
+    assert!(!clean.contains(&hex32));
+    assert!(!clean.contains(&hex128));
+
+    let cfg = WxCollectorConfig {
+        server: "https://hub.example.org".into(),
+        collector_token: "super-secret-collector-tok".into(),
+        state_db: std::path::PathBuf::from("wx-state.sqlite"),
+        outbox_db: std::path::PathBuf::from("wx-outbox.sqlite"),
+        work_dir: std::path::PathBuf::from("wx-work"),
+        data_dir: None,
+        account: None,
+        backfill_hours: 24,
+        include_groups: true,
+        include_private: false,
+        allowed_chats: Vec::new(),
+        manual_key: Some("deadbeef-secret-passphrase".into()),
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("super-secret-collector-tok"));
+    assert!(!dbg.contains("deadbeef-secret-passphrase"));
+    assert!(dbg.contains("<redacted>"));
 }

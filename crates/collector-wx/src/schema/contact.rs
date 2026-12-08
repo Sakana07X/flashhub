@@ -82,7 +82,9 @@ async fn load_from_pool(pool: &sqlx::SqlitePool) -> anyhow::Result<ContactBook> 
             .await?;
         let mut col_map: HashMap<String, String> = HashMap::new();
         for r in cols_rows {
-            if let Ok(name) = r.try_get::<String, _>("name") {
+            if let Ok(name) = r.try_get::<String, _>("name")
+                && is_safe_sql_ident(&name)
+            {
                 col_map.insert(name.to_ascii_lowercase(), name);
             }
         }

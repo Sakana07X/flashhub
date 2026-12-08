@@ -28,9 +28,12 @@ pub fn parse_key_literal(raw: &str) -> Option<KeyCandidate> {
         return None;
     }
 
-    // x'<96hex>' 或 x'<64hex>'
-    if (trimmed.starts_with("x'") || trimmed.starts_with("X'")) && trimmed.ends_with('\'') {
-        let inner = &trimmed[2..trimmed.len() - 1];
+    // x'<96hex>' 或 x'<64hex>'（零切片 panic）
+    if let Some(rest) = trimmed
+        .strip_prefix("x'")
+        .or_else(|| trimmed.strip_prefix("X'"))
+        && let Some(inner) = rest.strip_suffix('\'')
+    {
         if inner.len() == 96
             && let Some((enc_key, salt)) = decode_hex_48(inner)
         {
@@ -185,5 +188,25 @@ mod tests {
 
         let c4 = parse_manual_key_input("my-passphrase").unwrap();
         assert!(matches!(c4[0], KeyCandidate::Passphrase { .. }));
+
+        // 边界畸形字面量绝不发生切片 panic
+        for edge in ["x'", "X'", "x''", "X''"] {
+            assert!(parse_key_literal(edge).is_none());
+        }
+        assert!(parse_manual_key_input(r#"{"message_0.db":"x'"}"#).is_err());
+        assert!(parse_manual_key_input(r#"{"message_0.db":"X'"}"#).is_err());
+        assert!(parse_manual_key_input(r#"{"message_0.db":"x''"}"#).is_err());
+        assert!(matches!(
+            parse_manual_key_input("x'").unwrap()[0],
+            KeyCandidate::Passphrase { .. }
+        ));
+        assert!(matches!(
+            parse_manual_key_input("X'").unwrap()[0],
+            KeyCandidate::Passphrase { .. }
+        ));
+        assert!(matches!(
+            parse_manual_key_input("x''").unwrap()[0],
+            KeyCandidate::Passphrase { .. }
+        ));
     }
 }

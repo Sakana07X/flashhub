@@ -290,17 +290,14 @@ impl CollectorManager {
         let cfg = load_current_config();
         let server_configured = cfg.is_server_configured();
 
-        let (handles_snapshot, errs_snapshot) = {
+        let handles_snapshot = {
             let guard = self.instances.lock().await;
-            let errs = self.instance_errors.lock().await;
-            (
-                guard
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                    .collect::<HashMap<_, _>>(),
-                errs.clone(),
-            )
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect::<HashMap<_, _>>()
         };
+        let errs_snapshot = self.instance_errors.lock().await.clone();
 
         let mut onebot_instances = Vec::with_capacity(cfg.onebot_instances.len());
         for raw_inst in &cfg.onebot_instances {
