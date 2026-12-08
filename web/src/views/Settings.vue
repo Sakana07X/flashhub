@@ -98,6 +98,16 @@ function onTabKeydown(e: KeyboardEvent, index: number) {
   }
 }
 
+function normalizeInvalidTabQuery() {
+  const raw = route.query.tab
+  if (raw === undefined) return
+  const parsed = parseSettingsTab(raw)
+  const rawSingle = Array.isArray(raw) ? raw[0] : raw
+  if (rawSingle !== parsed) {
+    void router.replace({ query: { ...route.query, tab: parsed } })
+  }
+}
+
 watch(
   () => route.query.tab,
   (raw) => {
@@ -105,6 +115,7 @@ watch(
     if (next !== activeTab.value) {
       activeTab.value = next
     }
+    normalizeInvalidTabQuery()
   },
 )
 
@@ -750,6 +761,7 @@ async function onConfirmApplyServerUpdate() {
 }
 
 onMounted(() => {
+  normalizeInvalidTabQuery()
   void load()
   void loadDevices()
   void loadServerUpdate()

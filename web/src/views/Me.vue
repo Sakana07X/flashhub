@@ -148,6 +148,15 @@ onMounted(async () => {
   }
   if (st.status === 'fulfilled' && st.value && !disposed) {
     syncDesktopStatus(st.value)
+  } else if (st.status === 'rejected' && !disposed) {
+    updateErr.value = formatDesktopError(st.reason, '读取桌面客户端更新状态失败')
+  }
+  if (!disposed && !updateErr.value) {
+    if (cfg.status === 'rejected') {
+      updateErr.value = formatDesktopError(cfg.reason, '读取桌面客户端配置失败')
+    } else if (ver.status === 'rejected') {
+      updateErr.value = formatDesktopError(ver.reason, '读取桌面客户端版本失败')
+    }
   }
   if (disposed) return
   const unlisten = await listenDesktopUpdateAvailable((status) => {

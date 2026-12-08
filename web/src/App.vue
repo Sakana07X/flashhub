@@ -218,7 +218,11 @@ async function onRetryReconnect() {
 
 async function onSwitchServer() {
   if (tauriDesktop) {
-    await openServerSetup()
+    try {
+      await openServerSetup()
+    } catch {
+      void router.push('/setup')
+    }
   } else {
     void router.push('/setup')
   }

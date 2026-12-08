@@ -54,9 +54,13 @@ onMounted(async () => {
   const [cfgRes, verRes] = await Promise.allSettled([getDesktopConfig(), getAppVersion()])
   if (cfgRes.status === 'fulfilled' && cfgRes.value) {
     serverUrl.value = cfgRes.value.server ?? ''
+  } else if (cfgRes.status === 'rejected') {
+    err.value = formatDesktopError(cfgRes.reason, '读取已保存的服务器配置失败')
   }
   if (verRes.status === 'fulfilled' && verRes.value) {
     appVersion.value = verRes.value
+  } else if (verRes.status === 'rejected' && !err.value) {
+    err.value = formatDesktopError(verRes.reason, '读取客户端版本信息失败')
   }
 })
 

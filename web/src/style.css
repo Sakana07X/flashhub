@@ -162,6 +162,30 @@ body {
   box-shadow: var(--glass-shadow-hover);
 }
 
+@property --tab-fade-start {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --tab-fade-end {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes tab-reveal-fade-start {
+  to {
+    --tab-fade-start: var(--tab-fade-size);
+  }
+}
+
+@keyframes tab-hide-fade-end {
+  from {
+    --tab-fade-end: var(--tab-fade-size);
+  }
+}
+
 @layer components {
   .btn {
     display: inline-flex;
@@ -226,17 +250,30 @@ body {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .tab-list-scroll {
+    --tab-fade-size: 2rem;
     display: flex;
     flex-wrap: nowrap;
     align-items: center;
     gap: 4px;
     overflow-x: auto;
     scroll-snap-type: inline proximity;
+    scroll-padding-inline: var(--tab-fade-size);
     scrollbar-width: none;
     padding: 4px;
     border-radius: 12px;
     border: 1px solid var(--line);
     background: var(--field-bg);
+  }
+  @supports (animation-timeline: scroll(self inline)) {
+    .tab-list-scroll {
+      mask:
+        linear-gradient(#000, #000) no-clip subtract,
+        linear-gradient(to right, #000, transparent) 0 0 / var(--tab-fade-start) 100% no-repeat no-clip,
+        linear-gradient(to right, transparent, #000) 100% 0 / var(--tab-fade-end) 100% no-repeat no-clip;
+      animation: tab-reveal-fade-start linear both, tab-hide-fade-end linear both;
+      animation-timeline: scroll(self inline);
+      animation-range: 0 var(--tab-fade-size), calc(100% - var(--tab-fade-size)) 100%;
+    }
   }
   .tab-list-scroll::-webkit-scrollbar {
     display: none;

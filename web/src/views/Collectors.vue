@@ -540,9 +540,7 @@ async function loadAll() {
       err.value = formatDesktopError(e, '读取采集中心状态失败')
     }
   } finally {
-    if (reqSeq === syncSeq) {
-      loading.value = false
-    }
+    loading.value = false
   }
 }
 
@@ -688,6 +686,9 @@ async function onConfirmDelete(rt: OneBotInstanceStatus) {
         onebot_instances: status.value.onebot_instances.filter((item) => item.id !== rt.id),
       }
     }
+    const nextBusy = { ...busyIds.value }
+    delete nextBusy[rt.id]
+    busyIds.value = nextBusy
     const nextExpanded = { ...expandedLogIds.value }
     delete nextExpanded[rt.id]
     expandedLogIds.value = nextExpanded
@@ -703,8 +704,12 @@ async function onConfirmDelete(rt: OneBotInstanceStatus) {
     msg.value = `已删除实例「${rt.name || rt.id}」`
 
     const refreshSeq = ++syncSeq
-    const st = await getCollectorsStatus()
-    if (st && refreshSeq === syncSeq) status.value = st
+    try {
+      const st = await getCollectorsStatus()
+      if (st && refreshSeq === syncSeq) status.value = st
+    } catch {
+      /* 删除已落盘，状态刷新失败交由后台轮询恢复 */
+    }
   } catch (e: unknown) {
     err.value = formatDesktopError(e, `删除实例「${rt.name || rt.id}」失败`)
   } finally {
@@ -787,7 +792,6 @@ async function openWechatConfigForToken(guideMessage?: string) {
   }
   if (guideMessage) {
     wechatFormErr.value = guideMessage
-    err.value = guideMessage
   } else {
     wechatFormErr.value = ''
   }
@@ -2111,7 +2115,7 @@ onUnmounted(() => {
 
           <!-- 未配置采集令牌快捷引导 -->
           <div
-            v-if="!wechatStatus.configured"
+            v-if="wechatStatus.mode === 'native' && !wechatStatus.configured"
             class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px]"
             style="border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)"
           >
