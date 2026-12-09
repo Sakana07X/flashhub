@@ -151,7 +151,7 @@ async function onForceConnect() {
 </script>
 
 <template>
-  <div class="relative z-10 grid min-h-dvh place-items-center p-6">
+  <div class="relative z-10 grid min-h-[calc(100dvh-var(--titlebar-h,0px))] place-items-center p-6">
     <button
       class="glass glass-clear glass-hover theme-fab"
       type="button"

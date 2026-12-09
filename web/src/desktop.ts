@@ -1,3 +1,4 @@
+import { ref } from 'vue'
 import type { UpdateMode } from './api'
 
 export type { UpdateMode }
@@ -170,6 +171,7 @@ export interface OneBotInstanceStatus {
 export interface DesktopPublicConfig {
   configured: boolean
   server: string | null
+  custom_titlebar?: boolean
   relay: RelayPublicConfig
   onebot_instances?: OneBotInstancePublicConfig[]
   wechat: WechatPublicConfig
@@ -537,5 +539,96 @@ export async function sendDesktopNotification(title: string, body: string): Prom
     return Boolean(await invoke<boolean>('send_desktop_notification', { title, body }))
   } catch {
     return false
+  }
+}
+
+export const customTitlebarEnabled = ref(false)
+let customTitlebarChecked = false
+
+function applyTitlebarHeightVar(enabled: boolean) {
+  if (typeof document === 'undefined') return
+  document.documentElement.style.setProperty('--titlebar-h', enabled ? '38px' : '0px')
+}
+
+export async function detectCustomTitlebar(force = false): Promise<boolean> {
+  if (!isTauriEnv()) {
+    customTitlebarEnabled.value = false
+    applyTitlebarHeightVar(false)
+    return false
+  }
+  if (customTitlebarChecked && !force) {
+    return customTitlebarEnabled.value
+  }
+  customTitlebarChecked = true
+  try {
+    const cfg = await getDesktopConfig()
+    const enabled = cfg?.custom_titlebar === true
+    customTitlebarEnabled.value = enabled
+    applyTitlebarHeightVar(enabled)
+    return enabled
+  } catch {
+    customTitlebarEnabled.value = false
+    applyTitlebarHeightVar(false)
+    return false
+  }
+}
+
+export async function windowStartDragging(): Promise<void> {
+  const invoke = getInvoke()
+  if (!invoke) return
+  try {
+    await invoke<void>('window_start_dragging')
+  } catch {
+    /* 兼容非桌面或旧版桌面壳 */
+  }
+}
+
+export async function windowMinimize(): Promise<void> {
+  const invoke = getInvoke()
+  if (!invoke) return
+  try {
+    await invoke<void>('window_minimize')
+  } catch {
+    /* 兼容非桌面或旧版桌面壳 */
+  }
+}
+
+export async function windowToggleMaximize(): Promise<boolean> {
+  const invoke = getInvoke()
+  if (!invoke) return false
+  try {
+    return Boolean(await invoke<boolean>('window_toggle_maximize'))
+  } catch {
+    return false
+  }
+}
+
+export async function windowIsMaximized(): Promise<boolean> {
+  const invoke = getInvoke()
+  if (!invoke) return false
+  try {
+    return Boolean(await invoke<boolean>('window_is_maximized'))
+  } catch {
+    return false
+  }
+}
+
+export async function windowClose(): Promise<void> {
+  const invoke = getInvoke()
+  if (!invoke) return
+  try {
+    await invoke<void>('window_close')
+  } catch {
+    /* 兼容非桌面或旧版桌面壳 */
+  }
+}
+
+export async function setDesktopWindowTheme(theme: 'light' | 'dark' | 'system'): Promise<void> {
+  const invoke = getInvoke()
+  if (!invoke) return
+  try {
+    await invoke<void>('set_window_theme', { theme })
+  } catch {
+    /* 兼容非桌面或旧版桌面壳 */
   }
 }

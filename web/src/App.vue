@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Download,
+  LogOut,
   Menu,
   RefreshCw,
   Server,
@@ -23,6 +24,8 @@ import {
 } from './api'
 import {
   DESKTOP_NOTIFICATION_CONFIG_EVENT,
+  customTitlebarEnabled,
+  detectCustomTitlebar,
   getDesktopConfig,
   getUpdateStatus,
   isTauriEnv,
@@ -45,6 +48,7 @@ import {
   retryReconnect,
 } from './offline'
 import { cycleTheme, themeLabel } from './theme'
+import DesktopTitlebar from './components/DesktopTitlebar.vue'
 import ThemeIcon from './components/ThemeIcon.vue'
 
 const route = useRoute()
@@ -262,6 +266,7 @@ function stopImportantPoller(resetState = false) {
 
 onMounted(() => {
   if (tauriDesktop) {
+    void detectCustomTitlebar()
     window.addEventListener(DESKTOP_NOTIFICATION_CONFIG_EVENT, onNotificationConfigChanged)
     if (!bare.value && !localOffline && !offlineState.active && getToken()) {
       void syncDesktopSessionWithServer()
@@ -360,24 +365,27 @@ function logout() {
 </script>
 
 <template>
-  <div class="relative min-h-dvh">
+  <div class="relative min-h-dvh pt-[var(--titlebar-h,0px)]">
     <div class="aurora" aria-hidden="true" />
+    <DesktopTitlebar v-if="customTitlebarEnabled" :bare="bare" />
 
     <RouterView v-if="bare" />
 
-    <div v-else class="relative z-10 flex min-h-dvh">
+    <div v-else class="relative z-10 flex min-h-[calc(100dvh-var(--titlebar-h,0px))]">
       <!-- 桌面侧栏 -->
-      <aside class="hidden w-60 shrink-0 flex-col gap-2 p-4 md:sticky md:top-0 md:flex md:h-dvh md:overflow-hidden">
-        <div class="glass mb-2 flex shrink-0 items-center gap-3 px-4 py-3">
+      <aside
+        class="hidden w-60 shrink-0 flex-col gap-2 p-3.5 md:sticky md:top-[var(--titlebar-h,0px)] md:flex md:h-[calc(100dvh-var(--titlebar-h,0px))] md:overflow-hidden"
+      >
+        <div class="glass mb-1 flex shrink-0 items-center gap-3 px-3.5 py-3">
           <img src="/icon-192.png?v=4" alt="" class="h-9 w-9 shrink-0 rounded-[10px]" />
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5">
-              <span class="truncate text-sm font-semibold">FlashHub</span>
-              <span v-if="isAdmin" class="badge badge-accent">管理后台</span>
+            <div class="whitespace-nowrap text-[14.5px] leading-5 font-semibold tracking-tight">
+              FlashHub
             </div>
-            <div class="truncate text-[11px] muted">
-              {{ isAdmin ? '服务运维与配置' : '消息中枢' }}
+            <div v-if="isAdmin" class="mt-0.5 flex items-center gap-1.5">
+              <span class="badge badge-accent">管理后台</span>
             </div>
+            <div v-else class="mt-0.5 truncate text-[11px] muted">消息中枢</div>
           </div>
         </div>
 
@@ -394,11 +402,11 @@ function logout() {
           </RouterLink>
         </nav>
 
-        <div class="glass mt-auto flex shrink-0 flex-col gap-2 p-3">
+        <div class="glass mt-auto flex shrink-0 flex-col gap-2 p-2.5">
           <RouterLink
             v-if="!isAdmin"
             to="/admin/overview"
-            class="btn btn-primary min-h-[42px] w-full justify-between px-3.5"
+            class="btn btn-primary min-h-[40px] w-full justify-between px-3.5"
           >
             <span class="inline-flex items-center gap-2">
               <ShieldCheck class="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -415,30 +423,36 @@ function logout() {
           <RouterLink
             v-else
             to="/app/feed"
-            class="btn min-h-[42px] w-full justify-start gap-2 px-3.5"
+            class="btn min-h-[40px] w-full justify-start gap-2 px-3.5"
           >
             <ArrowLeft class="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>返回阅读端</span>
           </RouterLink>
 
-          <button
-            class="btn inline-flex min-h-[40px] w-full items-center justify-start gap-2"
-            type="button"
-            :aria-label="`外观：${themeLabel}`"
-            @click="cycleTheme"
-          >
-            <ThemeIcon />
-            <span>外观：{{ themeLabel }}</span>
-          </button>
+          <div class="grid gap-1.5" :class="localOffline ? 'grid-cols-1' : 'grid-cols-2'">
+            <button
+              class="btn min-h-[36px] w-full min-w-0 justify-center gap-1.5 px-2.5 text-[12px]"
+              type="button"
+              :aria-label="`外观：${themeLabel}`"
+              :title="`切换外观（当前：${themeLabel}）`"
+              @click="cycleTheme"
+            >
+              <ThemeIcon />
+              <span class="truncate">{{ themeLabel }}</span>
+            </button>
 
-          <button
-            v-if="!localOffline"
-            class="btn min-h-[40px] w-full"
-            type="button"
-            @click="logout"
-          >
-            退出登录
-          </button>
+            <button
+              v-if="!localOffline"
+              class="btn min-h-[36px] w-full min-w-0 justify-center gap-1.5 px-2.5 text-[12px]"
+              type="button"
+              aria-label="退出登录"
+              title="退出登录"
+              @click="logout"
+            >
+              <LogOut class="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+              <span>退出</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -610,13 +624,13 @@ function logout() {
         <div class="mb-1 flex items-center gap-3 px-2 py-2">
           <img src="/icon-192.png?v=4" alt="" class="h-9 w-9 shrink-0 rounded-[10px]" />
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5">
-              <span class="truncate text-sm font-semibold">FlashHub</span>
-              <span v-if="isAdmin" class="badge badge-accent">管理后台</span>
+            <div class="whitespace-nowrap text-[14.5px] leading-5 font-semibold tracking-tight">
+              FlashHub
             </div>
-            <div class="truncate text-[11px] muted">
-              {{ isAdmin ? '服务运维与配置' : '消息中枢' }}
+            <div v-if="isAdmin" class="mt-0.5 flex items-center gap-1.5">
+              <span class="badge badge-accent">管理后台</span>
             </div>
+            <div v-else class="mt-0.5 truncate text-[11px] muted">消息中枢</div>
           </div>
         </div>
 
@@ -660,24 +674,30 @@ function logout() {
             <span>返回阅读端</span>
           </RouterLink>
 
-          <button
-            class="btn inline-flex min-h-[44px] w-full items-center justify-start gap-2"
-            type="button"
-            :aria-label="`外观：${themeLabel}`"
-            @click="cycleTheme"
-          >
-            <ThemeIcon />
-            <span>外观：{{ themeLabel }}</span>
-          </button>
+          <div class="grid gap-2" :class="localOffline ? 'grid-cols-1' : 'grid-cols-2'">
+            <button
+              class="btn min-h-[44px] w-full min-w-0 justify-center gap-1.5 px-3 text-[13px]"
+              type="button"
+              :aria-label="`外观：${themeLabel}`"
+              :title="`切换外观（当前：${themeLabel}）`"
+              @click="cycleTheme"
+            >
+              <ThemeIcon />
+              <span class="truncate">{{ themeLabel }}</span>
+            </button>
 
-          <button
-            v-if="!localOffline"
-            class="btn min-h-[44px] w-full"
-            type="button"
-            @click="logout"
-          >
-            退出登录
-          </button>
+            <button
+              v-if="!localOffline"
+              class="btn min-h-[44px] w-full min-w-0 justify-center gap-1.5 px-3 text-[13px]"
+              type="button"
+              aria-label="退出登录"
+              title="退出登录"
+              @click="logout"
+            >
+              <LogOut class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
+              <span>退出</span>
+            </button>
+          </div>
         </div>
       </div>
     </dialog>

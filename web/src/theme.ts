@@ -1,4 +1,5 @@
 import { computed, ref } from 'vue'
+import { setDesktopWindowTheme } from './desktop'
 
 // 深浅模式：三态（system / light / dark），落 localStorage，首屏由 index.html 内联脚本先套一次防闪。
 export type Theme = 'system' | 'light' | 'dark'
@@ -46,6 +47,7 @@ function paint(t: Theme): void {
   root.style.colorScheme = v
   const meta = document.querySelector('meta[name="theme-color"]')
   if (meta) meta.setAttribute('content', v === 'light' ? '#EEF1F7' : '#0A0B0F')
+  void setDesktopWindowTheme(t === 'system' ? 'system' : v)
 }
 
 /** 切换并落盘；所有入口都走这里，视图里的选择状态会一起变 */

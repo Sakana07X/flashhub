@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { Radio } from 'lucide-vue-next'
+import { AlertTriangle, ArrowRight, Radio, RefreshCw } from 'lucide-vue-next'
 import {
   api,
   fmtTime,
@@ -32,22 +32,43 @@ const offlineMode = ref(false)
 const loading = ref(true)
 const err = ref('')
 
-const tiles = computed(() => {
+interface KpiTile {
+  label: string
+  value: number
+  hint: string
+  accent?: string
+  to?: string
+}
+
+const tiles = computed<KpiTile[]>(() => {
   if (offlineMode.value) {
     return [
-      { label: '缓存重要', value: important.value.length, hint: '本地快照' },
+      { label: '缓存重要', value: important.value.length, hint: '本地快照', accent: 'var(--accent)' },
       { label: '缓存推送', value: cachedPushCount.value, hint: '本地快照' },
       { label: '消息', value: 0, hint: '离线不可用' },
       { label: '待确认', value: 0, hint: '离线不可用' },
     ]
   }
   const s = st.value
+  const pendingSources = s?.pending_sources ?? 0
   return [
     { label: '消息', value: s?.messages ?? 0, hint: '已入库' },
-    { label: '重要', value: s?.important ?? 0, hint: '判定命中' },
-    { label: '待推送', value: s?.pending_push ?? 0, hint: '队列中' },
-    { label: '待确认', value: s?.pending_sources ?? 0, hint: '新来源' },
+    { label: '重要', value: s?.important ?? 0, hint: '判定命中', accent: 'var(--accent)' },
+    { label: '待推送', value: s?.pending_push ?? 0, hint: '队列中', accent: (s?.pending_push ?? 0) > 0 ? 'var(--accent-alt)' : undefined },
+    {
+      label: '待确认',
+      value: pendingSources,
+      hint: pendingSources > 0 ? '点击前往处理' : '新来源',
+      accent: pendingSources > 0 ? 'var(--warn)' : undefined,
+      to: pendingSources > 0 ? '/admin/sources' : undefined,
+    },
   ]
+})
+
+const hasLlmDiag = computed(() => {
+  const llm = st.value?.llm
+  if (!llm) return false
+  return Boolean((llm.last_error && llm.last_error.trim()) || llm.failed > 0)
 })
 
 const onebotInstances = computed<OneBotOnlineInstance[]>(() => st.value?.onebot?.instances ?? [])
@@ -217,27 +238,84 @@ onMounted(load)
           }}
         </p>
       </div>
-      <button class="btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
+      <button class="btn min-h-[38px] shrink-0" type="button" :disabled="loading" @click="load">
+        <RefreshCw class="h-4 w-4 shrink-0" :class="{ 'animate-spin': loading }" aria-hidden="true" />
+        <span>{{ loading ? '刷新中…' : '刷新' }}</span>
+      </button>
     </header>
 
-    <p v-if="err" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
+    <p v-if="err" role="alert" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">{{ err }}</p>
 
     <section class="stagger grid grid-cols-2 gap-3 md:grid-cols-4">
-      <article v-for="t in tiles" :key="t.label" class="glass lift px-4 py-3">
-        <p class="text-[11px] muted">{{ t.label }}</p>
-        <p class="mt-1 text-2xl font-semibold"><CountUp :value="t.value" /></p>
-        <p class="mt-0.5 text-[11px] muted">{{ t.hint }}</p>
-      </article>
+      <component
+        :is="t.to ? RouterLink : 'article'"
+        v-for="t in tiles"
+        :key="t.label"
+        :to="t.to"
+        class="glass lift block px-4 py-3.5"
+        :class="t.to ? 'glass-hover cursor-pointer' : ''"
+      >
+        <div class="flex items-center justify-between gap-1.5">
+          <p class="text-[11.5px] font-medium muted">{{ t.label }}</p>
+          <ArrowRight v-if="t.to" class="h-3.5 w-3.5 shrink-0" :style="{ color: t.accent || 'var(--fg-mute)' }" aria-hidden="true" />
+        </div>
+        <p
+          class="mt-1.5 text-2xl leading-none font-semibold tracking-tight tabular-nums"
+          :style="t.accent ? { color: t.accent } : undefined"
+        >
+          <CountUp :value="t.value" />
+        </p>
+        <p class="mt-1.5 text-[11px] muted">{{ t.hint }}</p>
+      </component>
     </section>
 
-    <section v-if="pipeline.length" class="glass px-4 py-4">
+    <section v-if="pipeline.length" class="glass space-y-3 px-4 py-4">
       <h2 class="text-[13px] font-medium">处理管道</h2>
-      <dl class="stagger mt-3 grid grid-cols-2 gap-x-6 gap-y-2 md:grid-cols-4">
+      <dl class="stagger grid grid-cols-2 gap-x-6 gap-y-2 md:grid-cols-4">
         <div v-for="p in pipeline" :key="p.k" class="flex items-baseline justify-between gap-2">
           <dt class="text-[12px] muted">{{ p.k }}</dt>
-          <dd class="text-sm tabular-nums"><CountUp :value="p.v" :duration="260" /></dd>
+          <dd
+            class="text-sm font-medium tabular-nums"
+            :style="p.k === 'LLM 失败' && p.v > 0 ? { color: 'var(--warn)' } : undefined"
+          >
+            <CountUp :value="p.v" :duration="260" />
+          </dd>
         </div>
       </dl>
+
+      <div
+        v-if="hasLlmDiag"
+        role="status"
+        class="rounded-xl border px-3.5 py-3 text-[12.5px]"
+        style="border-color: var(--warn-line); background: var(--warn-bg)"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 font-medium" style="color: var(--warn)">
+            <AlertTriangle class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>最近 LLM 调用失败</span>
+            <span v-if="st?.llm?.last_error_at" class="text-[11px] font-normal tabular-nums opacity-85">
+              · {{ fmtTime(st.llm.last_error_at) }}
+            </span>
+          </div>
+          <RouterLink
+            to="/admin/settings?tab=model"
+            class="inline-flex items-center gap-1 text-[12px] font-medium underline underline-offset-2"
+            style="color: var(--warn)"
+          >
+            <span>前往检查模型配置</span>
+            <ArrowRight class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          </RouterLink>
+        </div>
+        <p
+          v-if="st?.llm?.last_error"
+          class="mt-1.5 break-all font-mono text-[11.5px] leading-5 dim"
+        >
+          {{ st.llm.last_error }}
+        </p>
+        <p v-else class="mt-1 text-[12px] dim">
+          累计失败 {{ st?.llm?.failed ?? 0 }} 次，请检查模型接口地址、模型名称与 API Key 是否有效。
+        </p>
+      </div>
     </section>
 
     <!-- OneBot v11 连接实例实时在线态 -->

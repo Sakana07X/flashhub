@@ -36,7 +36,7 @@
   --lg-glass: rgba(26, 30, 44, 0.34);
 
   /* rim：边缘受光 */
-  --lg-rim: 1.4px;
+  --lg-rim: 1.2px;
   --lg-rim-gain: 2.1;
   --lg-rim-saturate: 210%;
   --lg-rim-blur: 0.4px;
@@ -61,19 +61,20 @@
 :root[data-theme='light'] {
   --lg-blur: 14px;
   --lg-blur-soft: 10px;
-  --lg-saturate: 250%;
-  --lg-glass: rgba(255, 255, 255, 0.16);
-  --lg-rim-gain: 1.35;
-  --lg-rim-saturate: 150%;
-  --lg-rim-shine: 0.86;
-  --lg-glass-dispersion: 0.55;
-  --lg-glass-bend: 0.45;
+  --lg-saturate: 220%;
+  --lg-glass: rgba(255, 255, 255, 0.34);
+  --lg-rim: 1px;
+  --lg-rim-gain: 1.25;
+  --lg-rim-saturate: 140%;
+  --lg-rim-shine: 0.78;
+  --lg-glass-dispersion: 0.42;
+  --lg-glass-bend: 0.35;
   --lg-shadow:
-    0 1px 2px rgba(16, 24, 40, 0.06),
-    0 8px 24px rgba(16, 24, 40, 0.1);
+    0 1px 2px rgba(16, 24, 40, 0.05),
+    0 8px 24px rgba(16, 24, 40, 0.08);
   --lg-shadow-hover:
-    0 2px 4px rgba(16, 24, 40, 0.08),
-    0 14px 40px rgba(16, 24, 40, 0.16);
+    0 2px 4px rgba(16, 24, 40, 0.07),
+    0 14px 36px rgba(16, 24, 40, 0.13);
 }
 
 /* ── 玻璃本体 ───────────────────────────────────────────────────────────── */
@@ -256,10 +257,9 @@
 :root[data-theme='light'] .glass-soft {
   box-shadow:
     var(--lg-shadow),
-    0 0 0 1px rgba(15, 19, 27, 0.1),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.6),
-    inset 0 1px 0 rgba(255, 255, 255, 0.85),
-    inset 0 -1px 0 rgba(15, 19, 27, 0.06);
+    0 0 0 1px rgba(15, 19, 27, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.78),
+    inset 0 -1px 0 rgba(15, 19, 27, 0.05);
 }
 
 /* ── 交互：悬停抬升并把镜面光转过去 */

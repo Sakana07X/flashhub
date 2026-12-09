@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Inbox as InboxIcon,
   RefreshCw,
   RotateCcw,
   Search as SearchIcon,
@@ -358,7 +359,7 @@ onMounted(async () => {
         </p>
       </div>
       <button
-        class="btn min-h-[44px] shrink-0"
+        class="btn min-h-[38px] shrink-0"
         type="button"
         :disabled="loading"
         @click="load(true)"
@@ -410,7 +411,7 @@ onMounted(async () => {
       <form class="space-y-2.5" @submit.prevent="onFilterChange">
         <div class="flex flex-wrap items-center gap-2">
           <div
-            class="tab-list tab-list-3 min-w-[210px] flex-1 sm:flex-none sm:w-[240px]"
+            class="seg-control min-w-[204px] flex-1 sm:flex-none sm:w-[228px]"
             role="group"
             aria-label="处理状态筛选"
           >
@@ -418,8 +419,7 @@ onMounted(async () => {
               v-for="t in handledTabs"
               :key="t.value"
               type="button"
-              class="tab-btn min-h-[38px] text-[12px]"
-              :aria-selected="handledFilter === t.value"
+              class="seg-btn"
               :aria-pressed="handledFilter === t.value"
               @click="selectHandled(t.value)"
             >
@@ -427,17 +427,23 @@ onMounted(async () => {
             </button>
           </div>
 
-          <label
-            class="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] px-3 text-[13px] select-none"
+          <button
+            type="button"
+            class="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 text-[12.5px] font-medium transition-colors select-none"
+            :class="
+              hasDeadlineOnly
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--fg)]'
+                : 'border-[var(--field-border)] bg-[var(--field-bg)] text-[var(--fg-dim)] hover:border-[var(--line-strong)] hover:text-[var(--fg)]'
+            "
+            :aria-pressed="hasDeadlineOnly"
+            @click="
+              hasDeadlineOnly = !hasDeadlineOnly;
+              onFilterChange()
+            "
           >
-            <input
-              v-model="hasDeadlineOnly"
-              type="checkbox"
-              class="h-4 w-4 accent-[var(--accent)]"
-              @change="onFilterChange"
-            />
+            <Clock class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>仅看有截止</span>
-          </label>
+          </button>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -449,7 +455,7 @@ onMounted(async () => {
             <input
               v-model="queryText"
               type="search"
-              class="field field-with-icon min-h-[44px] pl-10"
+              class="field field-with-icon min-h-[38px] pl-10"
               placeholder="搜索摘要、建议动作或原文"
               aria-label="搜索重要消息"
               enterkeyhint="search"
@@ -458,7 +464,7 @@ onMounted(async () => {
 
           <select
             v-model="selectedSource"
-            class="field min-h-[44px] min-w-0 flex-1 sm:w-44 sm:flex-none"
+            class="field min-h-[38px] min-w-0 flex-1 sm:w-44 sm:flex-none"
             aria-label="按来源筛选"
             @change="onFilterChange"
           >
@@ -468,7 +474,7 @@ onMounted(async () => {
             </option>
           </select>
 
-          <button type="submit" class="btn min-h-[44px] shrink-0">筛选</button>
+          <button type="submit" class="btn min-h-[38px] shrink-0 px-4">筛选</button>
         </div>
       </form>
     </div>
@@ -481,8 +487,13 @@ onMounted(async () => {
       加载中…
     </div>
 
-    <div v-else-if="!visibleItems.length" class="glass px-6 py-12 text-center">
-      <p class="text-sm font-medium">
+    <div v-else-if="!visibleItems.length" class="glass flex flex-col items-center px-6 py-12 text-center">
+      <div
+        class="mb-3 grid h-11 w-11 place-items-center rounded-2xl border border-[var(--line)] bg-[var(--field-bg)]"
+      >
+        <InboxIcon class="h-5 w-5 muted" aria-hidden="true" />
+      </div>
+      <p class="text-[14px] font-semibold">
         {{
           offlineMode
             ? '当前筛选条件下没有缓存的重要消息'
@@ -491,7 +502,7 @@ onMounted(async () => {
               : '暂无符合条件的重要消息'
         }}
       </p>
-      <p class="mt-2 text-[12px] muted">
+      <p class="mt-1.5 max-w-md text-[12px] leading-5 muted">
         {{
           offlineMode
             ? '可切换分类或清空关键词查看其他本地缓存记录。'

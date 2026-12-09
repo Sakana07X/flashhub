@@ -127,9 +127,69 @@
   position: relative;
 }
 
+/* 桌面端自定义无边框顶栏：与极光背景自然融合，无黑条 */
+.desktop-titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 50;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  height: var(--titlebar-h, 38px);
+  background: color-mix(in oklab, var(--bg) 42%, transparent);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  border-bottom: 1px solid color-mix(in oklab, var(--line) 65%, transparent);
+}
+.desktop-titlebar-drag {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  align-items: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.desktop-titlebar-controls {
+  display: flex;
+  flex-shrink: 0;
+  align-items: stretch;
+}
+.desktop-titlebar-btn {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.desktop-titlebar-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .desktop-titlebar-btn:hover {
+    background: color-mix(in oklab, var(--fg) 8%, transparent);
+    color: var(--fg);
+  }
+  .desktop-titlebar-close:hover {
+    background: var(--danger-bg);
+    color: var(--danger);
+  }
+}
+
 /* 移动顶栏：吸顶玻璃条，滚动时仍是「浮在内容上的玻璃」 */
 .topbar {
   position: sticky;
-  top: max(6px, env(safe-area-inset-top));
+  top: calc(var(--titlebar-h, 0px) + max(6px, env(safe-area-inset-top)));
   z-index: 30;
 }

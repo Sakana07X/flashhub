@@ -4,12 +4,14 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   Bell,
   Check,
+  CheckCircle2,
   Copy,
   Cpu,
   Download,
   ExternalLink,
   Monitor,
   Moon,
+  PlugZap,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -18,6 +20,7 @@ import {
   Sun,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-vue-next'
 import {
   api,
@@ -348,6 +351,38 @@ async function clearKey() {
 }
 
 const testing = ref(false)
+const testingLlm = ref(false)
+const llmTestResult = ref<
+  | { ok: true; model: string; latencyMs: number; replyPreview?: string }
+  | { ok: false; error: string }
+  | null
+>(null)
+
+async function testLlmConnectivity() {
+  if (testingLlm.value) return
+  testingLlm.value = true
+  llmTestResult.value = null
+  try {
+    const res = await api.testLlm({
+      base_url: form.value.llm_base_url.trim() || undefined,
+      model: form.value.llm_text_model.trim() || undefined,
+      api_key: form.value.llm_api_key.trim() || undefined,
+    })
+    llmTestResult.value = {
+      ok: true,
+      model: res.model,
+      latencyMs: res.latency_ms,
+      replyPreview: res.reply_preview,
+    }
+  } catch (e: any) {
+    llmTestResult.value = {
+      ok: false,
+      error: e?.message || '模型连通性测试失败',
+    }
+  } finally {
+    testingLlm.value = false
+  }
+}
 
 async function testPush() {
   testing.value = true
@@ -826,15 +861,26 @@ onUnmounted(() => {
       <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
       <template v-else>
         <section class="glass space-y-3 px-4 py-4">
-          <div>
-            <h2 class="flex items-center gap-2 text-[13px] font-medium">
-              模型
-              <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
-              <span v-else class="badge badge-warn">未启用</span>
-            </h2>
-            <p class="mt-0.5 text-[11px] muted">
-              全站唯一的大模型接口与密钥配置入口（同时用于重要消息判定、自动归类与机器人智能问答），保存后即时生效
-            </p>
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <h2 class="flex items-center gap-2 text-[13px] font-medium">
+                模型
+                <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
+                <span v-else class="badge badge-warn">未启用</span>
+              </h2>
+              <p class="mt-0.5 text-[11px] muted">
+                全站唯一的大模型接口与密钥配置入口（同时用于重要消息判定、自动归类与机器人智能问答），保存后即时生效
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn min-h-[38px] shrink-0"
+              :disabled="testingLlm || loading"
+              @click="testLlmConnectivity"
+            >
+              <PlugZap class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{{ testingLlm ? '测试中…' : '测试连通性' }}</span>
+            </button>
           </div>
           <label class="block">
             <span class="text-[11px] muted">接口地址 base_url</span>
@@ -882,6 +928,39 @@ onUnmounted(() => {
             <p v-if="apiKeySource === 'file'" id="llm-api-key-help" class="mt-1 text-[11px] muted">
               当前密钥来自服务端配置文件；在此填入新密钥并保存即可直接覆盖，无需改服务器文件
             </p>
+          </div>
+
+          <div
+            v-if="llmTestResult"
+            role="status"
+            aria-live="polite"
+            class="rounded-xl border px-3.5 py-3 text-[12.5px]"
+            :style="
+              llmTestResult.ok
+                ? 'border-color: var(--ok-line); background: var(--ok-bg)'
+                : 'border-color: var(--danger-line); background: var(--danger-bg)'
+            "
+          >
+            <template v-if="llmTestResult.ok">
+              <div class="flex flex-wrap items-center gap-2 font-medium" style="color: var(--ok)">
+                <CheckCircle2 class="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span class="tabular-nums">
+                  连接成功 · {{ llmTestResult.model }} · {{ llmTestResult.latencyMs }} ms
+                </span>
+              </div>
+              <p v-if="llmTestResult.replyPreview" class="mt-1.5 text-[12px] leading-5 dim">
+                返回预览：{{ llmTestResult.replyPreview }}
+              </p>
+            </template>
+            <template v-else>
+              <div class="flex items-start gap-2 font-medium" style="color: var(--danger)">
+                <XCircle class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span class="break-all font-mono text-[12px]">{{ llmTestResult.error }}</span>
+              </div>
+              <p class="mt-1.5 text-[11.5px] leading-5 muted">
+                提示：若当前端点为编程代理专用接口导致请求头或参数被拒，请更换通用的 OpenAI 兼容接口地址。
+              </p>
+            </template>
           </div>
         </section>
 

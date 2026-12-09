@@ -167,7 +167,14 @@ export interface StatusResp {
   auth?: StatusAuthInfo
   filter?: { passed: number; rejected: number }
   aggregate?: { pending_windows: number; batches: number }
-  llm?: { enabled: boolean; judged: number; important: number; failed: number }
+  llm?: {
+    enabled: boolean
+    judged: number
+    important: number
+    failed: number
+    last_error?: string | null
+    last_error_at?: number | null
+  }
   rules?: number
   onebot?: {
     small?: string
@@ -412,6 +419,13 @@ export interface DeviceRow {
 
 export type UpdateMode = 'manual' | 'auto'
 
+export interface LlmTestResp {
+  ok: true
+  model: string
+  latency_ms: number
+  reply_preview?: string
+}
+
 export interface ServerUpdateApplyResult {
   ok: boolean
   version: string
@@ -512,6 +526,11 @@ export const api = {
       return res
     }),
   settings: () => req<SettingsResp>('/api/settings'),
+  testLlm: (body?: { base_url?: string; model?: string; api_key?: string }) =>
+    req<LlmTestResp>('/api/llm/test', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
   pushTest: (text = '') =>
     req<{ ok: boolean; id: number }>('/api/push/test', {
       method: 'POST',
