@@ -72,9 +72,14 @@ export function cycleTheme(): void {
   setTheme(order[(order.indexOf(themeState.value) + 1) % order.length])
 }
 
-/** 当前选择的中文名，按钮文案与 aria-label 共用 */
+/** 当前选择的中文名，完整文案与 aria-label 共用 */
 export const themeLabel = computed(
   () => ({ system: '跟随系统', light: '浅色', dark: '深色' })[themeState.value],
+)
+
+/** 紧凑双字文案，供侧栏底部双列工具条使用 */
+export const themeShortLabel = computed(
+  () => ({ system: '自动', light: '浅色', dark: '深色' })[themeState.value],
 )
 
 let watching = false

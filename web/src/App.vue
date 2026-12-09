@@ -46,7 +46,7 @@ import {
   offlineState,
   retryReconnect,
 } from './offline'
-import { cycleTheme, themeLabel } from './theme'
+import { cycleTheme, themeLabel, themeShortLabel } from './theme'
 import DesktopTitlebar from './components/DesktopTitlebar.vue'
 import ThemeIcon from './components/ThemeIcon.vue'
 
@@ -363,16 +363,21 @@ function logout() {
 </script>
 
 <template>
-  <div class="relative min-h-dvh pt-[var(--titlebar-h,0px)]">
+  <div class="relative min-h-dvh pt-[var(--titlebar-h,0px)] md:h-dvh md:overflow-hidden">
     <div class="aurora" aria-hidden="true" />
     <DesktopTitlebar v-if="customTitlebarEnabled" :bare="bare" />
 
-    <RouterView v-if="bare" />
+    <div v-if="bare" class="relative z-10 min-h-[calc(100dvh-var(--titlebar-h,0px))] md:h-full md:overflow-y-auto">
+      <RouterView />
+    </div>
 
-    <div v-else class="relative z-10 flex min-h-[calc(100dvh-var(--titlebar-h,0px))]">
+    <div
+      v-else
+      class="relative z-10 flex min-h-[calc(100dvh-var(--titlebar-h,0px))] md:h-full md:min-h-0 md:overflow-hidden"
+    >
       <!-- 桌面侧栏 -->
       <aside
-        class="hidden w-60 shrink-0 flex-col gap-2 p-3.5 md:sticky md:top-[var(--titlebar-h,0px)] md:flex md:h-[calc(100dvh-var(--titlebar-h,0px))] md:overflow-hidden"
+        class="hidden w-60 shrink-0 flex-col gap-2 px-3.5 pb-3.5 pt-2 md:flex md:h-full md:overflow-hidden"
       >
         <div class="glass mb-1 flex shrink-0 items-center gap-3 px-3.5 py-3">
           <img src="/icon-192.png?v=4" alt="" class="h-9 w-9 shrink-0 rounded-[10px]" />
@@ -436,7 +441,8 @@ function logout() {
               @click="cycleTheme"
             >
               <ThemeIcon />
-              <span class="truncate">{{ themeLabel }}</span>
+              <span v-if="localOffline" class="whitespace-nowrap">外观：{{ themeLabel }}</span>
+              <span v-else class="whitespace-nowrap">{{ themeShortLabel }}</span>
             </button>
 
             <button
@@ -448,13 +454,13 @@ function logout() {
               @click="logout"
             >
               <LogOut class="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
-              <span>退出</span>
+              <span class="whitespace-nowrap">退出</span>
             </button>
           </div>
         </div>
       </aside>
 
-      <div class="flex min-w-0 flex-1 flex-col">
+      <div class="flex min-w-0 flex-1 flex-col md:h-full md:min-h-0">
         <!-- 移动顶栏 -->
         <header class="glass topbar mx-2 mt-2 flex items-center gap-1 rounded-2xl px-1.5 py-1 md:hidden">
           <template v-if="isAdmin">
@@ -489,7 +495,7 @@ function logout() {
         </header>
 
         <main
-          class="min-w-0 flex-1 px-3 pt-3 md:px-4 md:pt-4 md:pb-6 md:pr-6"
+          class="min-w-0 flex-1 px-3 pt-3 md:min-h-0 md:flex-1 md:overflow-y-auto md:px-5 md:pt-2 md:pb-6"
           :class="isAdmin ? 'pb-8' : 'pb-28'"
         >
           <section
@@ -681,7 +687,8 @@ function logout() {
               @click="cycleTheme"
             >
               <ThemeIcon />
-              <span class="truncate">{{ themeLabel }}</span>
+              <span v-if="localOffline" class="whitespace-nowrap">外观：{{ themeLabel }}</span>
+              <span v-else class="whitespace-nowrap">{{ themeShortLabel }}</span>
             </button>
 
             <button
@@ -693,7 +700,7 @@ function logout() {
               @click="logout"
             >
               <LogOut class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
-              <span>退出</span>
+              <span class="whitespace-nowrap">退出</span>
             </button>
           </div>
         </div>

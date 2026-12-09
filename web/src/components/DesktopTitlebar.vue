@@ -90,7 +90,7 @@ onUnmounted(() => {
         title="最小化"
         @click="onMinimize"
       >
-        <Minus class="h-3.5 w-3.5" aria-hidden="true" />
+        <Minus class="h-[13.5px] w-[13.5px]" aria-hidden="true" />
       </button>
       <button
         type="button"
@@ -99,8 +99,8 @@ onUnmounted(() => {
         :title="maximized ? '还原' : '最大化'"
         @click="onToggleMaximize"
       >
-        <Minimize2 v-if="maximized" class="h-3.5 w-3.5" aria-hidden="true" />
-        <Maximize2 v-else class="h-3.5 w-3.5" aria-hidden="true" />
+        <Minimize2 v-if="maximized" class="h-[13.5px] w-[13.5px]" aria-hidden="true" />
+        <Maximize2 v-else class="h-[13.5px] w-[13.5px]" aria-hidden="true" />
       </button>
       <button
         type="button"
@@ -109,7 +109,7 @@ onUnmounted(() => {
         title="收起到托盘"
         @click="onClose"
       >
-        <X class="h-4 w-4" aria-hidden="true" />
+        <X class="h-3.5 w-3.5" aria-hidden="true" />
       </button>
     </div>
   </div>

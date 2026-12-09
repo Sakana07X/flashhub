@@ -566,7 +566,7 @@ let customTitlebarChecked = false
 
 function applyTitlebarHeightVar(enabled: boolean) {
   if (typeof document === 'undefined') return
-  document.documentElement.style.setProperty('--titlebar-h', enabled ? '38px' : '0px')
+  document.documentElement.style.setProperty('--titlebar-h', enabled ? '34px' : '0px')
 }
 
 if (customTitlebarEnabled.value) {
