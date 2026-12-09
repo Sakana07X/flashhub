@@ -57,20 +57,25 @@ const legacyOnebotEntries = computed(() => {
   const ob = st.value?.onebot
   if (!ob) return []
   const out: Array<{ key: string; label: string; value: string; connected: boolean }> = []
-  if (typeof ob.small === 'string' && ob.small) {
+  const isConnected = (raw?: string) => {
+    if (typeof raw !== 'string' || !raw) return false
+    const status = raw.toLowerCase()
+    return status === 'online' || status === 'connected'
+  }
+  if (typeof ob.small === 'string' && isConnected(ob.small)) {
     out.push({
       key: 'small',
       label: '通道 small',
       value: ob.small,
-      connected: ob.small.toLowerCase() === 'online' || ob.small.toLowerCase() === 'connected',
+      connected: true,
     })
   }
-  if (typeof ob.big === 'string' && ob.big) {
+  if (typeof ob.big === 'string' && isConnected(ob.big)) {
     out.push({
       key: 'big',
       label: '通道 big',
       value: ob.big,
-      connected: ob.big.toLowerCase() === 'online' || ob.big.toLowerCase() === 'connected',
+      connected: true,
     })
   }
   return out

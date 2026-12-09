@@ -25,11 +25,13 @@ import {
   api,
   fmtTime,
   syncDesktopSessionWithServer,
+  type ApiKeySource,
   type BotPolicyConfig,
   type DeviceRow,
   type PairCodeResp,
   type ServerUpdateStatus,
   type SettingsPatch,
+  type SettingsResp,
   type UpdateMode,
 } from '../api'
 import { setTheme, themeState as theme, type Theme } from '../theme'
@@ -125,8 +127,14 @@ const saving = ref(false)
 const err = ref('')
 const msg = ref('')
 const warn = ref('')
-const info = ref<any>(null)
+const info = ref<SettingsResp | null>(null)
 const editable = ref<Record<string, string>>({})
+
+const apiKeySource = computed<ApiKeySource>(() => {
+  const src = info.value?.api_key_source
+  if (src === 'panel' || src === 'file' || src === 'none') return src
+  return info.value?.api_key_set ? 'panel' : 'none'
+})
 
 const form = ref({
   owner_qq: '',
@@ -401,13 +409,23 @@ async function save() {
 }
 
 async function clearKey() {
-  if (!window.confirm('删除面板里保存的 API Key？删除后会回退到服务端配置文件里的密钥。')) return
+  const confirmText = info.value?.api_key_file_set
+    ? '清除面板中保存的 API Key？清除后将回退到服务端配置文件中的密钥。'
+    : '清除已保存的 API Key？清除后将停用大模型判定与问答，直到重新填写。'
+  if (!window.confirm(confirmText)) return
   saving.value = true
   err.value = ''
+  msg.value = ''
+  warn.value = ''
   try {
-    const r: any = await api.saveSettings({ llm_api_key: '' })
+    const r = await api.saveSettings({ llm_api_key: '' })
     editable.value = r.editable || {}
-    msg.value = 'API Key 已清除'
+    const d = await api.settings()
+    info.value = d
+    editable.value = d.editable || editable.value
+    const nextSource = r.api_key_source ?? d.api_key_source ?? (d.api_key_set ? 'panel' : 'none')
+    msg.value =
+      nextSource === 'file' ? 'API Key 已清除（已回退至服务端文件密钥）' : 'API Key 已清除'
   } catch (e: any) {
     err.value = e?.message || '清除失败'
   } finally {
@@ -890,11 +908,16 @@ onUnmounted(() => {
       <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
       <template v-else>
         <section class="glass space-y-3 px-4 py-4">
-          <h2 class="flex items-center gap-2 text-[13px] font-medium">
-            模型
-            <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
-            <span v-else class="badge badge-warn">未启用</span>
-          </h2>
+          <div>
+            <h2 class="flex items-center gap-2 text-[13px] font-medium">
+              模型
+              <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
+              <span v-else class="badge badge-warn">未启用</span>
+            </h2>
+            <p class="mt-0.5 text-[11px] muted">
+              全站唯一的大模型接口与密钥配置入口（同时用于重要消息判定、自动归类与机器人智能问答），保存后即时生效
+            </p>
+          </div>
           <label class="block">
             <span class="text-[11px] muted">接口地址 base_url</span>
             <input v-model="form.llm_base_url" class="field mt-1" placeholder="https://api.example.com/v1" />
@@ -909,16 +932,39 @@ onUnmounted(() => {
               <input v-model="form.llm_vision_model" class="field mt-1" placeholder="留空表示不用识图" />
             </label>
           </div>
-          <label class="block">
-            <span class="text-[11px] muted">
+          <div class="block">
+            <label for="llm-api-key" class="block text-[11px] muted">
               API Key
-              <span v-if="info?.api_key_set" class="badge badge-ok ml-1">已配置</span>
-            </span>
+              <span v-if="apiKeySource === 'panel'" class="badge badge-ok ml-1">已配置</span>
+              <span v-else-if="apiKeySource === 'file'" class="badge badge-ok ml-1">来自服务端文件</span>
+              <span v-else class="badge ml-1">未配置</span>
+            </label>
             <div class="mt-1 flex gap-2">
-              <input v-model="form.llm_api_key" type="password" class="field flex-1" placeholder="留空表示不修改" />
-              <button type="button" class="btn" :disabled="saving" @click="clearKey">清除</button>
+              <input
+                id="llm-api-key"
+                v-model="form.llm_api_key"
+                type="password"
+                autocomplete="off"
+                autocapitalize="none"
+                spellcheck="false"
+                class="field flex-1"
+                :placeholder="apiKeySource === 'none' ? '填入 API Key（如 sk-...）' : '留空表示不修改'"
+                :aria-describedby="apiKeySource === 'file' ? 'llm-api-key-help' : undefined"
+              />
+              <button
+                v-if="apiKeySource === 'panel'"
+                type="button"
+                class="btn"
+                :disabled="saving"
+                @click="clearKey"
+              >
+                清除
+              </button>
             </div>
-          </label>
+            <p v-if="apiKeySource === 'file'" id="llm-api-key-help" class="mt-1 text-[11px] muted">
+              当前密钥来自服务端配置文件；在此填入新密钥并保存即可直接覆盖，无需改服务器文件
+            </p>
+          </div>
         </section>
 
         <section class="glass space-y-3 px-4 py-4">
@@ -1148,20 +1194,37 @@ onUnmounted(() => {
           </div>
 
           <!-- 3. LLM 智能问答 -->
-          <label class="switch-row">
-            <span class="min-w-0">
-              <span class="block text-[13px] font-medium">LLM 智能问答</span>
-              <span class="block text-[11.5px] muted">关闭后仅响应内置指令、不消耗大模型 token</span>
-            </span>
-            <input
-              v-model="botForm.llm_qa"
-              type="checkbox"
-              role="switch"
-              :aria-checked="botForm.llm_qa ? 'true' : 'false'"
-              class="fh-switch mt-0.5"
-              @change="botMsg = ''"
-            />
-          </label>
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3">
+            <label class="flex cursor-pointer items-start justify-between gap-3">
+              <span class="min-w-0">
+                <span class="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+                  <span>LLM 智能问答</span>
+                  <span v-if="!info?.llm?.enabled" class="badge badge-warn">尚未配置模型</span>
+                </span>
+                <span class="block text-[11.5px] muted">
+                  仅控制机器人问答功能开关；关闭后仅响应内置指令、不消耗大模型 token
+                </span>
+              </span>
+              <input
+                v-model="botForm.llm_qa"
+                type="checkbox"
+                role="switch"
+                :aria-checked="botForm.llm_qa ? 'true' : 'false'"
+                class="fh-switch mt-0.5"
+                @change="botMsg = ''"
+              />
+            </label>
+            <div class="mt-2">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 text-[11.5px] font-medium transition-opacity hover:opacity-80"
+                style="color: var(--accent)"
+                @click="selectTab('model')"
+              >
+                <span>前往「模型与分类」配置模型接口与密钥 →</span>
+              </button>
+            </div>
+          </div>
 
           <div class="grid gap-2.5 sm:grid-cols-2">
             <!-- 4. 允许私聊触发 -->

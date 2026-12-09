@@ -8,7 +8,7 @@ import {
   Clock,
   RefreshCw,
   RotateCcw,
-  Search,
+  Search as SearchIcon,
   Sparkles,
 } from 'lucide-vue-next'
 import {
@@ -406,7 +406,7 @@ onMounted(async () => {
     </div>
 
     <!-- 筛选栏 -->
-    <search class="glass space-y-2.5 p-3">
+    <div role="search" aria-label="筛选重要消息" class="glass space-y-2.5 p-3">
       <form class="space-y-2.5" @submit.prevent="onFilterChange">
         <div class="flex flex-wrap items-center gap-2">
           <div
@@ -442,7 +442,7 @@ onMounted(async () => {
 
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative min-w-[180px] flex-1">
-            <Search
+            <SearchIcon
               class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 muted"
               aria-hidden="true"
             />
@@ -471,7 +471,7 @@ onMounted(async () => {
           <button type="submit" class="btn min-h-[44px] shrink-0">筛选</button>
         </div>
       </form>
-    </search>
+    </div>
 
     <p v-if="err" role="alert" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">
       {{ err }}

@@ -235,6 +235,36 @@ export interface BotPolicyConfig {
   command_prefix: string
 }
 
+export type ApiKeySource = 'panel' | 'file' | 'none'
+
+export interface SettingsResp {
+  ok?: boolean
+  owner_qq?: string
+  api_key_set?: boolean
+  api_key_source?: ApiKeySource
+  api_key_file_set?: boolean
+  llm?: {
+    enabled?: boolean
+    base_url?: string
+    text_model?: string
+    vision_model?: string
+  }
+  push?: {
+    max_per_minute?: number
+    quiet_hours?: string[]
+    important_threshold?: number
+  }
+  filter?: {
+    min_length?: number
+    keywords?: string[]
+  }
+  categories?: string[]
+  bot?: Partial<BotPolicyConfig>
+  bot_policy?: Partial<BotPolicyConfig>
+  editable?: Record<string, string>
+  [key: string]: any
+}
+
 export interface SettingsPatch {
   owner_qq?: string
   llm_base_url?: string
@@ -480,7 +510,7 @@ export const api = {
       void savePushesCache(res.items)
       return res
     }),
-  settings: () => req('/api/settings'),
+  settings: () => req<SettingsResp>('/api/settings'),
   pushTest: (text = '') =>
     req<{ ok: boolean; id: number }>('/api/push/test', {
       method: 'POST',
@@ -504,7 +534,14 @@ export const api = {
       body: JSON.stringify(text ? { text } : {}),
     }),
   saveSettings: (body: SettingsPatch) =>
-    req<{ saved: string[]; warning?: string | null; editable: Record<string, string> }>('/api/settings', {
+    req<{
+      saved: string[]
+      warning?: string | null
+      editable: Record<string, string>
+      api_key_set?: boolean
+      api_key_source?: ApiKeySource
+      api_key_file_set?: boolean
+    }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
