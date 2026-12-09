@@ -8,6 +8,7 @@ use flash_hub_core::rules::Rule;
 use sqlx::SqlitePool;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
@@ -75,6 +76,8 @@ pub struct AppState {
     pub onebot: flash_hub_core::onebot::ws_sink::OneBotRegistry,
     /// 服务端版本检查与自动/手动更新管理器。
     pub updater: ServerUpdateManager,
+    /// 历史回溯补判单飞互斥标记（防止并发重复扫描）。
+    pub backfill_running: Arc<AtomicBool>,
 }
 
 impl AppState {

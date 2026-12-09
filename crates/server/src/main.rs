@@ -76,23 +76,6 @@ async fn main() -> anyhow::Result<()> {
     let initial_rules = rules::load_enabled(&pool).await?;
     tracing::info!(count = initial_rules.len(), "已加载过滤规则");
 
-    let _llm = match std::fs::read_to_string(&cfg.llm.api_key_file) {
-        Ok(key) if !key.trim().is_empty() => {
-            let client = LlmClient::new(
-                &cfg.llm.base_url,
-                key.trim(),
-                &cfg.llm.text_model,
-                Duration::from_millis(cfg.llm.timeout_ms),
-            )?;
-            tracing::info!(model = client.model(), "LLM 判定已启用");
-            Some(Arc::new(client))
-        }
-        _ => {
-            tracing::warn!("未读取到 LLM 密钥，判定功能关闭");
-            None
-        }
-    };
-
     let overrides = flash_hub_core::runtime::load(&pool)
         .await
         .unwrap_or_default();
@@ -101,6 +84,18 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(%err, "运行时配置有问题");
     }
     let hot_cfg = report.cfg;
+    if hot_cfg.llm.is_some() {
+        tracing::info!(
+            model = %hot_cfg.llm_text_model,
+            api_key_source = hot_cfg.api_key_source,
+            "LLM 判定已启用"
+        );
+    } else {
+        tracing::warn!(
+            api_key_source = hot_cfg.api_key_source,
+            "LLM 未启用（缺少模型地址或 API Key），判定功能关闭"
+        );
+    }
 
     let onebot_http = OneBotHttp::new(
         &cfg.onebot.small.http,
@@ -148,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
         pair_limiter: PairRateLimiter::default(),
         onebot,
         updater,
+        backfill_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     spawn_rule_refresh(state.clone());
@@ -184,6 +180,7 @@ pub(crate) fn build_api_router(state: AppState) -> Router {
         .route("/api/sources/{id}", patch(patch_source))
         .route("/api/messages", get(api::list_messages))
         .route("/api/important", get(api::list_important))
+        .route("/api/important/backfill", post(api::backfill_important))
         .route("/api/important/{id}", patch(api::patch_important))
         .route("/api/collectors", get(collector_api::get_collectors))
         .route("/api/pushes", get(api::list_pushes))
@@ -264,6 +261,187 @@ fn spawn_rule_refresh(state: AppState) {
     });
 }
 
+const JUDGE_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(10)];
+
+/// 判断 LLM 失败是否属于永久性错误（客户端参数/鉴权/模型不存在），命中则不再重试。
+pub(crate) fn is_permanent_llm_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    for code in ["400", "401", "403", "404"] {
+        if contains_status_token(&lower, code) {
+            return true;
+        }
+    }
+    [
+        "invalid credential",
+        "authentication_error",
+        "invalid_api_key",
+        "model_not_found",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
+fn contains_status_token(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = code.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(code) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_digit();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+pub(crate) struct PersistOutcome {
+    pub important_inserted: bool,
+}
+
+/// 统一判定落库助手：记录批次内已判定消息，并按阈值与防重检查写入 `important`（可选入推送队列）。
+pub(crate) async fn persist_judgement(
+    pool: &sqlx::SqlitePool,
+    batch: &flash_hub_core::aggregate::Batch,
+    j: &flash_hub_core::Judgement,
+    threshold: f32,
+    push: Option<&Arc<Mutex<PushService>>>,
+) -> anyhow::Result<PersistOutcome> {
+    let now = now_ms();
+    let imp_flag: i64 = if j.important { 1 } else { 0 };
+    let db_ids: Vec<i64> = batch
+        .messages
+        .iter()
+        .filter_map(|m| m.db_id.filter(|&id| id > 0))
+        .collect();
+
+    let mut tx = pool.begin().await?;
+    for &id in &db_ids {
+        sqlx::query(
+            "INSERT OR REPLACE INTO message_judgements (message_id, important, score, category, judged_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(id)
+        .bind(imp_flag)
+        .bind(j.score)
+        .bind(&j.category)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let mut important_inserted = false;
+    if j.important && j.score >= threshold {
+        let mid = batch
+            .messages
+            .last()
+            .and_then(|m| m.db_id)
+            .filter(|&id| id > 0);
+        if let Some(mid) = mid {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("SELECT 1 FROM important WHERE message_id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for &id in &db_ids {
+                    sep.push_bind(id);
+                }
+            }
+            qb.push(") LIMIT 1");
+            let exists: Option<(i64,)> = qb.build_query_as().fetch_optional(&mut *tx).await?;
+            if exists.is_none() {
+                sqlx::query(
+                    "INSERT INTO important (message_id, score, category, summary, action, deadline, notified, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                )
+                .bind(mid)
+                .bind(j.score)
+                .bind(&j.category)
+                .bind(&j.summary)
+                .bind(j.action.as_deref())
+                .bind(j.deadline.as_deref())
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                important_inserted = true;
+            }
+        }
+    }
+    tx.commit().await?;
+
+    if important_inserted && let Some(push_svc) = push {
+        let payload = PushPayload {
+            group_id: batch.group_id.clone(),
+            group_name: batch.group_name.clone(),
+            summary: j.summary.clone(),
+            score: j.score,
+            deadline: j.deadline.clone(),
+        };
+        if let Err(e) = push_svc.lock().await.enqueue(&payload).await {
+            tracing::warn!(error = %e, group = %batch.group_id, "重要消息入推送队列失败");
+        }
+    }
+
+    Ok(PersistOutcome { important_inserted })
+}
+
+async fn judge_with_retry_delays(
+    client: &LlmClient,
+    batch: &flash_hub_core::aggregate::Batch,
+    categories: &[String],
+    tz_offset_minutes: i32,
+    reference_ms: Option<i64>,
+    delays: &[Duration],
+    max_total: Duration,
+) -> anyhow::Result<flash_hub_core::Judgement> {
+    let started = std::time::Instant::now();
+    let mut attempt = 0usize;
+    loop {
+        let remaining = max_total.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            anyhow::bail!("LLM 判定总超时");
+        }
+        let res = match tokio::time::timeout(
+            remaining,
+            flash_hub_core::llm::judge_with_context(
+                client,
+                batch,
+                categories,
+                tz_offset_minutes,
+                reference_ms,
+            ),
+        )
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => anyhow::bail!("LLM 判定总超时"),
+        };
+
+        match res {
+            Ok(j) => return Ok(j),
+            Err(e) => {
+                if is_permanent_llm_error(&e.to_string()) || attempt >= delays.len() {
+                    return Err(e);
+                }
+                let delay = delays[attempt];
+                attempt += 1;
+                if started.elapsed() + delay >= max_total {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %e,
+                    "LLM 判定瞬态失败，准备退避重试"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 /// 批次出窗口后的统一出口：计数 → 无 LLM 时只记日志 → 有 LLM 时异步判定并写入重要消息与推送队列。
 ///
 /// 定时 `flush_expired` 与 `Aggregator::push` 的「窗口到期提前落批」都必须走这里，
@@ -284,18 +462,32 @@ pub(crate) async fn dispatch_batch(state: AppState, batch: flash_hub_core::aggre
     let stats = state.stats.clone();
     let push_for_judge = state.push.clone();
     let threshold = hot.push.important_threshold;
+    let tz_offset_minutes = hot.push.tz_offset_minutes;
     let categories = hot.categories.clone();
+    let max_total = Duration::from_millis(
+        state
+            .cfg
+            .llm
+            .timeout_ms
+            .saturating_mul(3)
+            .saturating_add(15_000)
+            .min(180_000),
+    );
     // 判定失败要落进面板可见的错误摘要，构造错误文本时用它做脱敏。
     let api_key = hot.llm_api_key.clone();
     tokio::spawn(async move {
-        match flash_hub_core::llm::judge_with_categories(&llm, &batch, &categories).await {
+        match judge_with_retry_delays(
+            &llm,
+            &batch,
+            &categories,
+            tz_offset_minutes,
+            Some(now_ms()),
+            &JUDGE_RETRY_DELAYS,
+            max_total,
+        )
+        .await
+        {
             Ok(j) => {
-                let mut s = stats.lock().await;
-                s.judged += 1;
-                // 判定恢复成功即刻清空上一次的错误摘要，面板不再显示过期报错。
-                s.last_judge_error = None;
-                s.last_judge_error_at = None;
-                drop(s);
                 tracing::info!(
                     group = %batch.group_id,
                     important = j.important,
@@ -304,33 +496,24 @@ pub(crate) async fn dispatch_batch(state: AppState, batch: flash_hub_core::aggre
                     summary = %j.summary,
                     "判定完成"
                 );
-                if j.important && j.score >= threshold {
-                    let mid = batch.messages.last().and_then(|m| m.db_id).unwrap_or(0);
-                    if mid > 0 {
-                        let _ = sqlx::query(
-                            "INSERT INTO important (message_id, score, category, summary, action, deadline, notified, created_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-                        )
-                        .bind(mid)
-                        .bind(j.score)
-                        .bind(&j.category)
-                        .bind(&j.summary)
-                        .bind(j.action.as_deref())
-                        .bind(j.deadline.as_deref())
-                        .bind(now_ms())
-                        .execute(&pool)
-                        .await;
-                        stats.lock().await.important += 1;
-                        let payload = PushPayload {
-                            group_id: batch.group_id.clone(),
-                            group_name: None,
-                            summary: j.summary.clone(),
-                            score: j.score,
-                            deadline: j.deadline.clone(),
-                        };
-                        let _ = push_for_judge.lock().await.enqueue(&payload).await;
-                    }
+                let important_inserted =
+                    match persist_judgement(&pool, &batch, &j, threshold, Some(&push_for_judge))
+                        .await
+                    {
+                        Ok(out) => out.important_inserted,
+                        Err(e) => {
+                            tracing::warn!(error = %e, group = %batch.group_id, "判定结果落库失败");
+                            false
+                        }
+                    };
+                let mut s = stats.lock().await;
+                s.judged += 1;
+                if important_inserted {
+                    s.important += 1;
                 }
+                // 判定恢复成功即刻清空上一次的错误摘要，面板不再显示过期报错。
+                s.last_judge_error = None;
+                s.last_judge_error_at = None;
             }
             Err(e) => {
                 let mut s = stats.lock().await;
@@ -1071,6 +1254,7 @@ mod tests {
             pair_limiter: PairRateLimiter::default(),
             onebot,
             updater,
+            backfill_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1236,6 +1420,7 @@ mod tests {
     fn sample_batch() -> flash_hub_core::aggregate::Batch {
         flash_hub_core::aggregate::Batch {
             group_id: "g-llm".into(),
+            group_name: None,
             platform: "qq".into(),
             messages: Vec::new(),
             started_at: 1,
@@ -1329,6 +1514,87 @@ mod tests {
         // 空输入与空密钥不 panic
         assert_eq!(sanitize_llm_error("", None), "");
         assert_eq!(sanitize_llm_error("   \n  ", Some("   ")), "");
+    }
+
+    #[test]
+    fn permanent_llm_error_detects_client_errors_without_port_false_positives() {
+        for err in [
+            "LLM 返回 400 Bad Request",
+            "LLM 返回 401 Unauthorized",
+            "LLM 返回 403 Forbidden",
+            "LLM 返回 404 Not Found",
+            "upstream: Invalid Credential",
+            "error: authentication_error",
+            "invalid_api_key provided",
+            "model_not_found: gpt-x",
+        ] {
+            assert!(is_permanent_llm_error(err), "应判为永久错误：{err}");
+        }
+        for transient in [
+            "LLM 返回 429 Too Many Requests",
+            "LLM 返回 502 Bad Gateway",
+            "error sending request for url (http://127.0.0.1:54001/v1/chat/completions): connection reset",
+            "operation timed out",
+        ] {
+            assert!(
+                !is_permanent_llm_error(transient),
+                "不应判为永久错误：{transient}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn judge_with_retry_retries_transient_errors_and_stops_on_permanent() {
+        // 瞬态 500 失败后重试一次成功
+        let (base, reqs, srv) = test_support::spawn_llm_stub(vec![
+            (500, r#"{"error":{"message":"server busy"}}"#),
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"{\"important\":false,\"score\":0.1,\"category\":\"闲聊\",\"summary\":\"寒暄\"}"}}]}"#,
+            ),
+        ])
+        .await;
+        let client = LlmClient::new(&base, "sk-test", "m", Duration::from_secs(2)).expect("client");
+        let batch = sample_batch();
+        let cats = flash_hub_core::runtime::default_categories();
+        let res = judge_with_retry_delays(
+            &client,
+            &batch,
+            &cats,
+            480,
+            Some(now_ms()),
+            &[Duration::from_millis(10), Duration::from_millis(20)],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(res.is_ok(), "瞬态失败重试后应成功：{res:?}");
+        assert_eq!(reqs.lock().await.len(), 2);
+        srv.abort();
+
+        // 永久 401 不重试，立即失败
+        let (base2, reqs2, srv2) = test_support::spawn_llm_stub(vec![
+            (401, r#"{"error":{"message":"invalid_api_key"}}"#),
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"{\"important\":false,\"score\":0.1,\"category\":\"闲聊\",\"summary\":\"寒暄\"}"}}]}"#,
+            ),
+        ])
+        .await;
+        let client2 =
+            LlmClient::new(&base2, "sk-test", "m", Duration::from_secs(2)).expect("client2");
+        let res2 = judge_with_retry_delays(
+            &client2,
+            &batch,
+            &cats,
+            480,
+            Some(now_ms()),
+            &[Duration::from_millis(10), Duration::from_millis(20)],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(res2.is_err());
+        assert_eq!(reqs2.lock().await.len(), 1, "永久错误不得重试");
+        srv2.abort();
     }
 
     #[tokio::test]
@@ -1495,6 +1761,7 @@ mod tests {
         let st = test_state(None).await;
         let batch = flash_hub_core::aggregate::Batch {
             group_id: "g-ws".into(),
+            group_name: None,
             platform: "qq".into(),
             messages: Vec::new(),
             started_at: 1,

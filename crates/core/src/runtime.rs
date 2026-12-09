@@ -13,6 +13,7 @@ pub const LLM_CATEGORIES: &str = "llm.categories";
 pub const PUSH_MAX_PER_MINUTE: &str = "push.max_per_minute";
 pub const PUSH_QUIET_HOURS: &str = "push.quiet_hours";
 pub const PUSH_THRESHOLD: &str = "push.important_threshold";
+pub const FILTER_MODE: &str = "filter.mode";
 pub const FILTER_MIN_LENGTH: &str = "filter.min_length";
 pub const FILTER_KEYWORDS: &str = "filter.keywords";
 pub const UPDATE_MODE: &str = "update.mode";
@@ -128,6 +129,15 @@ pub const DEFAULT_UPDATE_INTERVAL_HOURS: u32 = 24;
 pub const MIN_UPDATE_INTERVAL_HOURS: u32 = 1;
 pub const MAX_UPDATE_INTERVAL_HOURS: u32 = 720;
 
+/// 归一化初筛过滤模式：仅接受 `"smart"` 或 `"strict"`（忽略首尾空白与大小写）。
+pub fn normalize_filter_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smart" => Some("smart"),
+        "strict" => Some("strict"),
+        _ => None,
+    }
+}
+
 /// 归一化服务端更新模式：仅接受 `"manual"` 或 `"auto"`（忽略首尾空白与大小写）。
 pub fn normalize_update_mode(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -148,6 +158,7 @@ pub const WRITABLE: &[&str] = &[
     PUSH_MAX_PER_MINUTE,
     PUSH_QUIET_HOURS,
     PUSH_THRESHOLD,
+    FILTER_MODE,
     FILTER_MIN_LENGTH,
     FILTER_KEYWORDS,
     UPDATE_MODE,

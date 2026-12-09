@@ -1,8 +1,8 @@
 # flashhub 接口文档
 
-版本 0.2.9 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
+版本 0.2.10 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-12（新增 `POST /api/llm/models` 模型目录接口与 `LLM_MODELS_FAILED` 错误码；发往 OpenCode 的 LLM 请求自动附带匿名 `x-opencode-session`；两个 LLM 测试接口拒绝内嵌 `user:pass@` 的地址，探测请求不再发送 `temperature` 与 `max_tokens` 以兼容不支持这些参数的新版推理模型）。
+最后同步：2026-12-13（初筛策略升级 `filter.mode` / `@所有人` / 附件与卡片放行；判定提示词注入真实群名与本地参考时间；新增判定追踪表 `message_judgements`、瞬态失败退避重试与历史回溯补判接口 `POST /api/important/backfill`）。
 
 ---
 
@@ -41,7 +41,7 @@
 
 | 接口 | 是否带 ok |
 |---|---|
-| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/pushes` `/api/outbound` `/api/rules` `/api/collectors` `/api/collector/heartbeat` `/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}` `/api/update/status` `/api/update/config` `/api/update/check` `/api/update/apply` | 带 |
+| `/api/health` `/api/status` `/api/sources` `/api/messages` `/api/important` `/api/important/backfill` `/api/pushes` `/api/outbound` `/api/rules` `/api/collectors` `/api/collector/heartbeat` `/api/pair/code` `/api/pair/claim` `/api/devices` `/api/devices/{id}` `/api/update/status` `/api/update/config` `/api/update/check` `/api/update/apply` | 带 |
 | `/api/personas` `/api/persona-folders` `/api/persona-bindings` `/api/settings` | **不带** |
 
 `web/src/api.ts` 的统一判断是 `if (!res.ok || data?.ok === false)`，新增接口请统一带 ok。
@@ -54,7 +54,8 @@
 | `COLLECTOR_FORBIDDEN` | 403 | 设备令牌未授权桌面采集权限（`can_collect = false`）或试图自签/自授采集权限 |
 | `VALIDATION` | 400 | 字段校验失败或请求体 JSON 非法（含 `POST /api/pair/claim`），`message` 是可展示的中文原因 |
 | `OWNER_NOT_CONFIGURED` | 200 | 未配置管理员 / 推送接收 QQ 时 `POST /api/push/test` 的拒绝入队提示（`ok: false`，不写库） |
-| `LLM_NOT_CONFIGURED` | 200 | 未配置任何 LLM API Key（面板覆盖与服务端密钥文件都没有）时 `POST /api/llm/test` 的拒绝提示（`ok: false`，不发请求） |
+| `LLM_NOT_CONFIGURED` | 200 | 未配置任何 LLM API Key（面板覆盖与服务端密钥文件都没有，或尚未填写模型名）时 `POST /api/llm/test` / `POST /api/important/backfill` 的拒绝提示（`ok: false`，不发请求） |
+| `BACKFILL_IN_PROGRESS` | 200 | `POST /api/important/backfill` 已有历史消息回溯扫描正在进行中（`ok: false`，单飞互斥保护） |
 | `LLM_TEST_FAILED` | 200 | `POST /api/llm/test` 探测失败（上游非 2xx、超时、连接失败或响应不可解析），`message` 已脱敏且 ≤ 300 字符 |
 | `LLM_MODELS_FAILED` | 200 | `POST /api/llm/models` 拉取模型目录失败（上游非 2xx、响应非 JSON、目录为空等），`message` 已脱敏且不外泄 `api_key` |
 | `INVALID_CODE` | 400 | 配对码格式非法、不存在、已使用或已过期 |
@@ -227,7 +228,7 @@
 
 ### GET /api/status
 
-    200 {"ok":true,"version":"0.2.9",
+    200 {"ok":true,"version":"0.2.10",
          "auth":{"kind":"master","device_id":null,"can_collect":true},
          "messages":0,"important":0,"pending_push":0,
          "pending_sources":0,"rules":0,
@@ -345,7 +346,7 @@
      "editable":{"filter.min_length":"8","push.max_per_minute":"6"},
      "llm":{"base_url":"","text_model":"","vision_model":null,"enabled":false},
      "push":{"max_per_minute":6,"quiet_hours":["23:00-07:00"],"important_threshold":0.6},
-     "filter":{"min_length":8,"keywords":["通知","截止"],"group_allow":[]},
+     "filter":{"mode":"smart","min_length":8,"keywords":["通知","截止"],"group_allow":[]},
      "bot":{"enabled":true,"builtin_commands":true,"llm_qa":true,"allow_private":true,
             "allow_group":true,"send_only_allow_group":false,"group_require_at_or_prefix":true,
             "owner_only":true,"command_prefix":"/"},
@@ -360,6 +361,7 @@
 - `editable` 是当前生效的面板覆盖项（存 `settings` 表），值为脱敏后的字符串
 - `categories` 是当前生效的重要消息分类维度列表（未覆盖时为默认 5 类）
 - `push.quiet_hours` 是区间字符串数组，每项 `HH:MM-HH:MM`
+- `filter.mode` 取值 `"smart"`（默认，已启用来源达最短字数自动进聚合交由 LLM 语义判定）或 `"strict"`（仅放行显式命中关键词/@/附件等规则的消息）
 
 ---
 
@@ -379,6 +381,7 @@
       "push_max_per_minute": 6,
       "push_quiet_hours": ["23:00-07:00"],
       "push_important_threshold": 0.6,
+      "filter_mode": "smart",
       "filter_min_length": 8,
       "filter_keywords": ["通知", "截止"],
       "bot_enabled": true,
@@ -402,6 +405,7 @@
 | `push_max_per_minute` | 1-60 |
 | `push_quiet_hours` | 每项必须是 `HH:MM-HH:MM`，可多项；空数组=清除 |
 | `push_important_threshold` | 0-1 |
+| `filter_mode` | 仅接受 `"smart"` 或 `"strict"`（忽略大小写与首尾空白），非法返回 `400 VALIDATION` |
 | `filter_min_length` | ≤2000 |
 | `filter_keywords` | 去空去重后逗号拼接 |
 | `bot_enabled` / `bot_builtin_commands` / `bot_llm_qa` / `bot_allow_private` / `bot_allow_group` / `bot_send_only_allow_group` / `bot_group_require_at_or_prefix` / `bot_owner_only` | 布尔值，写入 `bot.*` 覆盖项并即时热生效；`bot_owner_only = false` 时非管理员仅能进行纯对话与私聊 `/reset`，数据库工具与敏感指令仍强制仅管理员可用 |
@@ -543,6 +547,46 @@
 - 非法 JSON 或缺少 `handled` 字段返回 `400 VALIDATION`
 - 记录不存在返回 `404 NOT_FOUND`
 
+### POST /api/important/backfill
+
+扫描近期已入库但尚未经 LLM 判定的历史消息（仅限 `sources.status = 'enabled'`），按当前初筛规则与聚合窗口分批送 LLM 补判，将命中阈值的重要消息写入 `important`（`notified = false`，**不入推送队列**），同时在 `message_judgements` 中记录所有成功判定的消息 ID 以保证幂等。
+
+鉴权：**须携带有效面板或设备 Bearer 令牌**（`Authorization: Bearer <panel-or-device-token>`），缺失或无效返回 `401 UNAUTHORIZED`。
+
+请求（字段全部可选，允许空对象 `{}` 或空请求体）：
+
+    {"hours": 72, "limit": 100}
+
+- `hours`：可选整数，回溯时间窗口（小时），默认 `72`，允许范围 `1..=168`；越界返回 `400 VALIDATION`
+- `limit`：可选整数，最多扫描近期未判定消息条数，默认 `100`，允许范围 `1..=200`；越界返回 `400 VALIDATION`
+- 非法 JSON 返回 `400 VALIDATION`
+
+成功响应（HTTP 200）：
+
+    200 {
+      "ok": true,
+      "hours": 72,
+      "scanned": 23,
+      "filtered_out": 8,
+      "batches": 4,
+      "judged_batches": 4,
+      "failed_batches": 0,
+      "important_created": 2,
+      "truncated": false,
+      "last_error": null
+    }
+
+- `scanned`：本次从已启用来源捞取的候选消息总数（已排除 `message_judgements` 与 `important` 中已存在的消息）
+- `filtered_out`：被当前初筛规则拦截的条数（**不写入** `message_judgements`，日后放宽规则或切换为 `smart` 模式仍可再次扫描）
+- `batches`：按 `(platform, group_id)` 归组并按 `max(merge_window_sec * 1000, 30000)` 间隔或单批 20 条上限切分后待执行的批次数；单次最多执行 `20` 批，超额时置 `truncated = true`
+- `judged_batches` / `failed_batches`：本轮判定成功 / 失败的批次数；若命中永久性客户端错误（`400` / `401` / `403` / `404` / 鉴权或模型名错误）将提前中止剩余批次并在 `last_error` 返回脱敏后的错误摘要
+- `important_created`：本轮新写入 `important` 的条数（带同批防重检查，且绝不触发手机推送）
+
+前置拒绝响应（HTTP 200）：
+
+- 未配置 LLM API Key 或模型名称：`{"ok":false,"error":{"code":"LLM_NOT_CONFIGURED","message":"..."}}`
+- 已有回溯任务正在运行：`{"ok":false,"error":{"code":"BACKFILL_IN_PROGRESS","message":"..."}}`
+
 ### 规则 CRUD
 
     POST   /api/rules            {"kind":"keyword","pattern":"实验室","action":"include","priority":10}
@@ -553,7 +597,7 @@
 `regex` 校验时会编译一次，无法编译返回 400「正则无法编译」。
 响应 `{"ok":true,"id":1}` / `{"ok":true,"enabled":false}` / `{"ok":true,"deleted":true}`。
 
-过滤顺序（`crates/core/src/filter.rs`）：① exclude 命中即拒 ② include 命中即过 ③ 配置关键词包含即过 ④ 文本含 `@{self_id}` 即过 ⑤ 有图片段即过 ⑥ 字数 < min_length 拒 ⑦ 其余拒（`no_rule_matched`）。
+过滤顺序（`crates/core/src/filter.rs`）：① `exclude` 命中即拒 ② `include` 命中即过 ③ 配置关键词包含即过 ④ 文本含 `@{self_id}`（`self_id` 非空）即过 ⑤ `@所有人` / `@全体成员` / 带边界 `@all` 即过 ⑥ 有图片段或 `[图片` 标记即过 ⑦ `[卡片]` / `[文件]` / 常见附件后缀即过 ⑧ 字数 `< min_length` 拒（`too_short`） ⑨ `smart` 模式放行（`smart:length`），`strict` 模式拒（`no_rule_matched`）。
 
 ### 角色卡 CRUD
 
@@ -704,6 +748,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-13 | 升级 `0.2.10`：智能初筛支持 `filter.mode`（`smart` / `strict`）与 `@所有人` / 附件 / 卡片放行；判定提示词注入真实群名与本地参考时间；新增 `message_judgements` 幂等追踪、LLM 瞬态错误退避重试与 `POST /api/important/backfill` 历史回溯补判接口 |
 | 2026-12-12 | 加固 `POST /api/llm/test` 与 `POST /api/llm/models`：`base_url` 一律拒绝内嵌 `user:pass@` 凭据（返回 `VALIDATION`，响应不回显凭据）；探测请求改为只发 `model` + `messages`，不再携带 `temperature` 与 `max_tokens`，避免新版推理模型误报 `Unsupported parameter`；两个接口的鉴权口径补全为「缺失或无效 Bearer 返回 `401 UNAUTHORIZED`」 |
 | 2026-12-12 | 新增 `POST /api/llm/models` 模型目录接口及 `LLM_MODELS_FAILED` 错误码（多格式解析、能力推断、排序推荐与 OpenCode Go 目录回退）；发往 OpenCode 的 LLM 请求自动附带匿名 `x-opencode-session`，`LlmClient` 仍如实声明 `User-Agent: FlashHub/<版本>` |
 | 2026-12-11 | `GET /api/status` 的 `llm` 新增 `last_error` / `last_error_at`（判定失败时透出脱敏原因与时间戳，判定成功一次即清空）；新增 `POST /api/llm/test` 连通性测试接口及 `LLM_NOT_CONFIGURED` / `LLM_TEST_FAILED` 错误码；`LlmClient` 如实声明 `User-Agent: FlashHub/<版本>` |

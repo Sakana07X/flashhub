@@ -38,6 +38,7 @@ pub struct SettingsPatch {
     pub push_max_per_minute: Option<u32>,
     pub push_quiet_hours: Option<Vec<String>>,
     pub push_important_threshold: Option<f32>,
+    pub filter_mode: Option<String>,
     pub filter_min_length: Option<usize>,
     pub filter_keywords: Option<Vec<String>>,
     pub bot_enabled: Option<bool>,
@@ -129,6 +130,13 @@ pub async fn put_settings(State(st): State<AppState>, Json(p): Json<SettingsPatc
             return Err(bad("重要阈值需在 0-1 之间"));
         }
         kv.insert(rt::PUSH_THRESHOLD.to_string(), format!("{v:.2}"));
+    }
+
+    if let Some(v) = p.filter_mode {
+        let Some(mode) = rt::normalize_filter_mode(&v) else {
+            return Err(bad("过滤模式仅支持 smart 或 strict"));
+        };
+        kv.insert(rt::FILTER_MODE.to_string(), mode.to_string());
     }
 
     if let Some(v) = p.filter_min_length {

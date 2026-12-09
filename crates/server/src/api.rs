@@ -739,6 +739,7 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
             "merge_window_sec": hot.push.merge_window_sec,
         },
         "filter": {
+            "mode": hot.filter.normalized_mode(),
             "min_length": hot.filter.min_length,
             "keywords": hot.filter.keywords,
             "group_allow": hot.filter.group_allow,
@@ -860,6 +861,304 @@ fn validation_json(message: impl Into<String>) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({"ok": false, "error": {"code": "VALIDATION", "message": message.into()}})),
+    )
+        .into_response()
+}
+
+const MAX_BACKFILL_BATCHES: usize = 20;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BackfillReq {
+    pub hours: Option<u32>,
+    pub limit: Option<usize>,
+}
+
+struct BackfillGuard {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for BackfillGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn build_backfill_batch(
+    platform: &str,
+    group_id: &str,
+    messages: Vec<Message>,
+) -> flash_hub_core::aggregate::Batch {
+    let started_at = messages.first().map(|m| m.ts).unwrap_or(0);
+    let ended_at = messages.last().map(|m| m.ts).unwrap_or(started_at);
+    let group_name = messages.iter().find_map(|m| {
+        m.group_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    flash_hub_core::aggregate::Batch {
+        group_id: group_id.to_string(),
+        group_name,
+        platform: platform.to_string(),
+        messages,
+        started_at,
+        ended_at,
+    }
+}
+
+/// `POST /api/important/backfill`：对近期未判定历史消息执行初筛、分批与 LLM 补判（不入推送队列）。
+pub async fn backfill_important(State(st): State<AppState>, body: Bytes) -> Response {
+    let req: BackfillReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        BackfillReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return validation_json("请求体 JSON 格式非法"),
+        }
+    };
+
+    let hours = req.hours.unwrap_or(72);
+    if !(1..=168).contains(&hours) {
+        return validation_json("hours 需在 1-168 之间");
+    }
+    let limit = req.limit.unwrap_or(100);
+    if !(1..=200).contains(&limit) {
+        return validation_json("limit 需在 1-200 之间");
+    }
+
+    let hot = st.snapshot().await;
+    let Some(llm) = hot
+        .llm
+        .clone()
+        .filter(|_| !hot.llm_text_model.trim().is_empty())
+    else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "LLM_NOT_CONFIGURED",
+                    "message": "尚未配置大模型 API Key 或模型名称，请先在「设置 → 模型与分类」完成配置"
+                }
+            })),
+        )
+            .into_response();
+    };
+
+    if st
+        .backfill_running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "BACKFILL_IN_PROGRESS",
+                    "message": "正在扫描历史消息，请稍候完成后再试"
+                }
+            })),
+        )
+            .into_response();
+    }
+    let _guard = BackfillGuard {
+        flag: st.backfill_running.clone(),
+    };
+
+    let cutoff_ms = now_ms().saturating_sub((hours as i64) * 3_600_000);
+    let rows = match sqlx::query(
+        "SELECT id, platform, self_id, group_id, group_name, sender_id, sender_name, message_id, text, ts
+         FROM (
+             SELECT m.id, m.platform, m.self_id, m.group_id,
+                    COALESCE(NULLIF(TRIM(s.name), ''), m.group_name) AS group_name,
+                    m.sender_id, m.sender_name, m.message_id, m.text, m.ts
+             FROM messages m
+             JOIN sources s
+               ON s.platform = m.platform
+              AND s.status = 'enabled'
+              AND s.scope = CASE WHEN m.group_id LIKE 'private:%' THEN 'private' ELSE 'group' END
+              AND s.external_id = CASE WHEN m.group_id LIKE 'private:%' THEN SUBSTR(m.group_id, 9) ELSE m.group_id END
+             WHERE m.ts >= ?1
+               AND NOT EXISTS (SELECT 1 FROM message_judgements mj WHERE mj.message_id = m.id)
+               AND NOT EXISTS (SELECT 1 FROM important imp WHERE imp.message_id = m.id)
+             ORDER BY m.ts DESC, m.id DESC
+             LIMIT ?2
+         ) sub
+         ORDER BY ts ASC, id ASC",
+    )
+    .bind(cutoff_ms)
+    .bind(limit as i64)
+    .fetch_all(&st.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(internal_json(e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    let msgs: Vec<Message> = match rows
+        .iter()
+        .map(|r| -> Result<Message, sqlx::Error> {
+            Ok(Message {
+                platform: r.try_get("platform")?,
+                self_id: r.try_get("self_id")?,
+                group_id: r.try_get("group_id")?,
+                group_name: r.try_get("group_name")?,
+                sender_id: r.try_get("sender_id")?,
+                sender_name: r.try_get("sender_name")?,
+                message_id: r.try_get("message_id")?,
+                text: r.try_get("text")?,
+                ts: r.try_get("ts")?,
+                segments: Vec::new(),
+                db_id: Some(r.try_get("id")?),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(internal_json(e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    let scanned = msgs.len();
+    let rules = st.rules.read().await.clone();
+    let mut filtered_out = 0usize;
+    let mut grouped: std::collections::BTreeMap<(String, String), Vec<Message>> =
+        std::collections::BTreeMap::new();
+    for msg in msgs {
+        if evaluate(&msg, &hot.filter, &rules).is_pass() {
+            grouped
+                .entry((msg.platform.clone(), msg.group_id.clone()))
+                .or_default()
+                .push(msg);
+        } else {
+            filtered_out += 1;
+        }
+    }
+
+    let merge_gap_ms = ((hot.push.merge_window_sec as i64).saturating_mul(1000)).max(30_000);
+    let mut all_batches: Vec<flash_hub_core::aggregate::Batch> = Vec::new();
+    for ((platform, group_id), group_msgs) in grouped {
+        let mut current: Vec<Message> = Vec::new();
+        for m in group_msgs {
+            let split = if let Some(prev) = current.last() {
+                m.ts - prev.ts > merge_gap_ms || current.len() >= 20
+            } else {
+                false
+            };
+            if split {
+                all_batches.push(build_backfill_batch(&platform, &group_id, current));
+                current = Vec::new();
+            }
+            current.push(m);
+        }
+        if !current.is_empty() {
+            all_batches.push(build_backfill_batch(&platform, &group_id, current));
+        }
+    }
+    all_batches.sort_by_key(|b| (b.started_at, b.ended_at));
+
+    let truncated = all_batches.len() > MAX_BACKFILL_BATCHES;
+    let batches_to_run: Vec<_> = all_batches.into_iter().take(MAX_BACKFILL_BATCHES).collect();
+    let batches = batches_to_run.len();
+
+    let mut judged_batches = 0usize;
+    let mut failed_batches = 0usize;
+    let mut important_created = 0usize;
+    let mut last_error: Option<String> = None;
+
+    let threshold = hot.push.important_threshold;
+    let categories = hot.categories.clone();
+    let tz_offset_minutes = hot.push.tz_offset_minutes;
+
+    for batch in batches_to_run {
+        let reference_ms = batch.messages.last().map(|m| m.ts);
+        match flash_hub_core::llm::judge_with_context(
+            &llm,
+            &batch,
+            &categories,
+            tz_offset_minutes,
+            reference_ms,
+        )
+        .await
+        {
+            Ok(j) => {
+                judged_batches += 1;
+                let important_inserted = match crate::persist_judgement(
+                    &st.pool, &batch, &j, threshold, None,
+                )
+                .await
+                {
+                    Ok(out) => out.important_inserted,
+                    Err(e) => {
+                        tracing::warn!(error = %e, group = %batch.group_id, "回溯判定结果落库失败");
+                        false
+                    }
+                };
+                if important_inserted {
+                    important_created += 1;
+                }
+                let mut s = st.stats.lock().await;
+                s.judged += 1;
+                if important_inserted {
+                    s.important += 1;
+                }
+                s.last_judge_error = None;
+                s.last_judge_error_at = None;
+            }
+            Err(e) => {
+                failed_batches += 1;
+                let raw_err = e.to_string();
+                let sanitized = crate::sanitize_llm_error(&raw_err, hot.llm_api_key.as_deref());
+                last_error = Some(sanitized.clone());
+                let mut s = st.stats.lock().await;
+                s.judge_failed += 1;
+                s.last_judge_error = Some(sanitized);
+                s.last_judge_error_at = Some(now_ms());
+                drop(s);
+                if crate::is_permanent_llm_error(&raw_err) {
+                    tracing::warn!(
+                        group = %batch.group_id,
+                        error = %e,
+                        "回溯补判命中永久性错误，中止剩余批次"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "hours": hours,
+            "scanned": scanned,
+            "filtered_out": filtered_out,
+            "batches": batches,
+            "judged_batches": judged_batches,
+            "failed_batches": failed_batches,
+            "important_created": important_created,
+            "truncated": truncated,
+            "last_error": last_error,
+        })),
     )
         .into_response()
 }
@@ -1141,6 +1440,7 @@ mod tests {
             pair_limiter: PairRateLimiter::default(),
             onebot,
             updater,
+            backfill_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         let router = crate::build_api_router(state.clone());
@@ -2806,5 +3106,290 @@ mod tests {
             .expect("req");
         let resp = app_ct.clone().oneshot(req).await.expect("oneshot");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn settings_filter_mode_roundtrip_and_validation() {
+        let (app, st) = test_app().await;
+
+        let (s, initial) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(initial["filter"]["mode"], "smart");
+
+        let (s, bad) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "filter_mode": "turbo" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(bad["error"]["code"], "VALIDATION");
+        assert_eq!(bad["error"]["message"], "过滤模式仅支持 smart 或 strict");
+
+        let (s, saved) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "filter_mode": " STRICT " })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["editable"]["filter.mode"], "strict");
+        assert_eq!(st.snapshot().await.filter.normalized_mode(), "strict");
+
+        let (s, after_strict) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(after_strict["filter"]["mode"], "strict");
+
+        let (s, saved_smart) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "filter_mode": "Smart" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(saved_smart["editable"]["filter.mode"], "smart");
+
+        let (s, after_smart) =
+            call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(after_smart["filter"]["mode"], "smart");
+    }
+
+    #[tokio::test]
+    async fn backfill_validates_params_and_requires_llm() {
+        let (app, _st) = test_app().await;
+
+        for bad_body in [
+            json!({ "hours": 0 }),
+            json!({ "hours": 169 }),
+            json!({ "hours": 999 }),
+            json!({ "limit": 0 }),
+            json!({ "limit": 201 }),
+            json!({ "limit": 500 }),
+        ] {
+            let (s, v) = call_json(
+                &app,
+                Method::POST,
+                "/api/important/backfill",
+                Some(MASTER_TOKEN),
+                Some(bad_body.clone()),
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "body={bad_body}");
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"]["code"], "VALIDATION");
+        }
+
+        let (s, v) = call_raw(
+            &app,
+            Method::POST,
+            "/api/important/backfill",
+            Some(MASTER_TOKEN),
+            "{not-json",
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/important/backfill",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "LLM_NOT_CONFIGURED");
+    }
+
+    #[tokio::test]
+    async fn backfill_end_to_end_filters_injects_context_writes_important_without_push_and_is_idempotent()
+     {
+        let (base, reqs, srv) = crate::test_support::spawn_llm_stub(vec![(
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"{\"important\":true,\"score\":0.92,\"category\":\"通知\",\"summary\":\"明天下午3点在A101开项目进度会\",\"action\":\"准时参会\",\"deadline\":\"2026-12-10T15:00:00+08:00\"}"}}]}"#,
+        )])
+        .await;
+
+        let (app, st) = test_app_with_llm(&base, Some("sk-backfill-live-key")).await;
+        let now = now_ms();
+
+        // 1. 已启用群（含会议通知 + 短闲聊）
+        sqlx::query(
+            "INSERT INTO sources (platform, scope, external_id, name, status, last_seen_at)
+             VALUES ('wechat', 'group', 'room-enabled', '软件工程一班通知群', 'enabled', ?1)",
+        )
+        .bind(now)
+        .execute(&st.pool)
+        .await
+        .expect("enabled source");
+
+        // 2. 待审群与已忽略群（即使消息很长也必须被忽略）
+        sqlx::query(
+            "INSERT INTO sources (platform, scope, external_id, name, status, last_seen_at)
+             VALUES ('wechat', 'group', 'room-pending', '待审测试群', 'pending', ?1),
+                    ('wechat', 'group', 'room-ignored', '已忽略群', 'ignored', ?1)",
+        )
+        .bind(now)
+        .execute(&st.pool)
+        .await
+        .expect("other sources");
+
+        for (gid, gname, mid, text, offset_ms) in [
+            (
+                "room-enabled",
+                None,
+                "m-notice",
+                "明天下午3点在A101开项目进度会，请各位同学准时参加",
+                60_000_i64,
+            ),
+            ("room-enabled", None, "m-short", "收到", 30_000_i64),
+            (
+                "room-pending",
+                Some("待审测试群"),
+                "m-pending",
+                "待审群里的长通知明天下午两点开会请不要扫描到",
+                20_000_i64,
+            ),
+            (
+                "room-ignored",
+                Some("已忽略群"),
+                "m-ignored",
+                "已忽略群里的长通知明天下午两点开会请不要扫描到",
+                10_000_i64,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages (platform, self_id, group_id, group_name, sender_id, sender_name, message_id, text, ts)
+                 VALUES ('wechat', 'wx_me', ?1, ?2, 'wx_u1', '李老师', ?3, ?4, ?5)",
+            )
+            .bind(gid)
+            .bind(gname)
+            .bind(mid)
+            .bind(text)
+            .bind(now - offset_ms)
+            .execute(&st.pool)
+            .await
+            .expect("insert msg");
+        }
+
+        // 并发锁占用时必须返回 BACKFILL_IN_PROGRESS
+        st.backfill_running
+            .store(true, std::sync::atomic::Ordering::Release);
+        let (s, busy) = call_json(
+            &app,
+            Method::POST,
+            "/api/important/backfill",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(busy["ok"], false);
+        assert_eq!(busy["error"]["code"], "BACKFILL_IN_PROGRESS");
+        st.backfill_running
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // 首次回溯补判
+        let (s, res1) = call_json(
+            &app,
+            Method::POST,
+            "/api/important/backfill",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(res1["ok"], true);
+        assert_eq!(res1["hours"], 72);
+        assert_eq!(res1["scanned"], 2);
+        assert_eq!(res1["filtered_out"], 1);
+        assert_eq!(res1["batches"], 1);
+        assert_eq!(res1["judged_batches"], 1);
+        assert_eq!(res1["failed_batches"], 0);
+        assert_eq!(res1["important_created"], 1);
+        assert_eq!(res1["truncated"], false);
+        assert!(res1["last_error"].is_null());
+
+        // 验证注入 LLM 的提示词包含真实群名与参考时间
+        {
+            let recorded = reqs.lock().await;
+            assert_eq!(recorded.len(), 1);
+            let user_prompt = recorded[0].body["messages"][1]["content"]
+                .as_str()
+                .expect("user prompt");
+            assert!(
+                user_prompt.contains("群：软件工程一班通知群 (room-enabled)"),
+                "实际：{user_prompt}"
+            );
+            assert!(user_prompt.contains("参考时间："), "实际：{user_prompt}");
+        }
+
+        // 验证写入 important 且未写 pushes（notified = 0），且短闲聊未写入 message_judgements
+        let imp_count: (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(notified), 0) FROM important")
+                .fetch_one(&st.pool)
+                .await
+                .expect("imp");
+        assert_eq!(imp_count, (1, 0));
+
+        let push_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pushes")
+            .fetch_one(&st.pool)
+            .await
+            .expect("pushes");
+        assert_eq!(push_count, 0, "回溯补判绝不入推送队列");
+
+        let mj_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_judgements")
+            .fetch_one(&st.pool)
+            .await
+            .expect("mj");
+        assert_eq!(mj_count, 1, "仅判定通过的批次写入 message_judgements");
+
+        // 二次调用：仅剩被过滤的短闲聊（未进 message_judgements），不触发 LLM、不新增 important
+        let (s, res2) = call_json(
+            &app,
+            Method::POST,
+            "/api/important/backfill",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(res2["ok"], true);
+        assert_eq!(res2["batches"], 0);
+        assert_eq!(res2["judged_batches"], 0);
+        assert_eq!(res2["important_created"], 0);
+        assert_eq!(reqs.lock().await.len(), 1);
+
+        // 清理掉未被规则放行的短闲聊后再次回溯：彻底空扫描 scanned=0, important_created=0
+        sqlx::query("DELETE FROM messages WHERE message_id = 'm-short'")
+            .execute(&st.pool)
+            .await
+            .expect("delete short");
+        let (s, res3) = call_json(
+            &app,
+            Method::POST,
+            "/api/important/backfill",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(res3["ok"], true);
+        assert_eq!(res3["scanned"], 0);
+        assert_eq!(res3["important_created"], 0);
+
+        srv.abort();
     }
 }

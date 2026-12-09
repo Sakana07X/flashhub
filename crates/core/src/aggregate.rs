@@ -6,10 +6,17 @@ use std::collections::HashMap;
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub group_id: String,
+    pub group_name: Option<String>,
     pub platform: String,
     pub messages: Vec<Message>,
     pub started_at: i64,
     pub ended_at: i64,
+}
+
+fn non_empty_group_name(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 impl Batch {
@@ -56,12 +63,23 @@ impl Aggregator {
 
         match self.windows.get_mut(&key) {
             Some(w) => {
+                if w.batch
+                    .group_name
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                    && let Some(name) = non_empty_group_name(msg.group_name.as_deref())
+                {
+                    w.batch.group_name = Some(name);
+                }
                 w.batch.messages.push(msg);
                 w.batch.ended_at = now;
             }
             None => {
                 let batch = Batch {
                     group_id: msg.group_id.clone(),
+                    group_name: non_empty_group_name(msg.group_name.as_deref()),
                     platform: msg.platform.clone(),
                     started_at: now,
                     ended_at: now,
@@ -154,5 +172,17 @@ mod tests {
         a.push(msg("g2", "b"), 100);
         let batches = a.flush_all();
         assert_eq!(batches.len(), 2);
+    }
+
+    #[test]
+    fn fills_group_name_from_later_message_when_initial_missing() {
+        let mut a = Aggregator::new(1000);
+        a.push(msg("g1", "a"), 0);
+        let mut second = msg("g1", "b");
+        second.group_name = Some("  计算机学院通知群 ".into());
+        a.push(second, 200);
+        let batches = a.flush_all();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].group_name.as_deref(), Some("计算机学院通知群"));
     }
 }

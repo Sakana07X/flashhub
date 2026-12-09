@@ -66,8 +66,10 @@ pub struct IngestConfig {
     pub max_batch: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct FilterConfig {
+    #[serde(default = "default_filter_mode")]
+    pub mode: String,
     #[serde(default)]
     pub group_allow: Vec<String>,
     #[serde(default)]
@@ -76,6 +78,29 @@ pub struct FilterConfig {
     pub min_length: usize,
     #[serde(default = "default_min_image_bytes")]
     pub min_image_bytes: u64,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_filter_mode(),
+            group_allow: Vec::new(),
+            keywords: Vec::new(),
+            min_length: default_min_length(),
+            min_image_bytes: default_min_image_bytes(),
+        }
+    }
+}
+
+impl FilterConfig {
+    /// 归一化过滤模式：忽略首尾空白与大小写匹配 `"strict"`，其余回退 `"smart"`。
+    pub fn normalized_mode(&self) -> &'static str {
+        if self.mode.trim().eq_ignore_ascii_case("strict") {
+            "strict"
+        } else {
+            "smart"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -223,6 +248,9 @@ fn default_role() -> String {
 }
 fn default_max_batch() -> usize {
     200
+}
+fn default_filter_mode() -> String {
+    "smart".into()
 }
 fn default_min_length() -> usize {
     8

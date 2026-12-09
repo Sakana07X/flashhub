@@ -89,6 +89,12 @@ pub(crate) fn clean_value(v: &str) -> Option<String> {
 pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
     let mut filter = cfg.filter.clone();
     if let Some(v) = ov
+        .get(rt::FILTER_MODE)
+        .and_then(|v| rt::normalize_filter_mode(v))
+    {
+        filter.mode = v.to_string();
+    }
+    if let Some(v) = ov
         .get(rt::FILTER_MIN_LENGTH)
         .and_then(|v| v.parse::<usize>().ok())
     {

@@ -295,6 +295,7 @@ mod tests {
             pair_limiter: PairRateLimiter::default(),
             onebot,
             updater,
+            backfill_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         let router = crate::build_api_router(state.clone());
