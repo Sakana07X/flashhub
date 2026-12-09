@@ -525,6 +525,10 @@ fn main() {
         ]);
 
     builder = builder.setup(move |app| {
+        // 最早的启动动作：旧版把运行时数据写在 NSIS 安装目录里，先把它们无损搬到独立的
+        // `%LOCALAPPDATA%\flashhub-data`，再让采集器与离线缓存读写新目录。
+        offline::migrate_legacy_local_data_dir();
+
         let cfg = config::load_current_config();
         let configured_server = cfg.effective_server();
 

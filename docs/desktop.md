@@ -72,11 +72,37 @@
 - 桌面端及工作区 `reqwest` 默认启用 `system-proxy` 与 `rustls-tls-native-roots`（同时保留 `rustls-tls` 内置 webpki 兜底），自动继承 Windows / macOS / Linux 系统代理与企业/本机根证书；
 - 健康探测错误翻译优先识别远端或中间网络导致的握手/连接重置（`handshake eof`、`unexpected eof`、`connection reset`、`10054`、`broken pipe`、`强迫关闭`），准确提示检查域名/端口策略或代理设置，避免被宽泛误判为「TLS 证书校验失败」。
 
+## 本机数据目录分离与旧版本无损迁移
+
+Windows 上桌面端的**运行时数据目录**与**程序安装目录**彻底分离：
+
+| 用途 | 路径 | 内容 |
+| --- | --- | --- |
+| 程序安装目录（NSIS `$INSTDIR`） | `%LOCALAPPDATA%\flashhub` | `flash-hub-desktop.exe`、`uninstall.exe` 与卸载信息等安装产物 |
+| 运行时数据目录 | `%LOCALAPPDATA%\flashhub-data` | `wx-state.sqlite`、`wx-outbox.sqlite`、`relay*.sqlite`、`wx-work\`、`offline-cache.json` |
+| 用户配置 | `%APPDATA%\flashhub\desktop.json` | 服务器地址、采集器与更新策略 |
+
+`0.2.9` 起 `app_local_data_dir()` 在 Windows 返回 `%LOCALAPPDATA%\flashhub-data`（Linux / macOS 仍为 `$XDG_DATA_HOME/flashhub` 与 `~/.local/share/flashhub`）。此前两者同为 `%LOCALAPPDATA%\flashhub`，数据库与 `flash-hub-desktop.exe` 混放，既弄脏卸载与升级，也让注册表 `EstimatedSize` 被数据库撑大。
+
+升级后**首次启动**会在任何采集器启动与离线缓存读写之前执行一次自动迁移（`offline::migrate_legacy_local_data_dir()`）：
+
+- 严格白名单，只搬 FlashHub 运行时数据：`offline-cache.json`、`wx-work\`，以及 `wx-state.sqlite`、`wx-outbox.sqlite` 与旧目录顶层的 `relay*.sqlite`；
+- 每个 SQLite 主库都与它存在的 `-wal` / `-shm` 伴随文件整组判断、整组迁移，绝不把主库和 WAL 拆开；
+- 仅当新目录里没有同名文件时才迁移，重复启动零副作用、绝不覆盖新数据；`flash-hub-desktop.exe`、`uninstall.exe` 与其他未知文件原封不动留在安装目录；
+- 单项迁移失败只打印警告并继续启动，不阻断可用性；
+- 旧安装目录里若仍留有同名数据库，说明新数据目录已有更新的一份而被保留，确认新目录数据正常后可手动清理。
+
+### 升级建议
+
+- 优先在应用内「我的 → 检查更新」升级：安装器走 `/P /UPDATE` 静默覆盖，保留全部运行时数据、配置与开机自启，无需手动清理旧目录；
+- 手动运行 `*-setup.exe` 时，**不要**直接从带 Windows `Low Mandatory Level`（低完整性标签）的沙箱目录双击运行，应先复制到普通中完整性目录（如「下载」/ 桌面）再运行，否则安装器可能因完整性级别限制而无法读写；
+- 覆盖安装前请从托盘菜单彻底退出 FlashHub，安装器会在覆盖写入主程序前让出 300ms 等待文件句柄释放（`crates/desktop/nsis/hooks.nsh` 的 `NSIS_HOOK_PREINSTALL` 钩子），但不会强杀任何进程。
+
 ## 本机采集中心（多实例通用 OneBot v11 + 微信 4.2.x 原生只读采集）
 
 桌面端同时托管多实例通用 OneBot v11 运行态（`crates/desktop/src/collectors.rs` + `crates/relay/src/lib.rs`）与微信 4.2.x 原生只读增量采集运行态（`crates/collector-wx`）：
 
-- **独立队列库**：OneBot 实例使用 `%LOCALAPPDATA%\flashhub\relay-<id>.sqlite`（单实例迁移且旧 `relay.sqlite` 已存在时可复用旧文件）；微信采集使用 `%LOCALAPPDATA%\flashhub\wx-state.sqlite`、`wx-outbox.sqlite` 与私有明文工作副本目录 `wx-work\`；
+- **独立队列库**：OneBot 实例使用 `%LOCALAPPDATA%\flashhub-data\relay-<id>.sqlite`（单实例迁移且旧 `relay.sqlite` 已存在时可复用旧文件）；微信采集使用 `%LOCALAPPDATA%\flashhub-data\wx-state.sqlite`、`wx-outbox.sqlite` 与私有明文工作副本目录 `wx-work\`；
 - **校验与安全边界**：
   - `id` 必须匹配 `^[a-zA-Z0-9_-]{1,32}$`，`name` 长度为 `1..=40` 字符；
   - `mode` 仅允许 `receive_only` / `bidirectional` / `send_only`；其中 `receive_only` 强制归一化 `use_for_push = false` 与 `bot_enabled = false`，且绝不连上游发送 WS、拦截一切下行动作帧；
@@ -218,3 +244,5 @@ cargo build --release -p flash-hub-desktop
 ```
 
 打 NSIS 安装包需要 Tauri CLI（`@tauri-apps/cli@2 build --bundles nsis`），详见 `.github/workflows/release.yml`。
+
+`tauri.conf.json` 的 `bundle.windows.nsis.installerHooks` 指向 `nsis/hooks.nsh`（相对 `crates/desktop/tauri.conf.json` 所在目录），其中只定义 `NSIS_HOOK_PREINSTALL`：若 `$INSTDIR\flash-hub-desktop.exe` 已存在，覆盖写入前先 `Sleep 300` 让出 300ms 等系统释放文件句柄。该钩子不结束任何进程、不按进程名匹配，也不读写安装目录以外的文件。

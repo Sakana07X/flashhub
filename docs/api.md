@@ -1,6 +1,6 @@
 # flashhub 接口文档
 
-版本 0.2.8 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
+版本 0.2.9 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
 最后同步：2026-12-12（新增 `POST /api/llm/models` 模型目录接口与 `LLM_MODELS_FAILED` 错误码；发往 OpenCode 的 LLM 请求自动附带匿名 `x-opencode-session`；两个 LLM 测试接口拒绝内嵌 `user:pass@` 的地址，探测请求不再发送 `temperature` 与 `max_tokens` 以兼容不支持这些参数的新版推理模型）。
 
@@ -227,7 +227,7 @@
 
 ### GET /api/status
 
-    200 {"ok":true,"version":"0.2.8",
+    200 {"ok":true,"version":"0.2.9",
          "auth":{"kind":"master","device_id":null,"can_collect":true},
          "messages":0,"important":0,"pending_push":0,
          "pending_sources":0,"rules":0,

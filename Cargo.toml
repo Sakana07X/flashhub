@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/server", "crates/cli", "crates/desktop", "crates/relay", "crates/collector-wx"]
 
 [workspace.package]
-version = "0.2.8"
+version = "0.2.9"
 edition = "2024"
 license = "AGPL-3.0-only"
 

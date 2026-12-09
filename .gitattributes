@@ -1,1 +1,2 @@
 crates/desktop/gen/schemas/*.json text eol=lf
+crates/desktop/nsis/*.nsh text eol=lf

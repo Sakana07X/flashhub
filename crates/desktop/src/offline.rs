@@ -228,7 +228,7 @@ pub async fn probe_health(server_url: &str, timeout: Duration) -> bool {
 }
 
 /// 返回本机应用数据目录：
-/// - Windows：`%LOCALAPPDATA%\flashhub`
+/// - Windows：`%LOCALAPPDATA%\flashhub-data`（与安装目录 `%LOCALAPPDATA%\flashhub` 彻底分离）
 /// - Linux/macOS：`$XDG_DATA_HOME/flashhub` 或 `$HOME/.local/share/flashhub`
 pub fn app_local_data_dir() -> Option<PathBuf> {
     app_local_data_dir_from(
@@ -243,6 +243,130 @@ pub fn offline_cache_path() -> Option<PathBuf> {
     app_local_data_dir().map(|d| d.join("offline-cache.json"))
 }
 
+/// SQLite 主库必须连同这两个伴随文件一起判断与迁移，避免主库与 WAL 分离。
+const SQLITE_SIDECAR_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
+
+/// 把旧版 Windows 运行时数据从安装目录无损迁移到独立数据目录。
+///
+/// 旧版把 `wx-state.sqlite`、`wx-outbox.sqlite`、`relay*.sqlite`、`wx-work\` 与
+/// `offline-cache.json` 直接写进 NSIS 安装目录 `%LOCALAPPDATA%\flashhub`，与
+/// `flash-hub-desktop.exe`、`uninstall.exe` 混放。这里只搬运行时数据，安装文件原封不动。
+///
+/// 幂等：重复调用没有任何副作用，也绝不覆盖新目录里已有的数据；任何单项失败只打印
+/// 警告，不阻断桌面端启动。
+pub fn migrate_legacy_local_data_dir() {
+    let Some(legacy_dir) = legacy_local_data_dir_from(std::env::var_os("LOCALAPPDATA")) else {
+        return;
+    };
+    let Some(new_dir) = app_local_data_dir() else {
+        return;
+    };
+    migrate_legacy_data_between(&legacy_dir, &new_dir);
+}
+
+/// 按严格白名单把 `legacy_dir` 中的 FlashHub 运行时数据迁移到 `new_dir`。
+fn migrate_legacy_data_between(legacy_dir: &Path, new_dir: &Path) {
+    if legacy_dir == new_dir || !legacy_dir.is_dir() {
+        return;
+    }
+
+    // 单文件与工作目录：仅当目标不存在时迁移，绝不覆盖新目录里更新后的数据。
+    move_entry_if_absent(
+        &legacy_dir.join("offline-cache.json"),
+        &new_dir.join("offline-cache.json"),
+    );
+    move_entry_if_absent(&legacy_dir.join("wx-work"), &new_dir.join("wx-work"));
+
+    for db_name in legacy_sqlite_names(legacy_dir) {
+        migrate_sqlite_group(legacy_dir, new_dir, &db_name);
+    }
+}
+
+/// 收集待迁移的 SQLite 主库文件名：两个固定的微信库，加旧目录顶层的 `relay*.sqlite`。
+fn legacy_sqlite_names(legacy_dir: &Path) -> Vec<String> {
+    let mut names = vec![
+        "wx-state.sqlite".to_string(),
+        "wx-outbox.sqlite".to_string(),
+    ];
+    if let Ok(entries) = std::fs::read_dir(legacy_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with("relay") && name.ends_with(".sqlite") {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 整组迁移一个 SQLite 主库与它存在的 `-wal` / `-shm` 伴随文件。
+///
+/// 新目录里已有同名主库时整组跳过：主库与 WAL 必须一起搬，绝不能只搬一半。
+fn migrate_sqlite_group(legacy_dir: &Path, new_dir: &Path, db_name: &str) {
+    if new_dir.join(db_name).exists() {
+        return;
+    }
+    move_entry_if_absent(&legacy_dir.join(db_name), &new_dir.join(db_name));
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        let file_name = format!("{db_name}{suffix}");
+        move_entry_if_absent(&legacy_dir.join(&file_name), &new_dir.join(&file_name));
+    }
+}
+
+/// 仅当源存在且目标不存在时搬运单个文件或目录，单项失败只打印警告。
+fn move_entry_if_absent(from: &Path, to: &Path) {
+    if !from.exists() || to.exists() {
+        return;
+    }
+    let Some(parent) = to.parent() else {
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(parent) {
+        eprintln!("FlashHub 创建本地数据目录失败: {err}");
+        return;
+    }
+    if let Err(err) = move_entry(from, to) {
+        eprintln!("FlashHub 迁移旧版数据 {} 失败: {err}", from.display());
+    }
+}
+
+/// 优先 `std::fs::rename`（同卷瞬时完成），跨卷失败时退化为复制后删除原文件。
+fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    if from.is_dir() {
+        copy_dir_all(from, to)?;
+        std::fs::remove_dir_all(from)?;
+    } else {
+        std::fs::copy(from, to)?;
+        std::fs::remove_file(from)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn non_empty_path(val: Option<OsString>) -> Option<PathBuf> {
     val.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
@@ -253,12 +377,18 @@ fn app_local_data_dir_from(
     home: Option<OsString>,
 ) -> Option<PathBuf> {
     if let Some(dir) = non_empty_path(local_app_data) {
-        return Some(dir.join("flashhub"));
+        // Windows：NSIS 默认安装目录是 `%LOCALAPPDATA%\flashhub`，运行时数据必须换个目录。
+        return Some(dir.join("flashhub-data"));
     }
     if let Some(dir) = non_empty_path(xdg_data_home) {
         return Some(dir.join("flashhub"));
     }
     non_empty_path(home).map(|h| h.join(".local").join("share").join("flashhub"))
+}
+
+/// 旧版 Windows 运行时数据目录：`<LOCALAPPDATA>\flashhub`，与 NSIS 安装目录重合。
+fn legacy_local_data_dir_from(local_app_data: Option<OsString>) -> Option<PathBuf> {
+    non_empty_path(local_app_data).map(|dir| dir.join("flashhub"))
 }
 
 #[cfg(test)]
@@ -566,6 +696,7 @@ mod tests {
 
     #[test]
     fn cache_path_prefers_localappdata_then_xdg_then_home() {
+        // Windows 运行时数据目录与安装目录 `%LOCALAPPDATA%\flashhub` 分离，落在 `flashhub-data`。
         assert_eq!(
             offline_cache_path_from(
                 Some(OsString::from("/local")),
@@ -574,7 +705,7 @@ mod tests {
             ),
             Some(
                 PathBuf::from("/local")
-                    .join("flashhub")
+                    .join("flashhub-data")
                     .join("offline-cache.json")
             )
         );
@@ -600,6 +731,153 @@ mod tests {
                     .join("offline-cache.json")
             )
         );
+    }
+
+    /// 在临时目录里建好旧版数据目录与新版数据目录。
+    fn legacy_migration_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = unique_test_dir(tag);
+        let legacy = root.join("flashhub");
+        let new_dir = root.join("flashhub-data");
+        std::fs::create_dir_all(&legacy).unwrap();
+        (root, legacy, new_dir)
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content.as_bytes()).unwrap();
+    }
+
+    fn read_file(path: &Path) -> String {
+        String::from_utf8(std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn legacy_migration_moves_runtime_data_and_keeps_install_files() {
+        let (root, legacy, new_dir) = legacy_migration_dirs("migrate");
+
+        // 安装目录文件：迁移后必须原封不动留在旧目录。
+        for install_file in ["flash-hub-desktop.exe", "uninstall.exe", "README.txt"] {
+            write_file(&legacy.join(install_file), install_file);
+        }
+
+        // 运行时数据：离线缓存、微信工作目录、微信两个库与 relay 库（含 WAL / SHM）。
+        write_file(&legacy.join("offline-cache.json"), "{\"synced_at\":1}");
+        write_file(
+            &legacy.join("wx-work").join("nested.txt"),
+            "private working copy",
+        );
+        for db in [
+            "wx-state.sqlite",
+            "wx-state.sqlite-wal",
+            "wx-state.sqlite-shm",
+            "wx-outbox.sqlite",
+            "relay-bot1.sqlite",
+            "relay-bot1.sqlite-wal",
+        ] {
+            write_file(&legacy.join(db), db);
+        }
+
+        migrate_legacy_data_between(&legacy, &new_dir);
+
+        assert_eq!(
+            read_file(&new_dir.join("offline-cache.json")),
+            "{\"synced_at\":1}"
+        );
+        assert_eq!(
+            read_file(&new_dir.join("wx-work").join("nested.txt")),
+            "private working copy"
+        );
+        for db in [
+            "wx-state.sqlite",
+            "wx-state.sqlite-wal",
+            "wx-state.sqlite-shm",
+            "wx-outbox.sqlite",
+            "relay-bot1.sqlite",
+            "relay-bot1.sqlite-wal",
+        ] {
+            assert_eq!(read_file(&new_dir.join(db)), db, "{db} 未迁移到新目录");
+            assert!(!legacy.join(db).exists(), "{db} 迁移后仍留在安装目录");
+        }
+
+        for install_file in ["flash-hub-desktop.exe", "uninstall.exe", "README.txt"] {
+            assert_eq!(
+                read_file(&legacy.join(install_file)),
+                install_file,
+                "{install_file} 不应被迁移或改动"
+            );
+            assert!(!new_dir.join(install_file).exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_migration_never_overwrites_existing_targets_and_is_idempotent() {
+        let (root, legacy, new_dir) = legacy_migration_dirs("migrate-existing");
+
+        // 新目录里已有更新的数据：整组 SQLite 都不能被旧数据覆盖。
+        write_file(&new_dir.join("wx-state.sqlite"), "new-state");
+        write_file(&new_dir.join("relay.sqlite"), "new-relay");
+        write_file(&new_dir.join("offline-cache.json"), "new-cache");
+
+        write_file(&legacy.join("wx-state.sqlite"), "old-state");
+        write_file(&legacy.join("wx-state.sqlite-wal"), "old-state-wal");
+        write_file(&legacy.join("relay.sqlite"), "old-relay");
+        write_file(&legacy.join("relay.sqlite-wal"), "old-relay-wal");
+        write_file(&legacy.join("relay-small.sqlite"), "old-relay-small");
+        write_file(&legacy.join("offline-cache.json"), "old-cache");
+        write_file(&legacy.join("wx-work").join("nested.txt"), "old-work");
+
+        migrate_legacy_data_between(&legacy, &new_dir);
+        migrate_legacy_data_between(&legacy, &new_dir);
+
+        // 目标文件保持原样，WAL 绝不脱离主库单独迁入。
+        assert_eq!(read_file(&new_dir.join("wx-state.sqlite")), "new-state");
+        assert_eq!(read_file(&new_dir.join("relay.sqlite")), "new-relay");
+        assert_eq!(read_file(&new_dir.join("offline-cache.json")), "new-cache");
+        assert!(!new_dir.join("wx-state.sqlite-wal").exists());
+        assert!(!new_dir.join("relay.sqlite-wal").exists());
+
+        // 目标没有的库照常迁移，且二次调用无副作用。
+        assert_eq!(
+            read_file(&new_dir.join("relay-small.sqlite")),
+            "old-relay-small"
+        );
+        assert_eq!(
+            read_file(&new_dir.join("wx-work").join("nested.txt")),
+            "old-work"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_migration_skips_missing_or_same_directory() {
+        let (root, legacy, new_dir) = legacy_migration_dirs("migrate-skip");
+        write_file(&legacy.join("wx-state.sqlite"), "state");
+
+        // 同一个目录时不做任何事，避免自己搬自己。
+        migrate_legacy_data_between(&legacy, &legacy);
+        assert_eq!(read_file(&legacy.join("wx-state.sqlite")), "state");
+        assert!(!new_dir.exists());
+
+        // 旧目录不存在时静默返回，不创建新目录。
+        migrate_legacy_data_between(&root.join("missing"), &new_dir);
+        assert!(!new_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_data_dir_points_at_install_directory_name() {
+        assert_eq!(
+            legacy_local_data_dir_from(Some(OsString::from("/local"))),
+            Some(PathBuf::from("/local").join("flashhub"))
+        );
+        assert_eq!(legacy_local_data_dir_from(None), None);
+        assert_eq!(legacy_local_data_dir_from(Some(OsString::new())), None);
     }
 
     #[test]
