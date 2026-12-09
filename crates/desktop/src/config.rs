@@ -479,6 +479,11 @@ pub struct RelayPublicConfig {
 pub struct DesktopPublicConfig {
     pub server: Option<String>,
     pub configured: bool,
+    /// 当前桌面壳是否自带无边框自绘顶栏。
+    ///
+    /// 恒为 `true`：前端只在探测到 `custom_titlebar === true` 时才渲染自定义顶栏，
+    /// 避免旧版桌面端（无边框改造前）访问新版服务端时叠出「原生标题栏 + 自绘顶栏」双层。
+    pub custom_titlebar: bool,
     pub relay: RelayPublicConfig,
     pub onebot_instances: Vec<OneBotInstancePublicConfig>,
     pub wechat: WechatPublicConfig,
@@ -777,6 +782,7 @@ impl DesktopConfig {
         DesktopPublicConfig {
             server: self.effective_server(),
             configured: self.is_server_configured(),
+            custom_titlebar: true,
             relay: RelayPublicConfig {
                 enabled: self.relay.enabled,
                 auto_start: self.relay.auto_start,
@@ -1246,6 +1252,28 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// 前端靠 `custom_titlebar` 判断是否渲染自绘顶栏，该标记必须在任何配置状态下都为 `true`。
+    #[test]
+    fn desktop_public_config_always_reports_custom_titlebar() {
+        assert!(DesktopConfig::default().to_public().custom_titlebar);
+
+        let configured = DesktopConfig {
+            server: Some("https://hub.example.org:8443".into()),
+            ..Default::default()
+        };
+        assert!(configured.to_public().custom_titlebar);
+
+        // 磁盘上是脏配置（非法更新策略）时也照常为 true，不能随其他字段一起被降级
+        let dirty = DesktopConfig {
+            update: UpdateUserConfig {
+                mode: "bogus".into(),
+                interval_hours: 0,
+            },
+            ..Default::default()
+        };
+        assert!(dirty.to_public().custom_titlebar);
     }
 
     #[test]

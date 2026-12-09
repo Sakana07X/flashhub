@@ -189,6 +189,7 @@ pub(crate) fn build_api_router(state: AppState) -> Router {
         .route("/api/pushes", get(api::list_pushes))
         .route("/api/outbound", get(api::list_outbound))
         .route("/api/push/test", post(api::push_test))
+        .route("/api/llm/test", post(api::llm_test))
         .route(
             "/api/settings",
             get(api::get_settings).put(settings_api::put_settings),
@@ -283,11 +284,16 @@ pub(crate) async fn dispatch_batch(state: AppState, batch: flash_hub_core::aggre
     let push_for_judge = state.push.clone();
     let threshold = hot.push.important_threshold;
     let categories = hot.categories.clone();
+    // 判定失败要落进面板可见的错误摘要，构造错误文本时用它做脱敏。
+    let api_key = hot.llm_api_key.clone();
     tokio::spawn(async move {
         match flash_hub_core::llm::judge_with_categories(&llm, &batch, &categories).await {
             Ok(j) => {
                 let mut s = stats.lock().await;
                 s.judged += 1;
+                // 判定恢复成功即刻清空上一次的错误摘要，面板不再显示过期报错。
+                s.last_judge_error = None;
+                s.last_judge_error_at = None;
                 drop(s);
                 tracing::info!(
                     group = %batch.group_id,
@@ -326,7 +332,11 @@ pub(crate) async fn dispatch_batch(state: AppState, batch: flash_hub_core::aggre
                 }
             }
             Err(e) => {
-                stats.lock().await.judge_failed += 1;
+                let mut s = stats.lock().await;
+                s.judge_failed += 1;
+                s.last_judge_error = Some(sanitize_llm_error(&e.to_string(), api_key.as_deref()));
+                s.last_judge_error_at = Some(now_ms());
+                drop(s);
                 tracing::warn!(error = %e, "LLM 判定失败");
             }
         }
@@ -377,6 +387,51 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 脱敏 LLM 错误文本：抹掉清洗后的 API Key 与 `Bearer` 令牌、剔除控制字符、
+/// 把换行与重复空白压成单空格，最后按**字符**（不是字节）截断到 300 字符，保证 UTF-8 安全。
+///
+/// 输出会直接进面板与 `/api/status`，因此绝不允许把密钥原样带出。
+pub(crate) fn sanitize_llm_error(raw: &str, api_key: Option<&str>) -> String {
+    const MAX_CHARS: usize = 300;
+    const REDACTED: &str = "[已隐去]";
+
+    let secret = api_key.map(str::trim).filter(|k| !k.is_empty());
+    let mut words: Vec<String> = Vec::new();
+    let mut expect_bearer_value = false;
+
+    for word in raw.split_whitespace() {
+        // `split_whitespace` 会吃掉换行与制表，剩余控制字符逐个剔除。
+        let cleaned: String = word.chars().filter(|c| !c.is_control()).collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if expect_bearer_value {
+            expect_bearer_value = false;
+            words.push(REDACTED.to_string());
+            continue;
+        }
+
+        // 上游常把密钥原样回显在错误体里（含放在 URL 查询串中），先按值替换。
+        let masked = match secret {
+            Some(key) => cleaned.replace(key, REDACTED),
+            None => cleaned,
+        };
+        // 兜底：任何形如 `sk-xxxxxxxx` 的独立片段同样视为密钥。
+        let masked = if masked.len() >= 12 && masked.to_ascii_lowercase().starts_with("sk-") {
+            REDACTED.to_string()
+        } else {
+            masked
+        };
+
+        if masked.eq_ignore_ascii_case("bearer") {
+            expect_bearer_value = true;
+        }
+        words.push(masked);
+    }
+
+    words.join(" ").chars().take(MAX_CHARS).collect::<String>()
 }
 
 fn parse_args() -> anyhow::Result<PathBuf> {
@@ -465,7 +520,7 @@ async fn status(
         "pending_sources": counts.3,
         "filter": { "passed": st.passed, "rejected": st.rejected },
         "aggregate": { "pending_windows": pending, "batches": st.batches },
-        "llm": { "enabled": s.snapshot().await.llm.is_some(), "judged": st.judged, "important": st.important, "failed": st.judge_failed },
+        "llm": { "enabled": s.snapshot().await.llm.is_some(), "judged": st.judged, "important": st.important, "failed": st.judge_failed, "last_error": st.last_judge_error, "last_error_at": st.last_judge_error_at },
         "rules": rules,
         "onebot": { "small": small_state, "big": big_state, "instances": instances },
         "collectors": collectors,
@@ -927,6 +982,14 @@ mod tests {
     const COLLECTOR_TOKEN: &str = "srv-collector-secret";
 
     async fn test_state(collector_token: Option<&str>) -> AppState {
+        test_state_with_llm(collector_token, None).await
+    }
+
+    /// 与 `test_state` 一致，但可把 LLM 指向给定回环端点并写入有效密钥文件，用于判定成功/失败路径。
+    async fn test_state_with_llm(
+        collector_token: Option<&str>,
+        llm_base_url: Option<&str>,
+    ) -> AppState {
         let dir =
             std::env::temp_dir().join(format!("flashhub-ws-{}", devices::generate_device_id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -935,6 +998,15 @@ mod tests {
         flash_hub_core::persona::store::ensure_default(&pool)
             .await
             .expect("default persona");
+
+        let (llm_base_url, llm_key_file, llm_text_model) = match llm_base_url {
+            Some(url) => {
+                let key_path = dir.join("llm.key");
+                std::fs::write(&key_path, "sk-live-judge-123456\n").expect("write key");
+                (url.to_string(), key_path, "judge-model".to_string())
+            }
+            None => (String::new(), PathBuf::from("nonexistent"), String::new()),
+        };
 
         let cfg = Config {
             server: ServerConfig {
@@ -964,9 +1036,9 @@ mod tests {
             ingest: IngestConfig::default(),
             filter: FilterConfig::default(),
             llm: LlmConfig {
-                base_url: String::new(),
-                api_key_file: PathBuf::from("nonexistent"),
-                text_model: String::new(),
+                base_url: llm_base_url,
+                api_key_file: llm_key_file,
+                text_model: llm_text_model,
                 vision_model: None,
                 timeout_ms: 1000,
             },
@@ -1137,6 +1209,125 @@ mod tests {
             .await
             .expect("bytes");
         serde_json::from_slice(&bytes).expect("json")
+    }
+
+    /// 本地回环 LLM 桩：按队列顺序返回 `(状态码, 响应体)`，队列空时兜底 200 `{}`。
+    async fn spawn_llm_stub(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let (base, _log, handle) = test_support::spawn_llm_stub(responses).await;
+        (base, handle)
+    }
+
+    /// 轮询统计直到满足条件，避免依赖固定 sleep 造成的偶发失败。
+    async fn wait_for_stats<F: Fn(&Stats) -> bool>(st: &AppState, done: F) {
+        for _ in 0..300 {
+            let stats = st.stats.lock().await;
+            if done(&stats) {
+                return;
+            }
+            drop(stats);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("等待判定统计更新超时");
+    }
+
+    fn sample_batch() -> flash_hub_core::aggregate::Batch {
+        flash_hub_core::aggregate::Batch {
+            group_id: "g-llm".into(),
+            platform: "qq".into(),
+            messages: Vec::new(),
+            started_at: 1,
+            ended_at: 2,
+        }
+    }
+
+    /// 判定失败要在 `GET /api/status` 的 `llm.last_error` 里透出脱敏原因，成功一次后清空。
+    #[tokio::test]
+    async fn status_exposes_then_clears_last_judge_error() {
+        let (base, srv) = spawn_llm_stub(vec![
+            (
+                400,
+                r#"{"error":{"message":"model_not_found","type":"invalid_request_error"}}"#,
+            ),
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"{\"important\":false,\"score\":0.1,\"category\":\"其他\",\"summary\":\"闲聊\"}"}}]}"#,
+            ),
+        ])
+        .await;
+        let st = test_state_with_llm(None, Some(&base)).await;
+        let api = build_api_router(st.clone());
+
+        // 初始态：没有判定过，两个字段都是 null
+        let body = api_status(&api).await;
+        assert!(body["llm"]["last_error"].is_null());
+        assert!(body["llm"]["last_error_at"].is_null());
+
+        dispatch_batch(st.clone(), sample_batch()).await;
+        wait_for_stats(&st, |s| s.judge_failed == 1).await;
+
+        let body = api_status(&api).await;
+        assert_eq!(body["llm"]["failed"].as_u64(), Some(1));
+        let raw_err = body["llm"]["last_error"]
+            .as_str()
+            .expect("判定失败后必须透出 last_error");
+        assert!(raw_err.contains("400"), "应带状态码，实际：{raw_err}");
+        assert!(
+            raw_err.contains("model_not_found"),
+            "应带上游原因，实际：{raw_err}"
+        );
+        assert!(
+            !raw_err.contains("sk-live-judge-123456"),
+            "绝不泄露密钥，实际：{raw_err}"
+        );
+        assert!(
+            raw_err.chars().count() <= 300,
+            "错误摘要必须 ≤ 300 字符，实际：{}",
+            raw_err.chars().count()
+        );
+        assert!(body["llm"]["last_error_at"].as_i64().is_some_and(|v| v > 0));
+
+        // 下一次判定成功必须把上一次的错误摘要与时间戳一起清空
+        dispatch_batch(st.clone(), sample_batch()).await;
+        wait_for_stats(&st, |s| s.judged == 1).await;
+
+        let body = api_status(&api).await;
+        assert_eq!(body["llm"]["judged"].as_u64(), Some(1));
+        assert!(body["llm"]["last_error"].is_null());
+        assert!(body["llm"]["last_error_at"].is_null());
+
+        srv.abort();
+    }
+
+    /// 脱敏函数自身的契约：抹密钥与 `Bearer`、压换行、按字符截断且 UTF-8 安全。
+    #[test]
+    fn sanitize_llm_error_redacts_secrets_and_bounds_length() {
+        // 密钥原值（含出现在 URL 查询串里的形态）必须被抹掉
+        let raw = "LLM 返回 401: {\"error\":\"invalid key sk-abcdefghijklmnop for https://hub.example/v1?key=sk-abcdefghijklmnop\"}";
+        let cleaned = sanitize_llm_error(raw, Some("sk-abcdefghijklmnop"));
+        assert!(!cleaned.contains("sk-abcdefghijklmnop"), "实际：{cleaned}");
+        assert!(cleaned.contains("401"));
+
+        // Bearer 令牌一律抹掉
+        let cleaned = sanitize_llm_error(
+            "上游拒绝: Authorization: Bearer abc123def456 无效",
+            Some("unrelated-key"),
+        );
+        assert!(!cleaned.contains("abc123def456"), "实际：{cleaned}");
+        assert!(cleaned.contains("Authorization:"));
+
+        // 换行与重复空白压成单空格
+        let cleaned = sanitize_llm_error("第一行\n\n第二行\t第三行   第四行", None);
+        assert_eq!(cleaned, "第一行 第二行 第三行 第四行");
+
+        // 长文本按字符截断到 300，绝不产生半截 UTF-8
+        let cleaned = sanitize_llm_error(&"错".repeat(500), None);
+        assert_eq!(cleaned.chars().count(), 300);
+
+        // 空输入与空密钥不 panic
+        assert_eq!(sanitize_llm_error("", None), "");
+        assert_eq!(sanitize_llm_error("   \n  ", Some("   ")), "");
     }
 
     #[tokio::test]
@@ -1474,5 +1665,113 @@ mod tests {
             );
         }
         srv_ct.abort();
+    }
+}
+
+/// 用例共享的本地回环桩服务，避免测试依赖外部网络与真实上游。
+#[cfg(test)]
+pub(crate) mod test_support {
+    use serde_json::Value;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Mutex;
+
+    /// 桩服务收到的一次请求，供用例断言路径、鉴权头与请求体。
+    #[derive(Debug, Clone)]
+    pub(crate) struct StubRequest {
+        pub path: String,
+        pub authorization: Option<String>,
+        pub body: Value,
+    }
+
+    /// 启动按队列顺序返回 `(状态码, 响应体)` 的 LLM 桩；队列空时兜底 200 `{}`。
+    ///
+    /// 返回 `(base_url, 请求记录, 任务句柄)`，调用方负责在结束时 `abort()`。
+    pub(crate) async fn spawn_llm_stub(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<StubRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                // 读完整个请求头与请求体，避免客户端写端被提前关闭打断。
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break 0,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        }
+                    }
+                };
+                if header_end == 0 {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_string();
+                let authorization = head.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_string())
+                });
+                let body =
+                    serde_json::from_slice::<Value>(&buf[header_end..]).unwrap_or(Value::Null);
+                seen_bg.lock().await.push(StubRequest {
+                    path,
+                    authorization,
+                    body,
+                });
+
+                let (code, body) = queue.lock().await.pop_front().unwrap_or((200, "{}"));
+                let reason = if code == 200 { "OK" } else { "Bad Request" };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), seen, handle)
     }
 }

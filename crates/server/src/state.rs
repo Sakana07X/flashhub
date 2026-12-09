@@ -96,4 +96,8 @@ pub struct Stats {
     pub judged: u64,
     pub important: u64,
     pub judge_failed: u64,
+    /// 最近一次 LLM 判定失败的脱敏原因（UTF-8 安全截断 ≤ 300 字符），成功一次即清空。
+    pub last_judge_error: Option<String>,
+    /// 最近一次 LLM 判定失败的时间戳（毫秒，UTC），与 `last_judge_error` 同生命周期。
+    pub last_judge_error_at: Option<i64>,
 }

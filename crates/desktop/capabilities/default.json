@@ -40,6 +40,12 @@
     "allow-sync-session-token",
     "allow-capture-wechat-media-key",
     "allow-save-notification-config",
-    "allow-send-desktop-notification"
+    "allow-send-desktop-notification",
+    "allow-window-start-dragging",
+    "allow-window-minimize",
+    "allow-window-toggle-maximize",
+    "allow-window-is-maximized",
+    "allow-window-close",
+    "allow-set-window-theme"
   ]
 }

@@ -147,3 +147,33 @@ commands.allow = ["save_notification_config"]
 identifier = "allow-send-desktop-notification"
 description = "允许通过受控命令发送原生系统 Toast 通知"
 commands.allow = ["send_desktop_notification"]
+
+[[permission]]
+identifier = "allow-window-start-dragging"
+description = "允许在自绘顶栏按下时拖动主窗口"
+commands.allow = ["window_start_dragging"]
+
+[[permission]]
+identifier = "allow-window-minimize"
+description = "允许最小化主窗口"
+commands.allow = ["window_minimize"]
+
+[[permission]]
+identifier = "allow-window-toggle-maximize"
+description = "允许在最大化与还原之间切换主窗口"
+commands.allow = ["window_toggle_maximize"]
+
+[[permission]]
+identifier = "allow-window-is-maximized"
+description = "允许读取主窗口当前是否最大化"
+commands.allow = ["window_is_maximized"]
+
+[[permission]]
+identifier = "allow-window-close"
+description = "允许把主窗口收起到系统托盘"
+commands.allow = ["window_close"]
+
+[[permission]]
+identifier = "allow-set-window-theme"
+description = "允许按 light / dark / system 同步主窗口主题"
+commands.allow = ["set_window_theme"]

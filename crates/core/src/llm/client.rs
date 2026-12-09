@@ -214,6 +214,8 @@ impl LlmClient {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(10))
+            // 诚实声明自身身份，绝不伪装任何第三方客户端。
+            .user_agent(format!("FlashHub/{}", crate::VERSION))
             .build()?;
         Ok(Self {
             http,
@@ -283,6 +285,32 @@ impl LlmClient {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("响应缺少 choices[0].message.content"))?;
         Ok(content.to_string())
+    }
+
+    /// 最小连通性探测：向 `{base_url}/chat/completions` 发一条 `ping`，
+    /// 返回模型回包内容的修剪预览（最多 80 字符）。
+    ///
+    /// 上游返回非 2xx 时直接透出状态码与截断后的响应体，供面板排障。
+    pub async fn probe(&self) -> anyhow::Result<String> {
+        let body = json!({
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "ping" }],
+        });
+        let text = self.post_completions(&body).await?;
+        let preview = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or(text);
+        Ok(truncate(preview.trim(), 80))
     }
 
     async fn post_completions(&self, body: &Value) -> anyhow::Result<String> {
@@ -448,5 +476,141 @@ mod tests {
             tool.to_json(),
             json!({"role": "tool", "tool_call_id": "call_1", "content": "[]"})
         );
+    }
+
+    /// 本地回环桩：接受一次连接，记录请求方法与请求体，返回固定状态码与响应体。
+    async fn spawn_stub(
+        status_line: &'static str,
+        body: String,
+    ) -> (String, tokio::task::JoinHandle<(String, Value, String)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定回环端口失败");
+        let addr = listener.local_addr().expect("读取回环地址失败");
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("接受连接失败");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.expect("读取请求失败");
+                assert!(n > 0, "连接在请求头完成前关闭");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = header
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.expect("读取请求体失败");
+                assert!(n > 0, "请求体未读完连接即关闭");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let path = header
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or_default()
+                .to_string();
+            let user_agent = header
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("user-agent")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let sent: Value = serde_json::from_slice(&buf[header_end..header_end + content_len])
+                .expect("探测请求体应为合法 JSON");
+
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(resp.as_bytes())
+                .await
+                .expect("写回响应失败");
+            stream.shutdown().await.expect("关闭连接失败");
+            (path, sent, user_agent)
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn probe_sends_minimal_ping_and_returns_trimmed_preview() {
+        let (base, srv) = spawn_stub(
+            "200 OK",
+            r#"{"choices":[{"message":{"role":"assistant","content":"  pong  "}}]}"#.to_string(),
+        )
+        .await;
+        let llm = LlmClient::new(&base, "sk-test", "probe-model", Duration::from_secs(5))
+            .expect("构造客户端失败");
+
+        let preview = llm.probe().await.expect("探测应成功");
+        assert_eq!(preview, "pong");
+
+        let (path, body, user_agent) = srv.await.expect("桩服务异常");
+        assert_eq!(path, "/chat/completions");
+        assert_eq!(body["model"], "probe-model");
+        assert_eq!(body["max_tokens"], 16);
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "ping");
+        assert!(
+            user_agent.starts_with("FlashHub/"),
+            "User-Agent 必须诚实声明自身身份，实际为 {user_agent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_success_preview_is_capped_at_eighty_chars() {
+        let long = "字".repeat(200);
+        let payload =
+            format!(r#"{{"choices":[{{"message":{{"role":"assistant","content":"{long}"}}}}]}}"#);
+        let (base, srv) = spawn_stub("200 OK", payload).await;
+        let llm = LlmClient::new(&base, "sk-test", "probe-model", Duration::from_secs(5))
+            .expect("构造客户端失败");
+
+        let preview = llm.probe().await.expect("探测应成功");
+        assert_eq!(preview.chars().count(), 80);
+        assert!(srv.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn probe_propagates_upstream_error_status_and_body() {
+        let (base, srv) = spawn_stub(
+            "400 Bad Request",
+            r#"{"error":{"message":"model_not_found","type":"invalid_request_error"}}"#.to_string(),
+        )
+        .await;
+        let llm = LlmClient::new(&base, "sk-test", "probe-model", Duration::from_secs(5))
+            .expect("构造客户端失败");
+
+        let err = llm.probe().await.expect_err("400 必须报错");
+        let msg = err.to_string();
+        assert!(msg.contains("400"), "错误信息应带状态码，实际: {msg}");
+        assert!(
+            msg.contains("model_not_found"),
+            "错误信息应带上游响应体，实际: {msg}"
+        );
+        assert!(
+            !msg.contains("sk-test"),
+            "错误信息绝不泄露密钥，实际: {msg}"
+        );
+        assert!(srv.await.is_ok());
     }
 }

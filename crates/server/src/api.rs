@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{QueryBuilder, Row, Sqlite};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub(crate) fn now_ms() -> i64 {
@@ -517,6 +517,128 @@ pub struct PushTestReq {
     pub text: Option<String>,
 }
 
+/// 面板「LLM 连通性测试」入参：三个字段全部可选，缺省一律回退当前热配置。
+#[derive(Debug, Default, Deserialize)]
+pub struct LlmTestReq {
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+}
+
+/// 校验模型地址：必须以 `http://` 或 `https://` 开头且带非空主机名。
+fn is_valid_llm_base_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && !host.contains(char::is_whitespace) && !host.starts_with('@')
+}
+
+/// 面板「测试连通性」：发一条最小探测请求，成功回预览、失败回脱敏原因。
+///
+/// 与 `POST /api/push/test` 保持同一契约——**永远 HTTP 200 + `ok` 字段**，
+/// 且响应体里的任何错误都经过脱敏，绝不泄露 `api_key`。
+pub async fn llm_test(State(st): State<AppState>, Json(p): Json<LlmTestReq>) -> Json<Value> {
+    let hot = st.snapshot().await;
+
+    let base_url = p
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| hot.llm_base_url.trim().to_string());
+    if !is_valid_llm_base_url(&base_url) {
+        return Json(json!({
+            "ok": false,
+            "error": {
+                "code": "VALIDATION",
+                "message": "模型地址必须以 http:// 或 https:// 开头并包含有效主机名"
+            }
+        }));
+    }
+
+    let model = p
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| hot.llm_text_model.trim().to_string());
+    if model.is_empty() {
+        return Json(json!({
+            "ok": false,
+            "error": { "code": "VALIDATION", "message": "尚未填写模型名称，请先在设置中填写后再测试" }
+        }));
+    }
+
+    let api_key = match p
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::hotcfg::clean_value(raw) {
+            Some(cleaned) => cleaned,
+            None => {
+                return Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "VALIDATION",
+                        "message": "API Key 看起来是占位符（如 placeholder / <api-key> / __LLM_API_KEY__），请填写真实密钥"
+                    }
+                }));
+            }
+        },
+        None => match hot.llm_api_key.clone() {
+            Some(saved) => saved,
+            None => {
+                return Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "LLM_NOT_CONFIGURED",
+                        "message": "尚未配置 LLM API Key，请先填写后再测试"
+                    }
+                }));
+            }
+        },
+    };
+
+    let started = Instant::now();
+    let result = match flash_hub_core::llm::client::LlmClient::new(
+        &base_url,
+        &api_key,
+        &model,
+        Duration::from_secs(15),
+    ) {
+        Ok(client) => client.probe().await,
+        Err(e) => Err(e),
+    };
+    let latency_ms = started.elapsed().as_millis() as i64;
+
+    Json(match result {
+        Ok(preview) => json!({
+            "ok": true,
+            "model": model,
+            "latency_ms": latency_ms,
+            "reply_preview": preview,
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "model": model,
+            "latency_ms": latency_ms,
+            "error": {
+                "code": "LLM_TEST_FAILED",
+                "message": crate::sanitize_llm_error(&e.to_string(), Some(&api_key)),
+            }
+        }),
+    })
+}
+
 pub async fn list_outbound(State(st): State<AppState>) -> Json<Value> {
     let items = flash_hub_core::outbound::recent(&st.pool, 50)
         .await
@@ -901,6 +1023,19 @@ mod tests {
             IngestConfig::default().max_batch,
         );
         cfg.owner.qq = owner.to_string();
+        spawn_app(cfg, None).await
+    }
+
+    /// LLM 连通性测试用：端点与密钥都可控，密钥同时写入服务端密钥文件。
+    async fn test_app_with_llm(base_url: &str, key: Option<&str>) -> (Router, AppState) {
+        let dir = test_dir();
+        let key_path = dir.join("llm.key");
+        if let Some(content) = key {
+            std::fs::write(&key_path, content).expect("write key");
+        }
+        let mut cfg = base_config(&dir, key_path, IngestConfig::default().max_batch);
+        cfg.llm.base_url = base_url.to_string();
+        cfg.llm.text_model = "saved-model".to_string();
         spawn_app(cfg, None).await
     }
 
@@ -1736,6 +1871,172 @@ mod tests {
             .await
             .expect("count");
         assert_eq!(rows, 1);
+    }
+
+    /// 未配置任何密钥时，连通性测试必须明确回 `LLM_NOT_CONFIGURED`，绝不去打上游。
+    #[tokio::test]
+    async fn llm_test_rejects_when_api_key_missing() {
+        // 端点与模型都已配置，只缺密钥：必须落到 LLM_NOT_CONFIGURED 而不是 VALIDATION
+        let (app, _st) = test_app_with_llm("https://hub.example/v1", None).await;
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/test",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "LLM_NOT_CONFIGURED");
+        assert_eq!(
+            v["error"]["message"],
+            "尚未配置 LLM API Key，请先填写后再测试"
+        );
+
+        // 入参传占位词同样按未配置处理，返回 VALIDATION
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/test",
+            Some(MASTER_TOKEN),
+            Some(json!({ "api_key": "placeholder" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        // 地址与模型名各有一条独立校验（此处用未配置端点/模型的空配置环境）
+        let (app, _st) = test_app().await;
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/test",
+            Some(MASTER_TOKEN),
+            Some(json!({ "base_url": "ftp://hub.example/v1", "api_key": "sk-live-123456" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/test",
+            Some(MASTER_TOKEN),
+            Some(json!({ "base_url": "https://hub.example/v1", "api_key": "sk-live-123456" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        // 未携带令牌一律 401，与其他面板接口一致
+        let (s, _) = call_json(&app, Method::POST, "/api/llm/test", None, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    /// 已保存配置可用时，空对象入参直接打上游并回 `ok: true` 与延迟、预览。
+    #[tokio::test]
+    async fn llm_test_uses_saved_config_and_reports_latency() {
+        let (base, log, srv) = crate::test_support::spawn_llm_stub(vec![(
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"pong"}}]}"#,
+        )])
+        .await;
+        let (app, _st) = test_app_with_llm(&base, Some("sk-live-saved-123456")).await;
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/test",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["model"], "saved-model");
+        assert_eq!(v["reply_preview"], "pong");
+        assert!(v["latency_ms"].as_i64().is_some_and(|ms| ms >= 0));
+
+        let seen = log.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/v1/chat/completions");
+        assert_eq!(seen[0].body["model"], "saved-model");
+        assert_eq!(seen[0].body["messages"][0]["content"], "ping");
+        assert_eq!(
+            seen[0].authorization.as_deref(),
+            Some("Bearer sk-live-saved-123456")
+        );
+        drop(seen);
+        srv.abort();
+    }
+
+    /// 入参覆盖已保存配置后上游返回 400：仍是 HTTP 200 + `ok: false`，且响应体绝不泄露 api_key。
+    #[tokio::test]
+    async fn llm_test_forwards_upstream_400_without_leaking_api_key() {
+        let (saved_base, saved_log, saved_srv) = crate::test_support::spawn_llm_stub(vec![(
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"saved-pong"}}]}"#,
+        )])
+        .await;
+        let (override_base, override_log, override_srv) = crate::test_support::spawn_llm_stub(vec![(
+            400,
+            r#"{"error":{"message":"model_not_found for sk-override-9876543210","type":"invalid_request_error"}}"#,
+        )])
+        .await;
+        // 已保存配置指向「会成功」的桩，若入参没有生效就会返回 ok:true，用例随即失败。
+        let (app, _st) = test_app_with_llm(&saved_base, Some("sk-live-saved-123456")).await;
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/test",
+            Some(MASTER_TOKEN),
+            Some(json!({
+                "base_url": override_base,
+                "model": "override-model",
+                "api_key": "sk-override-9876543210",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "契约必须是 HTTP 200 + ok:false");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["model"], "override-model");
+        assert_eq!(v["error"]["code"], "LLM_TEST_FAILED");
+        let msg = v["error"]["message"].as_str().expect("应带错误信息");
+        assert!(msg.contains("400"), "应带状态码，实际：{msg}");
+        assert!(msg.contains("model_not_found"), "应带上游原因，实际：{msg}");
+
+        // 无论入参密钥还是已保存密钥都不得出现在响应体里
+        let body = v.to_string();
+        assert!(
+            !body.contains("sk-override-9876543210"),
+            "响应体泄露入参密钥：{body}"
+        );
+        assert!(
+            !body.contains("sk-live-saved-123456"),
+            "响应体泄露已保存密钥：{body}"
+        );
+
+        assert!(
+            saved_log.lock().await.is_empty(),
+            "入参 base_url 必须覆盖已保存配置"
+        );
+        let seen = override_log.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/v1/chat/completions");
+        assert_eq!(seen[0].body["model"], "override-model");
+        assert_eq!(seen[0].body["max_tokens"], 16);
+        assert_eq!(
+            seen[0].authorization.as_deref(),
+            Some("Bearer sk-override-9876543210")
+        );
+        drop(seen);
+        saved_srv.abort();
+        override_srv.abort();
     }
 
     fn collector_body(

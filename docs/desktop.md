@@ -6,8 +6,8 @@
 
 当前已实现的核心能力（见 `crates/desktop/src/` 与 `crates/relay/src/lib.rs`）：
 
-- **Tauri 2 + WebView2**：窗口 1120×760（最小 900×600），深色主题；
-- **常驻与系统能力**：单实例（`tauri-plugin-single-instance`）、窗口位置与尺寸记忆（`tauri-plugin-window-state`，剥离 `VISIBLE` 位以保证 `--minimized` 静默进托盘）、开机自启（`tauri-plugin-autostart`，默认携带 `--minimized`）、原生系统 Toast 通知（`tauri-plugin-notification`，通过受控命令转发）与系统托盘；
+- **Tauri 2 + WebView2**：窗口 1120×760（最小 900×600），**无边框 + 自绘顶栏**（`decorations(false)`、`shadow(true)`、`resizable(true)`），WebGL2 极光与 Liquid Glass 直接铺到窗口顶边，不再出现 Windows 原生黑色标题栏；
+- **常驻与系统能力**：单实例（`tauri-plugin-single-instance`）、窗口位置与尺寸记忆（`tauri-plugin-window-state`，剥离 `VISIBLE` 位以保证 `--minimized` 静默进托盘，并剥离 `DECORATIONS` 位以防止旧版保存的 `decorations: true` 在升级后被恢复、把原生黑框拉回来）、开机自启（`tauri-plugin-autostart`，默认携带 `--minimized`）、原生系统 Toast 通知（`tauri-plugin-notification`，通过受控命令转发）与系统托盘；
 - **系统托盘菜单**：`显示主窗口`、`切换服务器…`、`重新加载面板`、`在浏览器中打开`、`检查更新…`、`开机启动`、`退出 FlashHub`（关窗默认收进托盘；退出时先优雅停掉全部运行中的 OneBot 实例以释放端口与 SQLite WAL）。
 
 ## 首次引导与启动三态
@@ -112,6 +112,16 @@
 2. **免更新**：前端改动部署即生效，桌面端只在壳能力变化时才需要重新发版；
 3. **token 复用**：登录态存在 WebView2 的 origin 存储里，和浏览器一致的「一次输入、长期有效」。
 
+## 无边框窗口与自绘顶栏
+
+Windows 原生标题栏与面板自绘顶栏会叠出「黑色顶栏 + 重复标题」的双层观感，因此 `0.2.8` 起主窗口改为**无边框 + 前端自绘顶栏**：
+
+- 构建参数：`WebviewWindowBuilder` 使用 `.decorations(false)`、`.shadow(true)`、`.resizable(true)`，**不再设置 `.theme(...)`**。窗口主题改由前端在拿到用户偏好后调用 `set_window_theme` 同步（`light` / `dark` / `system`），这样浅色主题下不会残留黑色原生框架；
+- 升级兼容：`tauri-plugin-window-state` 的状态位同时剥离 `VISIBLE` 与 `DECORATIONS`，从 `0.2.7` 升级时即使 `window-state` 文件里存着 `decorated: true` 也不会被回写，避免原生黑框复活；
+- **能力探测字段**：`get_desktop_config()` 返回的 `DesktopPublicConfig` 新增 `custom_titlebar: bool`，当前桌面壳固定为 `true`。前端**只在 `custom_titlebar === true` 时**才渲染自绘顶栏，这样旧版（`0.2.7`）桌面端访问新版服务端时不会出现「原生标题栏 + 自绘顶栏」双顶栏；
+- **受控窗口命令**：拖动、最小化、最大化/还原、最大化状态读取、收起到托盘与主题同步全部经 Rust 封装命令，且**只操作 `"main"` 窗口**，生产路径零 `unwrap()`（缺窗口、系统调用失败均返回中文 `Err`）；这些命令同样计入 `REMOTE_DESKTOP_PERMISSIONS`，对已配置的精确 `server` origin 动态授权；
+- 关闭语义不变：`window_close` 执行 `win.hide()` 收进托盘，与 `WindowEvent::CloseRequested` 的拦截行为一致，不会结束进程。
+
 ## 精确源动态权限与安全边界
 
 - **精确源动态授权**：`crates/desktop/capabilities/default.json` 仅对 `local: true` 的 `main` 窗口开放权限；远程页面在 `ensure_remote_capability` 中通过 `CapabilityBuilder` **仅对已配置的精确 `server` origin** 动态授予受控桌面命令（含 `REMOTE_DESKTOP_PERMISSIONS` 中的多实例 OneBot IPC）与 `core:event:allow-listen` / `allow-unlisten`，绝不使用 `https://*` 静态通配符；
@@ -127,7 +137,7 @@
 
 | 命令 | 入参 | 返回值 | 说明 |
 | --- | --- | --- | --- |
-| `get_desktop_config` | 无 | `DesktopPublicConfig` | 读取服务器与采集器公开配置（含脱敏的 `onebot_instances`） |
+| `get_desktop_config` | 无 | `DesktopPublicConfig` | 读取服务器与采集器公开配置（含脱敏的 `onebot_instances`，以及恒为 `true` 的 `custom_titlebar` 自绘顶栏探测位） |
 | `test_server_url` | `{ url }` | `ServerProbeResult` | 规范化 URL 并请求 `GET /api/health`（5s 超时），返回服务端元数据或中文错误 |
 | `save_server_url` | `{ url }` | `Promise<string>` | 校验、原子保存 `desktop.json`、注册精确源权限并导航至 `{server}/login` |
 | `open_server_setup` | 无 | `Promise<void>` | 切回 `index.html?setup=1` 并显示主窗口 |
@@ -151,6 +161,17 @@
 | `save_update_config` | `{ config: { mode, interval_hours } }` | `Promise<DesktopUpdateStatus>` | 校验 `manual`/`auto` 与 `1..=720` 周期，原子写入 `desktop.json` 并立即唤醒调度器 |
 | `check_update` | 无 | `Promise<DesktopUpdateStatus>` | 手动检查 GitHub Release 更新，更新缓存态并在 `manual` 发现新版时更新托盘与发送事件 |
 | `install_update` | 无 | `Promise<void>` | 下载校验并安装更新，推送 `updater-progress` 事件后重启 |
+
+### 窗口与自绘顶栏
+
+| 命令 | 入参 | 返回值 | 说明 |
+| --- | --- | --- | --- |
+| `window_start_dragging` | 无 | `Promise<void>` | 在自绘顶栏按下时调用，走系统原生窗口拖动（无边框窗口唯一的拖动方式） |
+| `window_minimize` | 无 | `Promise<void>` | 最小化主窗口 |
+| `window_toggle_maximize` | 无 | `Promise<boolean>` | 已最大化则还原并返回 `false`，否则最大化并返回 `true` |
+| `window_is_maximized` | 无 | `Promise<boolean>` | 读取主窗口当前是否最大化（用于刷新顶栏按钮图标） |
+| `window_close` | 无 | `Promise<void>` | 收起到系统托盘（`win.hide()`），与关闭按钮的既有行为一致，不退出进程 |
+| `set_window_theme` | `{ theme }` | `Promise<void>` | `theme` 仅接受 `light` / `dark` / `system`（大小写不敏感、自动 trim），`system` 表示跟随系统；非法值返回 `Err` |
 
 ### 本机采集中心（多实例 OneBot v11 + 微信）
 

@@ -66,6 +66,12 @@ const REMOTE_DESKTOP_PERMISSIONS: &[&str] = &[
     "allow-capture-wechat-media-key",
     "allow-save-notification-config",
     "allow-send-desktop-notification",
+    "allow-window-start-dragging",
+    "allow-window-minimize",
+    "allow-window-toggle-maximize",
+    "allow-window-is-maximized",
+    "allow-window-close",
+    "allow-set-window-theme",
 ];
 
 #[derive(Default)]
@@ -315,6 +321,72 @@ fn open_external_url(url: String) -> Result<(), String> {
     open_in_browser(parsed.as_str())
 }
 
+/// 统一取 `main` 窗口句柄：无边框自绘顶栏的全部窗口操作都只允许作用于主窗口。
+fn main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
+    app.get_webview_window("main")
+        .ok_or_else(|| "未找到主窗口".to_string())
+}
+
+#[tauri::command]
+fn window_start_dragging(app: tauri::AppHandle) -> Result<(), String> {
+    let win = main_window(&app)?;
+    win.start_dragging()
+        .map_err(|e| format!("拖动窗口失败: {e}"))
+}
+
+#[tauri::command]
+fn window_minimize(app: tauri::AppHandle) -> Result<(), String> {
+    let win = main_window(&app)?;
+    win.minimize().map_err(|e| format!("最小化窗口失败: {e}"))
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: tauri::AppHandle) -> Result<bool, String> {
+    let win = main_window(&app)?;
+    if win
+        .is_maximized()
+        .map_err(|e| format!("读取窗口最大化状态失败: {e}"))?
+    {
+        win.unmaximize().map_err(|e| format!("还原窗口失败: {e}"))?;
+        Ok(false)
+    } else {
+        win.maximize().map_err(|e| format!("最大化窗口失败: {e}"))?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn window_is_maximized(app: tauri::AppHandle) -> Result<bool, String> {
+    let win = main_window(&app)?;
+    win.is_maximized()
+        .map_err(|e| format!("读取窗口最大化状态失败: {e}"))
+}
+
+#[tauri::command]
+fn window_close(app: tauri::AppHandle) -> Result<(), String> {
+    let win = main_window(&app)?;
+    // 与 `CloseRequested` 行为一致：收进托盘常驻，而不是结束进程。
+    win.hide().map_err(|e| format!("收起窗口到托盘失败: {e}"))
+}
+
+/// 解析前端传来的窗口主题值：`light` / `dark` 映射到具体主题，`system` 表示跟随系统。
+fn parse_window_theme(raw: &str) -> Result<Option<tauri::Theme>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => Ok(Some(tauri::Theme::Light)),
+        "dark" => Ok(Some(tauri::Theme::Dark)),
+        "system" => Ok(None),
+        _ => Err("窗口主题仅允许 light / dark / system".to_string()),
+    }
+}
+
+#[tauri::command]
+fn set_window_theme(app: tauri::AppHandle, theme: String) -> Result<(), String> {
+    let parsed = parse_window_theme(&theme)?;
+    let win = main_window(&app)?;
+    win.set_theme(parsed)
+        .map_err(|e| format!("设置窗口主题失败: {e}"))
+}
+
 async fn reload_panel(app: tauri::AppHandle) {
     let cfg = config::load_current_config();
     let Some(win) = app.get_webview_window("main") else {
@@ -389,8 +461,14 @@ fn main() {
 
     builder = builder
         .plugin(
+            // 同时剥离 VISIBLE 与 DECORATIONS：前者保证 `--minimized` 静默进托盘，
+            // 后者防止从旧版升级时把 `decorations: true` 恢复回来，重新拉出原生黑色边框。
             tauri_plugin_window_state::Builder::default()
-                .with_state_flags(StateFlags::all().difference(StateFlags::VISIBLE))
+                .with_state_flags(
+                    StateFlags::all()
+                        .difference(StateFlags::VISIBLE)
+                        .difference(StateFlags::DECORATIONS),
+                )
                 .build(),
         )
         .plugin(tauri_plugin_autostart::init(
@@ -438,6 +516,12 @@ fn main() {
             collectors::capture_wechat_media_key,
             save_notification_config,
             send_desktop_notification,
+            window_start_dragging,
+            window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_close,
+            set_window_theme,
         ]);
 
     builder = builder.setup(move |app| {
@@ -469,7 +553,11 @@ fn main() {
             .min_inner_size(900.0, 600.0)
             .center()
             .visible(initial_visible)
-            .theme(Some(tauri::Theme::Dark))
+            // 无边框自绘顶栏：让 WebGL2 极光与 Liquid Glass 一直铺到窗口顶边。
+            // 不再锁定 `.theme(Dark)`，浅/深/系统主题由前端通过 `set_window_theme` 同步。
+            .decorations(false)
+            .shadow(true)
+            .resizable(true)
             .build()?;
 
         // 点关闭按钮收进托盘：消息中枢要常驻，关窗不等于退出
@@ -637,8 +725,40 @@ fn main() {
 mod tests {
     use super::{
         MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS, is_allowed_external_url,
-        remote_origin_pattern, sanitize_notification_text,
+        parse_window_theme, remote_origin_pattern, sanitize_notification_text,
     };
+
+    #[test]
+    fn parse_window_theme_accepts_light_dark_system_case_insensitively_and_rejects_others() {
+        assert_eq!(
+            parse_window_theme("light").expect("light 应合法"),
+            Some(tauri::Theme::Light)
+        );
+        assert_eq!(
+            parse_window_theme("dark").expect("dark 应合法"),
+            Some(tauri::Theme::Dark)
+        );
+        assert_eq!(parse_window_theme("system").expect("system 应合法"), None);
+
+        // 大小写不敏感 + 首尾空白容错
+        assert_eq!(
+            parse_window_theme("  LIGHT  ").expect("大写 light 应合法"),
+            Some(tauri::Theme::Light)
+        );
+        assert_eq!(
+            parse_window_theme("DaRk").expect("混合大小写 dark 应合法"),
+            Some(tauri::Theme::Dark)
+        );
+        assert_eq!(
+            parse_window_theme("\tSystem\r\n").expect("大写 system 应合法"),
+            None
+        );
+
+        // 非法值与空串一律拒绝，绝不静默回退到某个主题
+        for bad in ["", "   ", "auto", "default", "light-dark"] {
+            assert!(parse_window_theme(bad).is_err(), "{bad:?} 应被拒绝");
+        }
+    }
 
     #[test]
     fn sanitize_notification_text_strips_control_chars_and_bounds_length() {

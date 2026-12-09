@@ -1,8 +1,8 @@
 # flashhub 接口文档
 
-版本 0.2.7 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
+版本 0.2.8 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-10（`GET /api/settings` 新增密钥来源 `api_key_source`、`api_key_file_set` 与管理员 QQ 来源 `owner_qq_source`；新增 `POST /api/push/test` 的 `OWNER_NOT_CONFIGURED` 契约；机器人指令文案统一为「管理员」）。
+最后同步：2026-12-11（`GET /api/status` 的 `llm` 新增 `last_error` / `last_error_at` 透出最近一次判定失败原因；新增 `POST /api/llm/test` 连通性测试接口与 `LLM_NOT_CONFIGURED` / `LLM_TEST_FAILED` 错误码）。
 
 ---
 
@@ -54,6 +54,8 @@
 | `COLLECTOR_FORBIDDEN` | 403 | 设备令牌未授权桌面采集权限（`can_collect = false`）或试图自签/自授采集权限 |
 | `VALIDATION` | 400 | 字段校验失败或请求体 JSON 非法（含 `POST /api/pair/claim`），`message` 是可展示的中文原因 |
 | `OWNER_NOT_CONFIGURED` | 200 | 未配置管理员 / 推送接收 QQ 时 `POST /api/push/test` 的拒绝入队提示（`ok: false`，不写库） |
+| `LLM_NOT_CONFIGURED` | 200 | 未配置任何 LLM API Key（面板覆盖与服务端密钥文件都没有）时 `POST /api/llm/test` 的拒绝提示（`ok: false`，不发请求） |
+| `LLM_TEST_FAILED` | 200 | `POST /api/llm/test` 探测失败（上游非 2xx、超时、连接失败或响应不可解析），`message` 已脱敏且 ≤ 300 字符 |
 | `INVALID_CODE` | 400 | 配对码格式非法、不存在、已使用或已过期 |
 | `UNSUPPORTED` | 400 | 当前运行环境未安装更新助手，不支持在线应用更新 |
 | `NO_UPDATE` | 400 | 暂无可用更新或缺少对应的平台安装包资产 |
@@ -224,13 +226,14 @@
 
 ### GET /api/status
 
-    200 {"ok":true,"version":"0.2.7",
+    200 {"ok":true,"version":"0.2.8",
          "auth":{"kind":"master","device_id":null,"can_collect":true},
          "messages":0,"important":0,"pending_push":0,
          "pending_sources":0,"rules":0,
          "filter":{"passed":0,"rejected":0},
          "aggregate":{"pending_windows":0,"batches":0},
-         "llm":{"enabled":false,"judged":0,"important":0,"failed":0},
+         "llm":{"enabled":false,"judged":0,"important":0,"failed":0,
+                "last_error":null,"last_error_at":null},
          "onebot":{"small":"online","big":"offline","instances":[
            {"id":"small","mode":"bidirectional","connected":true,"self_id":"200000000",
             "can_send":true,"use_for_push":true,"bot_enabled":true,"connected_at":1796670000000}
@@ -238,6 +241,12 @@
          "collectors":[]}
 
 `auth` 反映当前调用方凭证的权限上下文：`kind` 为 `"master"` 或 `"device"`，`device_id` 在设备令牌访问时为 `"dev_..."`（主令牌为 `null`），`can_collect` 表示是否具备桌面采集与 OneBot WS 接入权限；`onebot.small` / `onebot.big` 取值 `online` / `offline`；`onebot.instances` 实时列出全部在线 OneBot v11 实例快照（含 `id`、`mode`、`connected`、`self_id`、`can_send`、`use_for_push`、`bot_enabled`、`connected_at`）；`collectors` 与 `GET /api/collectors` 返回格式一致。
+
+`llm.last_error` / `llm.last_error_at` 透出最近一次 LLM 判定失败的原因与时间戳（Unix 毫秒）：
+
+- 判定失败时写入 `last_error`（已脱敏：抹掉 API Key 与 `Bearer` 令牌、压缩换行、按字符截断到 300 字符以内）并把 `last_error_at` 置为当前毫秒时间；
+- **下一次判定成功后两者一起清空为 `null`**，面板据此区分「历史报错」与「当前仍失败」；
+- 从未失败过或已恢复时均为 `null`；该字段只描述判定链路，不表示 `POST /api/llm/test` 的结果。
 
 ### GET /api/sources
 
@@ -428,6 +437,42 @@
 - 该分支不会写入 `pushes` 表，避免前端把空账号的测试推送误显示为「已入队」
 - 管理员 QQ 未配置时推送轮询同样整轮跳过（不消耗 retry、不产生失败出站记录），在面板填入有效 QQ 并保存后立刻恢复消费
 
+### POST /api/llm/test
+
+一键测试 LLM 端点连通性：用一条最小探测请求打 `{base_url}/chat/completions`，把延迟与模型回包预览直接回给面板，不必等真实批次判定失败才发现配置有问题。
+
+请求（三个字段**全部可选**，允许直接发空对象 `{}`）：
+
+    {"base_url": "https://api.example.com/v1", "model": "gpt-4o-mini", "api_key": "sk-..."}
+
+解析顺序：
+
+- `base_url`：入参非空 trim 优先，否则回退当前热配置 `llm.base_url`；必须 `http://` 或 `https://` 且含有效主机名，否则 `VALIDATION`
+- `model`：入参非空 trim 优先，否则回退热配置 `llm.text_model`；为空返回 `VALIDATION`
+- `api_key`：入参提供且非空时先用与服务端保存一致的占位词清洗，命中占位词（`placeholder` / `<api-key>` / `__LLM_API_KEY__` 等）返回 `VALIDATION`；未提供则回退内存中已生效的密钥；仍无可用密钥返回 `LLM_NOT_CONFIGURED`
+
+探测请求固定为 `{"model": <model>, "temperature": 0.0, "max_tokens": 16, "messages": [{"role":"user","content":"ping"}]}`，客户端超时 `15s`，`User-Agent` 如实声明为 `FlashHub/<版本号>`。
+
+成功：
+
+    200 {"ok":true,"model":"gpt-4o-mini","latency_ms":412,"reply_preview":"pong"}
+
+- `reply_preview` 取 `choices[0].message.content` 的修剪后文本，最多 80 字符
+
+失败：
+
+    200 {"ok":false,"model":"gpt-4o-mini","latency_ms":388,
+         "error":{"code":"LLM_TEST_FAILED","message":"LLM 返回 400 Bad Request: {\"error\":{\"message\":\"model_not_found\"}}"}}
+
+    200 {"ok":false,"error":{"code":"LLM_NOT_CONFIGURED",
+         "message":"尚未配置 LLM API Key，请先填写后再测试"}}
+
+    200 {"ok":false,"error":{"code":"VALIDATION","message":"模型地址必须以 http:// 或 https:// 开头并包含有效主机名"}}
+
+- **始终 HTTP 200 + `ok` 字段**，与 `POST /api/push/test` 契约一致；上游非 2xx 不会变成 5xx
+- `error.message` 经统一脱敏：抹掉 API Key 与 `Bearer` 令牌、压缩换行、按字符截断 ≤ 300 字符（UTF-8 安全），**响应体绝不包含明文 `api_key`**
+- 该接口只做连通性与鉴权验证，不写库、不改热配置、不影响 `GET /api/status` 的 `llm.last_error`
+
 ### PATCH /api/important/{id}
 
 更新单条重要消息的处理状态。
@@ -605,6 +650,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-11 | `GET /api/status` 的 `llm` 新增 `last_error` / `last_error_at`（判定失败时透出脱敏原因与时间戳，判定成功一次即清空）；新增 `POST /api/llm/test` 连通性测试接口及 `LLM_NOT_CONFIGURED` / `LLM_TEST_FAILED` 错误码；`LlmClient` 如实声明 `User-Agent: FlashHub/<版本>` |
 | 2026-12-08 | 设备令牌引入 `can_collect` 最小权限隔离（默认 `false`）：`GET /api/status` 返回 `auth` 上下文、`POST /api/pair/code` 支持授权 `can_collect` 并防提权、新增 `PATCH /api/devices/{id}`、采集接口与 OneBot WS 对无权限设备 fail-closed 返回 `403 COLLECTOR_FORBIDDEN` |
 | 2026-12-08 | 采集接口（`POST /api/ingest`、`POST /api/collector/heartbeat`）与 OneBot WS `/onebot/{id}` 支持双轨鉴权：同时接受 `Authorization: Bearer <panel-or-device-token>` 与独立 `x-collector-token`，明确 `401 UNAUTHORIZED` 与 `503 COLLECTOR_DISABLED` 语义 |
 | 2026-12-08 | 升级 `/onebot/{id}` 通用多实例 WS 接入（`AccountMode` 三重收发模式、`big`/`readonly` 硬锁定、`x-onebot-*` 控制头、动态实例 `collector-token` 鉴权）、`GET /api/status` 返回实时 `onebot.instances[]`、`GET/PUT /api/settings` 新增 9 项 `bot.*` 策略热开关 |

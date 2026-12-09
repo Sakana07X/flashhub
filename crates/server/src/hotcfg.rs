@@ -19,6 +19,10 @@ pub struct HotCfg {
     pub llm_base_url: String,
     pub llm_text_model: String,
     pub llm_vision_model: Option<String>,
+    /// 清洗后的有效 LLM 密钥，**仅服务端内存使用**（连通性测试回退用）。
+    ///
+    /// 绝不序列化、写日志或出现在任何 GET 响应里；对外只暴露 `api_key_set` / `api_key_source`。
+    pub(crate) llm_api_key: Option<String>,
     pub api_key_set: bool,
     /// 密钥来源：`"panel"`（面板覆盖）/ `"file"`（服务端密钥文件）/ `"none"`（均未配置）。
     pub api_key_source: &'static str,
@@ -66,7 +70,9 @@ fn is_placeholder(t: &str) -> bool {
 
 /// 空值、部署脚本残留的占位符（`__XXX__`、`<api-key>`、`placeholder` 等）都视为未配置，
 /// 避免把假密钥或假地址当成可用配置回给面板。
-fn clean(v: &str) -> Option<String> {
+///
+/// 同时供 `api::llm_test` 复用于入参密钥清洗，保证「面板保存」与「连通性测试」判定一致。
+pub(crate) fn clean_value(v: &str) -> Option<String> {
     let t = v.trim();
     if t.is_empty() || t.starts_with("__") {
         return None;
@@ -121,8 +127,8 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
     }
 
     // 管理员 QQ 同样过滤占位符：配置里写 __OWNER_QQ__ / placeholder 一律视为未配置。
-    let panel_owner_qq = ov.get(rt::OWNER_QQ).and_then(|v| clean(v));
-    let file_owner_qq = clean(&cfg.owner.qq);
+    let panel_owner_qq = ov.get(rt::OWNER_QQ).and_then(|v| clean_value(v));
+    let file_owner_qq = clean_value(&cfg.owner.qq);
     let owner_qq_source = if panel_owner_qq.is_some() {
         "panel"
     } else if file_owner_qq.is_some() {
@@ -134,20 +140,20 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
 
     let llm_base_url = ov
         .get(rt::LLM_BASE_URL)
-        .and_then(|v| clean(v))
-        .or_else(|| clean(&cfg.llm.base_url))
+        .and_then(|v| clean_value(v))
+        .or_else(|| clean_value(&cfg.llm.base_url))
         .unwrap_or_default();
     let llm_text_model = ov
         .get(rt::LLM_TEXT_MODEL)
-        .and_then(|v| clean(v))
-        .or_else(|| clean(&cfg.llm.text_model))
+        .and_then(|v| clean_value(v))
+        .or_else(|| clean_value(&cfg.llm.text_model))
         .unwrap_or_default();
     let llm_vision_model = match ov.get(rt::LLM_VISION_MODEL) {
-        Some(v) => clean(v),
-        None => cfg.llm.vision_model.as_deref().and_then(clean),
+        Some(v) => clean_value(v),
+        None => cfg.llm.vision_model.as_deref().and_then(clean_value),
     };
-    let panel_api_key = ov.get(rt::LLM_API_KEY).and_then(|v| clean(v));
-    let file_api_key = cfg.read_api_key().ok().and_then(|s| clean(&s));
+    let panel_api_key = ov.get(rt::LLM_API_KEY).and_then(|v| clean_value(v));
+    let file_api_key = cfg.read_api_key().ok().and_then(|s| clean_value(&s));
     // 只有服务端密钥文件里是有效非占位密钥时才算「有文件回退」，供面板决定清除提示。
     let api_key_file_set = file_api_key.is_some();
     let api_key_source = if panel_api_key.is_some() {
@@ -205,6 +211,7 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
             llm_base_url,
             llm_text_model,
             llm_vision_model,
+            llm_api_key: api_key,
             api_key_set,
             api_key_source,
             api_key_file_set,
@@ -310,20 +317,26 @@ mod tests {
             "sk-xxxx",
             "sk-placeholder",
         ] {
-            assert!(clean(raw).is_none(), "{raw:?} 应视为未配置");
+            assert!(clean_value(raw).is_none(), "{raw:?} 应视为未配置");
         }
-        assert_eq!(clean("  sk-live-key-123  "), Some("sk-live-key-123".into()));
-        // 占位词只按整值匹配：含占位词的合法密钥不能被误杀
-        assert_eq!(clean("sk-example-live"), Some("sk-example-live".into()));
-        assert_eq!(clean("sk-none-123"), Some("sk-none-123".into()));
         assert_eq!(
-            clean("sk-placeholder-real"),
+            clean_value("  sk-live-key-123  "),
+            Some("sk-live-key-123".into())
+        );
+        // 占位词只按整值匹配：含占位词的合法密钥不能被误杀
+        assert_eq!(
+            clean_value("sk-example-live"),
+            Some("sk-example-live".into())
+        );
+        assert_eq!(clean_value("sk-none-123"), Some("sk-none-123".into()));
+        assert_eq!(
+            clean_value("sk-placeholder-real"),
             Some("sk-placeholder-real".into())
         );
         // 典型管理员 QQ 也不能被占位词表误伤
-        assert_eq!(clean("10001"), Some("10001".into()));
+        assert_eq!(clean_value("10001"), Some("10001".into()));
         // 尖括号只在首尾成对时才视为模板值
-        assert_eq!(clean("<api-key>tail"), Some("<api-key>tail".into()));
+        assert_eq!(clean_value("<api-key>tail"), Some("<api-key>tail".into()));
     }
 
     /// 服务端文件写的是占位符时，绝不能报「已配置」。
