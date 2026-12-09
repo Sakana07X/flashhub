@@ -2,6 +2,7 @@ import { createApp } from 'vue'
 import App from './App.vue'
 import router from './router'
 import { setToken, UNAUTHORIZED_EVENT } from './api'
+import { detectCustomTitlebar, isTauriEnv } from './desktop'
 import './style.css'
 import { installBackdrop } from './gpu/backdrop'
 import { installTheme } from './theme'
@@ -19,22 +20,33 @@ if (injected) {
 // 深浅模式：套用已存选择并在 system 模式下跟随系统
 installTheme()
 
-createApp(App).use(router).mount('#app')
+function mountApp() {
+  createApp(App).use(router).mount('#app')
 
-window.addEventListener(UNAUTHORIZED_EVENT, () => {
-  if (router.currentRoute.value.path !== '/login') {
-    void router.replace('/login')
-  }
-})
-
-/* 首屏遮罩：样式表与模块脚本都在路上时先盖一层纯背景色，
-   等应用挂载完成再淡出——避免闪出未排版好的裸 DOM */
-const boot = document.getElementById('boot')
-if (boot) {
-  requestAnimationFrame(() => {
-    boot.style.opacity = '0'
-    window.setTimeout(() => boot.remove(), 280)
+  window.addEventListener(UNAUTHORIZED_EVENT, () => {
+    if (router.currentRoute.value.path !== '/login') {
+      void router.replace('/login')
+    }
   })
+
+  /* 首屏遮罩：样式表与模块脚本都在路上时先盖一层纯背景色，
+     等应用挂载完成再淡出——避免闪出未排版好的裸 DOM */
+  const boot = document.getElementById('boot')
+  if (boot) {
+    requestAnimationFrame(() => {
+      boot.style.opacity = '0'
+      window.setTimeout(() => boot.remove(), 280)
+    })
+  }
+}
+
+if (isTauriEnv()) {
+  void Promise.race([
+    detectCustomTitlebar(),
+    new Promise<void>((resolve) => window.setTimeout(resolve, 150)),
+  ]).finally(mountApp)
+} else {
+  mountApp()
 }
 
 // 背景由 WebGL2 接管；不可用时自动回退 CSS 极光

@@ -359,7 +359,7 @@ onMounted(async () => {
         </p>
       </div>
       <button
-        class="btn min-h-[38px] shrink-0"
+        class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
         type="button"
         :disabled="loading"
         @click="load(true)"
@@ -429,7 +429,7 @@ onMounted(async () => {
 
           <button
             type="button"
-            class="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 text-[12.5px] font-medium transition-colors select-none"
+            class="inline-flex min-h-[44px] sm:min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 text-[12.5px] font-medium transition-colors select-none"
             :class="
               hasDeadlineOnly
                 ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--fg)]'
@@ -455,7 +455,7 @@ onMounted(async () => {
             <input
               v-model="queryText"
               type="search"
-              class="field field-with-icon min-h-[38px] pl-10"
+              class="field field-with-icon min-h-[44px] sm:min-h-[38px] pl-10"
               placeholder="搜索摘要、建议动作或原文"
               aria-label="搜索重要消息"
               enterkeyhint="search"
@@ -464,7 +464,7 @@ onMounted(async () => {
 
           <select
             v-model="selectedSource"
-            class="field min-h-[38px] min-w-0 flex-1 sm:w-44 sm:flex-none"
+            class="field min-h-[44px] sm:min-h-[38px] min-w-0 flex-1 sm:w-44 sm:flex-none"
             aria-label="按来源筛选"
             @change="onFilterChange"
           >
@@ -474,7 +474,7 @@ onMounted(async () => {
             </option>
           </select>
 
-          <button type="submit" class="btn min-h-[38px] shrink-0 px-4">筛选</button>
+          <button type="submit" class="btn min-h-[44px] sm:min-h-[38px] shrink-0 px-4">筛选</button>
         </div>
       </form>
     </div>

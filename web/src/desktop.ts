@@ -542,12 +542,35 @@ export async function sendDesktopNotification(title: string, body: string): Prom
   }
 }
 
-export const customTitlebarEnabled = ref(false)
+const CUSTOM_TITLEBAR_CACHE_KEY = 'flashhub.custom_titlebar'
+
+function readCachedCustomTitlebar(): boolean {
+  if (!isTauriEnv()) return false
+  try {
+    return sessionStorage.getItem(CUSTOM_TITLEBAR_CACHE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeCachedCustomTitlebar(enabled: boolean) {
+  try {
+    sessionStorage.setItem(CUSTOM_TITLEBAR_CACHE_KEY, enabled ? '1' : '0')
+  } catch {
+    /* 隐私模式或存储受限时忽略 */
+  }
+}
+
+export const customTitlebarEnabled = ref(readCachedCustomTitlebar())
 let customTitlebarChecked = false
 
 function applyTitlebarHeightVar(enabled: boolean) {
   if (typeof document === 'undefined') return
   document.documentElement.style.setProperty('--titlebar-h', enabled ? '38px' : '0px')
+}
+
+if (customTitlebarEnabled.value) {
+  applyTitlebarHeightVar(true)
 }
 
 export async function detectCustomTitlebar(force = false): Promise<boolean> {
@@ -565,10 +588,12 @@ export async function detectCustomTitlebar(force = false): Promise<boolean> {
     const enabled = cfg?.custom_titlebar === true
     customTitlebarEnabled.value = enabled
     applyTitlebarHeightVar(enabled)
+    writeCachedCustomTitlebar(enabled)
     return enabled
   } catch {
     customTitlebarEnabled.value = false
     applyTitlebarHeightVar(false)
+    writeCachedCustomTitlebar(false)
     return false
   }
 }

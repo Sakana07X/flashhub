@@ -108,7 +108,7 @@ function onSearch() {
         </p>
       </div>
       <button
-        class="btn min-h-[38px] shrink-0"
+        class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
         type="button"
         :disabled="loading"
         @click="load(true)"
@@ -132,7 +132,7 @@ function onSearch() {
           <input
             v-model="q"
             type="search"
-            class="field field-with-icon min-h-[38px] pl-10"
+            class="field field-with-icon min-h-[44px] sm:min-h-[38px] pl-10"
             placeholder="搜索消息内容"
             aria-label="搜索消息内容"
             enterkeyhint="search"
@@ -140,7 +140,7 @@ function onSearch() {
         </div>
         <select
           v-model="source"
-          class="field min-h-[38px] min-w-0 flex-1 sm:w-44 sm:flex-none"
+          class="field min-h-[44px] sm:min-h-[38px] min-w-0 flex-1 sm:w-44 sm:flex-none"
           aria-label="按来源筛选"
           @change="onSearch"
         >
@@ -149,7 +149,7 @@ function onSearch() {
             {{ s.name || s.external_id }}
           </option>
         </select>
-        <button type="submit" class="btn min-h-[38px] shrink-0 px-4">查询</button>
+        <button type="submit" class="btn min-h-[44px] sm:min-h-[38px] shrink-0 px-4">查询</button>
       </form>
     </div>
 

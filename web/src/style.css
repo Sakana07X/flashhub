@@ -21,6 +21,7 @@
 :root {
   color-scheme: dark;
   --titlebar-h: 0px;
+  --titlebar-bg: rgba(10, 11, 15, 0.42);
 
   --bg: #0a0b0f;
   --bg-soft: #0f1117;
@@ -67,6 +68,7 @@
 
 :root[data-theme='light'] {
   color-scheme: light;
+  --titlebar-bg: rgba(238, 241, 247, 0.52);
 
   --bg: #eef1f7;
   --bg-soft: #e6ebf3;
@@ -416,6 +418,15 @@ body {
   select.field option {
     background-color: var(--bg-soft);
     color: var(--fg);
+  }
+  @media (max-width: 639px), (pointer: coarse) {
+    .btn,
+    .field {
+      min-height: 44px;
+    }
+    .seg-btn {
+      min-height: 38px;
+    }
   }
   .field-with-icon {
     padding-inline-start: 2.5rem;

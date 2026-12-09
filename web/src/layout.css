@@ -138,10 +138,16 @@
   align-items: stretch;
   justify-content: space-between;
   height: var(--titlebar-h, 38px);
-  background: color-mix(in oklab, var(--bg) 42%, transparent);
+  background: var(--titlebar-bg);
   backdrop-filter: blur(14px) saturate(160%);
   -webkit-backdrop-filter: blur(14px) saturate(160%);
-  border-bottom: 1px solid color-mix(in oklab, var(--line) 65%, transparent);
+  border-bottom: 1px solid var(--line);
+}
+@supports (background: color-mix(in oklab, black, transparent)) {
+  .desktop-titlebar {
+    background: color-mix(in oklab, var(--bg) 42%, transparent);
+    border-bottom-color: color-mix(in oklab, var(--line) 65%, transparent);
+  }
 }
 .desktop-titlebar-drag {
   display: flex;

@@ -64,7 +64,7 @@ onUnmounted(() => {
 <template>
   <div
     class="desktop-titlebar"
-    role="banner"
+    role="group"
     aria-label="窗口标题栏"
     @mousedown="onDragMouseDown"
     @dblclick="onToggleMaximize"
