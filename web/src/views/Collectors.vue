@@ -1255,10 +1255,10 @@ onUnmounted(() => {
           <span class="badge badge-alt tabular-nums">协议端在线 {{ connectedCount }}</span>
         </div>
         <RouterLink
-          to="/admin/settings?tab=bot"
+          to="/admin/bot"
           class="inline-flex items-center gap-1 text-[12px] dim hover:text-[var(--fg)]"
         >
-          <span>管理端 → 系统设置（机器人指令与触发策略）</span>
+          <span>管理端 → QQ 机器人（指令与触发策略）</span>
           <ArrowUpRight class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         </RouterLink>
       </section>
@@ -1439,7 +1439,7 @@ onUnmounted(() => {
                   />
                 </span>
                 <span class="text-[11.5px] leading-4 muted">
-                  绝不采集消息入库，默认用于推送与主人私聊指令 / 提问
+                  绝不采集消息入库，默认用于推送与管理员私聊指令 / 提问
                 </span>
               </label>
             </div>
@@ -1653,10 +1653,10 @@ onUnmounted(() => {
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-[12.5px] font-medium">本实例下行能力开关</span>
               <RouterLink
-                to="/admin/settings?tab=bot"
+                to="/admin/bot"
                 class="inline-flex items-center gap-1 text-[11.5px] dim hover:text-[var(--fg)]"
               >
-                <span>前往管理端 → 系统设置调整指令与触发开关</span>
+                <span>前往管理端 → QQ 机器人调整指令与触发开关</span>
                 <ArrowUpRight class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               </RouterLink>
             </div>

@@ -260,7 +260,7 @@ async function onForceConnect() {
                 v-if="typeof testResult.owner_configured === 'boolean'"
                 class="badge"
               >
-                {{ testResult.owner_configured ? '已配置主人' : '未配置主人' }}
+                {{ testResult.owner_configured ? '已配置管理员 QQ' : '未配置管理员 QQ' }}
               </span>
             </div>
           </div>

@@ -44,6 +44,7 @@ const testing = ref(false)
 
 const err = ref('')
 const msg = ref('')
+const warn = ref('')
 
 const status = ref<StatusResp | null>(null)
 const info = ref<SettingsResp | null>(null)
@@ -170,6 +171,7 @@ async function save() {
   ownerQqTouched.value = true
   err.value = ''
   msg.value = ''
+  warn.value = ''
   if (ownerQqError.value) {
     err.value = ownerQqError.value
     return
@@ -197,6 +199,7 @@ async function save() {
     }
     const r = await api.saveSettings(patch)
     editable.value = r.editable || editable.value
+    if (r.warning) warn.value = r.warning
     const d = await api.settings()
     info.value = d
     editable.value = d.editable || editable.value
@@ -222,9 +225,11 @@ async function clearOwnerQq() {
   clearingOwnerQq.value = true
   err.value = ''
   msg.value = ''
+  warn.value = ''
   try {
     const r = await api.saveSettings({ owner_qq: '' })
     editable.value = r.editable || {}
+    if (r.warning) warn.value = r.warning
     const d = await api.settings()
     info.value = d
     editable.value = d.editable || editable.value
@@ -246,6 +251,7 @@ async function testPush() {
   testing.value = true
   err.value = ''
   msg.value = ''
+  warn.value = ''
   try {
     await api.testPush()
     msg.value = '已入队：走一遍推送流水线，几秒后在「推送」页的发送记录里看结果'
@@ -306,6 +312,9 @@ onMounted(load)
       style="color: var(--ok)"
     >
       {{ msg }}
+    </p>
+    <p v-if="warn" role="status" class="glass px-4 py-3 text-[13px]" style="color: var(--warn)">
+      {{ warn }}
     </p>
 
     <div v-if="loading" class="glass px-4 py-10 text-center text-[12px] muted">加载中…</div>
