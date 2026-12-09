@@ -47,7 +47,7 @@ impl PushService {
         }
     }
 
-    /// 面板改了推送配置或主人 QQ 后热替换，不必重启。
+    /// 面板改了推送配置或管理员 QQ 后热替换，不必重启。
     pub fn set_runtime(&mut self, cfg: PushConfig, owner_qq: String) {
         self.cfg = cfg;
         self.owner_qq = owner_qq;
@@ -73,6 +73,12 @@ impl PushService {
     pub async fn tick(&mut self) -> anyhow::Result<TickReport> {
         let mut report = TickReport::default();
         let now = now_ms();
+
+        // 管理员 QQ 未配置时整轮跳过：不向空账号发信、不白耗 retry，也不留下失败出站记录。
+        // 面板填入有效 QQ 后 `set_runtime` 会热更新，下一轮自然恢复消费。
+        if self.owner_qq.trim().is_empty() {
+            return Ok(report);
+        }
 
         if self.in_quiet_hours(now) {
             report.deferred_quiet = true;
@@ -238,6 +244,66 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onebot::ws_sink::OneBotRegistry;
+
+    /// 建一个跑过迁移的独立库，用于验证 tick 的库内副作用。
+    async fn fresh_pool() -> SqlitePool {
+        let id = crate::devices::generate_device_id();
+        let dir = std::env::temp_dir().join(format!("flashhub-push-{id}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pool = crate::store::open(&dir.join("t.sqlite"))
+            .await
+            .expect("open");
+        crate::store::migrate(&pool).await.expect("migrate");
+        pool
+    }
+
+    /// 管理员 QQ 留空时 tick 必须整体跳过：不发信、不计失败、不动 retry。
+    #[tokio::test]
+    async fn tick_skips_when_owner_qq_is_empty() {
+        let pool = fresh_pool().await;
+        // 空注册表且无 HTTP 兜底：一旦真的尝试发送必然失败，用来证明提前返回。
+        let mut svc = PushService::new(
+            pool.clone(),
+            PushConfig::default(),
+            String::new(),
+            Sender::Registry {
+                registry: OneBotRegistry::new(),
+                fallback_http: None,
+            },
+        );
+        let id = svc
+            .enqueue(&PushPayload {
+                group_id: "555".into(),
+                group_name: Some("实验室群".into()),
+                summary: "明天10点集合".into(),
+                score: 0.9,
+                deadline: None,
+            })
+            .await
+            .expect("enqueue");
+
+        let report = svc.tick().await.expect("tick");
+        assert_eq!(report.sent, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.merged_groups, 0);
+
+        let (status, retry): (String, i64) =
+            sqlx::query_as("SELECT status, retry FROM pushes WHERE id = ?1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+        assert_eq!(status, "pending");
+        assert_eq!(retry, 0);
+
+        // 也不能留下 private: 的失败出站记录
+        let outbound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(outbound, 0);
+    }
 
     #[test]
     fn quiet_hours_cross_midnight() {

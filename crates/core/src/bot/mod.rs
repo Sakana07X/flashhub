@@ -284,7 +284,7 @@ pub fn route(ev: &Event, ctx: &BotRouteContext<'_>) -> Option<BotAction> {
         };
         let owner_deny = || BotAction::Reply {
             target: target.clone(),
-            text: "该指令仅限主人使用".to_string(),
+            text: "该指令仅限管理员使用".to_string(),
         };
 
         match cmd.as_str() {
@@ -478,7 +478,7 @@ async fn run_builtin(
                  - {prefix}ping：连通性探测\n\
                  - {prefix}reset：清空当前会话历史\n\
                  - {prefix}ask <内容>：向 AI 提问\n\
-                 主人指令（仅限主人）：\n\
+                 管理员指令（仅限管理员）：\n\
                  - {prefix}status：运行状态与在线实例概览\n\
                  - {prefix}important [N]：最近 N 条未处理重要消息（1-15）\n\
                  - {prefix}search <关键词>：检索最近消息（最多 8 条）\n\
@@ -490,14 +490,14 @@ async fn run_builtin(
         BuiltinCommand::Ping => Ok(format!("pong · FlashHub v{VERSION}（实例 {instance_id}）")),
         BuiltinCommand::Reset => {
             if conv_key.contains(":group:") && !is_owner {
-                return Ok("该指令仅限主人使用".to_string());
+                return Ok("该指令仅限管理员使用".to_string());
             }
             let n = qa::conv::clear(pool, conv_key).await?;
             Ok(format!("上下文已清空（{n} 条）"))
         }
         BuiltinCommand::Status => {
             if !is_owner {
-                return Ok("该指令仅限主人使用".to_string());
+                return Ok("该指令仅限管理员使用".to_string());
             }
             let counts: (i64, i64, i64, i64) = sqlx::query_as(
                 "SELECT (SELECT COUNT(*) FROM messages),
@@ -545,7 +545,7 @@ async fn run_builtin(
         }
         BuiltinCommand::Important { limit } => {
             if !is_owner {
-                return Ok("该指令仅限主人使用".to_string());
+                return Ok("该指令仅限管理员使用".to_string());
             }
             let rows = sqlx::query(
                 "SELECT i.score, i.category, i.summary, i.deadline, m.group_name, m.group_id
@@ -587,7 +587,7 @@ async fn run_builtin(
         }
         BuiltinCommand::Search { query } => {
             if !is_owner {
-                return Ok("该指令仅限主人使用".to_string());
+                return Ok("该指令仅限管理员使用".to_string());
             }
             let q = query.trim();
             if q.is_empty() {
@@ -633,7 +633,7 @@ async fn run_builtin(
         }
         BuiltinCommand::Sources => {
             if !is_owner {
-                return Ok("该指令仅限主人使用".to_string());
+                return Ok("该指令仅限管理员使用".to_string());
             }
             let counts: (i64, i64, i64) = sqlx::query_as(
                 "SELECT
@@ -677,7 +677,7 @@ async fn run_builtin(
         }
         BuiltinCommand::Persona { selector } => {
             if !is_owner {
-                return Ok("该指令仅限主人使用".to_string());
+                return Ok("该指令仅限管理员使用".to_string());
             }
             let all = persona::store::list(pool).await?;
             if let Some(raw_sel) = selector {
@@ -953,7 +953,7 @@ mod tests {
         let non_owner_status = ev(
             r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{"type":"text","data":{"text":"/status"}}]}"#,
         );
-        // owner_only = true 时非主人直接忽略
+        // owner_only = true 时非管理员直接忽略
         assert!(
             route(
                 &non_owner_status,
@@ -962,7 +962,7 @@ mod tests {
             .is_none()
         );
 
-        // owner_only = false 时非主人可触发 /ping，但敏感指令被硬拦截
+        // owner_only = false 时非管理员可触发 /ping，但敏感指令被硬拦截
         policy.owner_only = false;
         for cmd in [
             "/status",
@@ -975,7 +975,7 @@ mod tests {
                 r#"{{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{{"type":"text","data":{{"text":"{cmd}"}}}}]}}"#
             ));
             match route(&e, &base_ctx(AccountMode::Bidirectional, "10001", &policy)) {
-                Some(BotAction::Reply { text, .. }) => assert_eq!(text, "该指令仅限主人使用"),
+                Some(BotAction::Reply { text, .. }) => assert_eq!(text, "该指令仅限管理员使用"),
                 other => panic!("{cmd} 应被拒绝，实际 {other:?}"),
             }
         }
@@ -994,7 +994,7 @@ mod tests {
             })
         ));
 
-        // 群内非主人 /reset 拒绝，私聊非主人 /reset 放行
+        // 群内非管理员 /reset 拒绝，私聊非管理员 /reset 放行
         let non_owner_group_reset = ev(
             r#"{"post_type":"message","message_type":"group","self_id":200,"user_id":99999,"group_id":888,"message":[{"type":"text","data":{"text":"/reset"}}]}"#,
         );
@@ -1002,8 +1002,8 @@ mod tests {
             &non_owner_group_reset,
             &base_ctx(AccountMode::Bidirectional, "10001", &policy),
         ) {
-            Some(BotAction::Reply { text, .. }) => assert_eq!(text, "该指令仅限主人使用"),
-            other => panic!("群内非主人 /reset 应被拒绝，实际 {other:?}"),
+            Some(BotAction::Reply { text, .. }) => assert_eq!(text, "该指令仅限管理员使用"),
+            other => panic!("群内非管理员 /reset 应被拒绝，实际 {other:?}"),
         }
         let non_owner_private_reset = ev(
             r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{"type":"text","data":{"text":"/reset"}}]}"#,
@@ -1260,7 +1260,7 @@ mod tests {
         let queue = Arc::new(Mutex::new(VecDeque::from(vec![
             json!({"choices":[{"message":{"role":"assistant","content":"普通回答"}}]}),
             json!({"choices":[{"message":{"role":"assistant","content":"ask回答"}}]}),
-            json!({"choices":[{"message":{"role":"assistant","content":"主人回答"}}]}),
+            json!({"choices":[{"message":{"role":"assistant","content":"管理员回答"}}]}),
         ])));
         let srv = tokio::spawn(async move {
             loop {
@@ -1331,21 +1331,21 @@ mod tests {
         };
         let ctx = base_ctx(AccountMode::Bidirectional, "10001", &policy);
 
-        // 1. 非主人普通对话
+        // 1. 非管理员普通对话
         let non_owner_plain = ev(
             r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{"type":"text","data":{"text":"你好，聊聊"}}]}"#,
         );
         let a1 = route(&non_owner_plain, &ctx).unwrap();
         execute(&pool, Some(&llm), &qa_cfg, &reg, &sink, &policy, a1).await;
 
-        // 2. 非主人 /ask 问答
+        // 2. 非管理员 /ask 问答
         let non_owner_ask = ev(
             r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":99999,"message":[{"type":"text","data":{"text":"/ask 今天有什么重要消息"}}]}"#,
         );
         let a2 = route(&non_owner_ask, &ctx).unwrap();
         execute(&pool, Some(&llm), &qa_cfg, &reg, &sink, &policy, a2).await;
 
-        // 3. 主人普通对话
+        // 3. 管理员普通对话
         let owner_plain = ev(
             r#"{"post_type":"message","message_type":"private","self_id":200,"user_id":10001,"message":[{"type":"text","data":{"text":"今天有什么重要消息"}}]}"#,
         );
@@ -1354,19 +1354,22 @@ mod tests {
 
         sink.detach(sink_conn_id).await;
         let sent_texts = rec_handle.await.unwrap();
-        assert_eq!(sent_texts, vec!["普通回答", "ask回答", "主人回答"]);
+        assert_eq!(sent_texts, vec!["普通回答", "ask回答", "管理员回答"]);
 
         let reqs = recorded.lock().unwrap();
         assert_eq!(reqs.len(), 3);
-        assert!(reqs[0].get("tools").is_none(), "非主人普通对话不能传 tools");
-        assert!(reqs[1].get("tools").is_none(), "非主人 /ask 不能传 tools");
+        assert!(
+            reqs[0].get("tools").is_none(),
+            "非管理员普通对话不能传 tools"
+        );
+        assert!(reqs[1].get("tools").is_none(), "非管理员 /ask 不能传 tools");
         assert!(
             reqs[2]
                 .get("tools")
                 .and_then(|t| t.as_array())
                 .map(|a| !a.is_empty())
                 .unwrap_or(false),
-            "主人请求应携带 tools"
+            "管理员请求应携带 tools"
         );
 
         srv.abort();

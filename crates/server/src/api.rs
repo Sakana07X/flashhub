@@ -472,6 +472,17 @@ pub async fn list_pushes(State(st): State<AppState>, Query(q): Query<LimitQuery>
 
 /// 面板「发送测试推送」：直接入队一条待推送，走完整出站链路（含频控/静默/回执）。
 pub async fn push_test(State(st): State<AppState>, Json(p): Json<PushTestReq>) -> Json<Value> {
+    // 管理员 QQ 未配置时拒绝入队，避免空账号写进 pushes 表让前端误报「已入队」。
+    let hot = st.snapshot().await;
+    if hot.owner_qq.trim().is_empty() {
+        return Json(json!({
+            "ok": false,
+            "error": {
+                "code": "OWNER_NOT_CONFIGURED",
+                "message": "尚未配置管理员 / 推送接收 QQ，请先在 QQ 机器人页填写并保存后再测试推送"
+            }
+        }));
+    }
     let summary = p
         .text
         .map(|s| s.trim().to_string())
@@ -1660,6 +1671,57 @@ mod tests {
             assert_eq!(s, StatusCode::OK);
             assert_eq!(v["owner_qq_source"], "panel", "{blank:?}");
         }
+    }
+
+    /// 未配置管理员 QQ 时测试推送必须拒绝入队，补填后恢复正常。
+    #[tokio::test]
+    async fn push_test_requires_configured_owner_qq() {
+        let (app, st) = test_app_with_owner_qq("").await;
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/push/test",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "OWNER_NOT_CONFIGURED");
+        assert!(v.get("id").is_none());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pushes")
+            .fetch_one(&st.pool)
+            .await
+            .expect("count");
+        assert_eq!(rows, 0, "未配置管理员 QQ 时不应写入 pushes");
+
+        // 面板填入有效管理员 QQ 后热更新，测试推送恢复入队
+        let (s, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "owner_qq": "20002" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/push/test",
+            Some(MASTER_TOKEN),
+            Some(json!({ "text": "链路测试" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        assert!(v["id"].as_i64().is_some());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pushes")
+            .fetch_one(&st.pool)
+            .await
+            .expect("count");
+        assert_eq!(rows, 1);
     }
 
     fn collector_body(

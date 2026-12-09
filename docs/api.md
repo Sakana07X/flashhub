@@ -2,7 +2,7 @@
 
 版本 0.2.7 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-10（`GET /api/settings` 新增密钥来源 `api_key_source` 与 `api_key_file_set`，部署占位符不再计为已配置）。
+最后同步：2026-12-10（`GET /api/settings` 新增密钥来源 `api_key_source`、`api_key_file_set` 与管理员 QQ 来源 `owner_qq_source`；新增 `POST /api/push/test` 的 `OWNER_NOT_CONFIGURED` 契约；机器人指令文案统一为「管理员」）。
 
 ---
 
@@ -53,6 +53,7 @@
 | `UNAUTHORIZED` | 401 | 未带 token、token 错误、设备令牌已吊销或不匹配该接口的 token 类型 |
 | `COLLECTOR_FORBIDDEN` | 403 | 设备令牌未授权桌面采集权限（`can_collect = false`）或试图自签/自授采集权限 |
 | `VALIDATION` | 400 | 字段校验失败或请求体 JSON 非法（含 `POST /api/pair/claim`），`message` 是可展示的中文原因 |
+| `OWNER_NOT_CONFIGURED` | 200 | 未配置管理员 / 推送接收 QQ 时 `POST /api/push/test` 的拒绝入队提示（`ok: false`，不写库） |
 | `INVALID_CODE` | 400 | 配对码格式非法、不存在、已使用或已过期 |
 | `UNSUPPORTED` | 400 | 当前运行环境未安装更新助手，不支持在线应用更新 |
 | `NO_UPDATE` | 400 | 暂无可用更新或缺少对应的平台安装包资产 |
@@ -393,7 +394,7 @@
 | `push_important_threshold` | 0-1 |
 | `filter_min_length` | ≤2000 |
 | `filter_keywords` | 去空去重后逗号拼接 |
-| `bot_enabled` / `bot_builtin_commands` / `bot_llm_qa` / `bot_allow_private` / `bot_allow_group` / `bot_send_only_allow_group` / `bot_group_require_at_or_prefix` / `bot_owner_only` | 布尔值，写入 `bot.*` 覆盖项并即时热生效；`bot_owner_only = false` 时非主人仅能进行纯对话与私聊 `/reset`，数据库工具与敏感指令仍强制仅主人可用 |
+| `bot_enabled` / `bot_builtin_commands` / `bot_llm_qa` / `bot_allow_private` / `bot_allow_group` / `bot_send_only_allow_group` / `bot_group_require_at_or_prefix` / `bot_owner_only` | 布尔值，写入 `bot.*` 覆盖项并即时热生效；`bot_owner_only = false` 时非管理员仅能进行纯对话与私聊 `/reset`，数据库工具与敏感指令仍强制仅管理员可用 |
 | `bot_command_prefix` | 长度 1-4 字符，不能包含任何空白或控制字符 |
 
 响应：
@@ -404,6 +405,26 @@
 - 空字符串表示**删除覆盖项、回落到 config.toml**
 - 写库后立即重建热配置并热替换推送服务，**不需要重启进程**
 - `warning` 非空表示配置已存但构造 LLM 客户端失败（例如 key 无效），此时 `llm.enabled` 仍为 false
+
+### POST /api/push/test
+
+入队一条测试推送，走完整出站链路（频控 → 静默时段 → 发送 → 回执）。
+
+请求（可选，缺省用内置测试文案）：
+
+    {"text": "测试推送：看到这条说明整条出站链路是通的"}
+
+成功：
+
+    200 {"ok":true,"id":12}
+
+未配置管理员 / 推送接收 QQ 时**不入队**，直接返回：
+
+    200 {"ok":false,"error":{"code":"OWNER_NOT_CONFIGURED",
+         "message":"尚未配置管理员 / 推送接收 QQ，请先在 QQ 机器人页填写并保存后再测试推送"}}
+
+- 该分支不会写入 `pushes` 表，避免前端把空账号的测试推送误显示为「已入队」
+- 管理员 QQ 未配置时推送轮询同样整轮跳过（不消耗 retry、不产生失败出站记录），在面板填入有效 QQ 并保存后立刻恢复消费
 
 ### PATCH /api/important/{id}
 
@@ -571,7 +592,7 @@
 | 项 | 说明 |
 |---|---|
 | 会话键 `conv_key` | `qq:{self_id}:private:{uid}` 或 `qq:{self_id}:group:{gid}` |
-| 机器人内置指令与隐私边界 | `help`、`ping`、私聊 `reset`、`ask <内容>`（非主人禁用全部数据库工具）；**始终仅主人**：`status`、`important [N]`、`search <关键词>`、`sources`、`persona [名称或ID]`、群内 `reset`；当 `bot.owner_only = false` 时，非主人发起的普通问答与 `/ask` 强制走纯对话（屏蔽 `search_messages` / `list_important` / `list_sources` 工具），绝不泄露主人私密或重要消息 |
+| 机器人内置指令与隐私边界 | `help`、`ping`、私聊 `reset`、`ask <内容>`（非管理员禁用全部数据库工具）；**始终仅管理员**：`status`、`important [N]`、`search <关键词>`、`sources`、`persona [名称或ID]`、群内 `reset`；当 `bot.owner_only = false` 时，非管理员发起的普通问答与 `/ask` 强制走纯对话（屏蔽 `search_messages` / `list_important` / `list_sources` 工具），绝不泄露管理员私密或重要消息 |
 | 推送文本 | 单条 `🔴 重要 · 群名` + 摘要 + `截止：xxx`；多条带序号 |
 | 静默 | `quiet_hours` 支持多区间与跨午夜，`tz_offset_minutes` 默认 480 |
 | LLM 判定 | 输出 JSON：`important` / `score` / `category` / `summary` / `action` / `deadline`；解析失败计入 `llm.failed` |
@@ -585,6 +606,7 @@
 | 2026-12-08 | 设备令牌引入 `can_collect` 最小权限隔离（默认 `false`）：`GET /api/status` 返回 `auth` 上下文、`POST /api/pair/code` 支持授权 `can_collect` 并防提权、新增 `PATCH /api/devices/{id}`、采集接口与 OneBot WS 对无权限设备 fail-closed 返回 `403 COLLECTOR_FORBIDDEN` |
 | 2026-12-08 | 采集接口（`POST /api/ingest`、`POST /api/collector/heartbeat`）与 OneBot WS `/onebot/{id}` 支持双轨鉴权：同时接受 `Authorization: Bearer <panel-or-device-token>` 与独立 `x-collector-token`，明确 `401 UNAUTHORIZED` 与 `503 COLLECTOR_DISABLED` 语义 |
 | 2026-12-08 | 升级 `/onebot/{id}` 通用多实例 WS 接入（`AccountMode` 三重收发模式、`big`/`readonly` 硬锁定、`x-onebot-*` 控制头、动态实例 `collector-token` 鉴权）、`GET /api/status` 返回实时 `onebot.instances[]`、`GET/PUT /api/settings` 新增 9 项 `bot.*` 策略热开关 |
+| 2026-12-10 | `GET /api/settings` 新增 `api_key_source` / `api_key_file_set` / `owner_qq_source`；`[owner] qq` 允许留空启动；`POST /api/push/test` 在未配置管理员 QQ 时返回 `OWNER_NOT_CONFIGURED` 且不入队；QQ 机器人指令文案由「主人」统一为「管理员」 |
 | 2026-12-08 | 新增服务端在线更新接口（`GET /api/update/status`、`PUT /api/update/config`、`POST /api/update/check`、`POST /api/update/apply`） |
 | 2026-12-08 | 新增自定义分类配置（`GET/PUT /api/settings`）、`GET /api/important` 筛选与统计计数、`PATCH /api/important/{id}` 已处理标记、`POST /api/collector/heartbeat` 与 `GET /api/collectors`（并回填 `GET /api/status`） |
 | 2026-12-07 | 加固：`POST /api/pair/claim` 请求体非法统一返回 `400 VALIDATION` 且不计入限频；设备令牌格式预筛、`last_seen_at` 60 秒写节流；设备名清洗控制字符；`collector-token` 说明更正为 `ingest.collector_token_file` |
