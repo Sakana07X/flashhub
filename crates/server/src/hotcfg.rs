@@ -10,6 +10,8 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct HotCfg {
     pub owner_qq: String,
+    /// 管理员 QQ 来源：`"panel"`（面板覆盖）/ `"file"`（配置文件）/ `"none"`（均未配置）。
+    pub owner_qq_source: &'static str,
     pub filter: FilterConfig,
     pub push: PushConfig,
     pub qa: QaConfig,
@@ -118,10 +120,17 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
         push.important_threshold = v;
     }
 
-    let owner_qq = ov
-        .get(rt::OWNER_QQ)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| cfg.owner.qq.clone());
+    // 管理员 QQ 同样过滤占位符：配置里写 __OWNER_QQ__ / placeholder 一律视为未配置。
+    let panel_owner_qq = ov.get(rt::OWNER_QQ).and_then(|v| clean(v));
+    let file_owner_qq = clean(&cfg.owner.qq);
+    let owner_qq_source = if panel_owner_qq.is_some() {
+        "panel"
+    } else if file_owner_qq.is_some() {
+        "file"
+    } else {
+        "none"
+    };
+    let owner_qq = panel_owner_qq.or(file_owner_qq).unwrap_or_default();
 
     let llm_base_url = ov
         .get(rt::LLM_BASE_URL)
@@ -188,6 +197,7 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
     BuildReport {
         cfg: HotCfg {
             owner_qq,
+            owner_qq_source,
             filter,
             push,
             qa: cfg.qa.clone(),
@@ -380,6 +390,40 @@ mod tests {
         assert_eq!(hot.api_key_source, "none");
         assert!(!hot.api_key_set);
         assert!(hot.llm.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 管理员 QQ 来源：panel / file / none，占位符与空串一律按未配置处理。
+    #[test]
+    fn owner_qq_source_reports_panel_file_and_none() {
+        let (cfg, dir) = config_with_key(None);
+
+        // 配置文件里是有效 QQ：来源 file
+        let hot = build(&cfg, &BTreeMap::new()).cfg;
+        assert_eq!(hot.owner_qq_source, "file");
+        assert_eq!(hot.owner_qq, "10001");
+
+        // 面板覆盖优先：来源 panel
+        let panel = BTreeMap::from([(rt::OWNER_QQ.to_string(), "20002".to_string())]);
+        let hot = build(&cfg, &panel).cfg;
+        assert_eq!(hot.owner_qq_source, "panel");
+        assert_eq!(hot.owner_qq, "20002");
+
+        // 面板写占位符等同于未配置，回退到配置文件的 10001
+        let placeholder_panel =
+            BTreeMap::from([(rt::OWNER_QQ.to_string(), "__OWNER_QQ__".to_string())]);
+        let hot = build(&cfg, &placeholder_panel).cfg;
+        assert_eq!(hot.owner_qq_source, "file");
+        assert_eq!(hot.owner_qq, "10001");
+
+        // 配置文件是空串 / 占位符：来源 none，且 owner_qq 归零为空串
+        for raw in ["", "   ", "__OWNER_QQ__", "placeholder"] {
+            let mut blank = test_config(PathBuf::from("nonexistent"));
+            blank.owner.qq = raw.to_string();
+            let hot = build(&blank, &BTreeMap::new()).cfg;
+            assert_eq!(hot.owner_qq_source, "none", "{raw:?}");
+            assert!(hot.owner_qq.is_empty(), "{raw:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

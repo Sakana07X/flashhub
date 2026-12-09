@@ -58,7 +58,7 @@ pub async fn put_settings(State(st): State<AppState>, Json(p): Json<SettingsPatc
         let v = v.trim().to_string();
         if !v.is_empty() && (v.len() < 5 || v.len() > 12 || !v.chars().all(|c| c.is_ascii_digit()))
         {
-            return Err(bad("主人 QQ 必须是 5-12 位数字，留空表示清除"));
+            return Err(bad("管理员 QQ 必须是 5-12 位数字，留空表示清除"));
         }
         kv.insert(rt::OWNER_QQ.to_string(), v);
     }

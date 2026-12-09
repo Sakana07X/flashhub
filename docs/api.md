@@ -328,7 +328,7 @@
 
 ### GET /api/settings
 
-    {"ok":true,"owner_qq":"10******00","api_key_set":true,
+    {"ok":true,"owner_qq":"10******00","owner_qq_source":"file","api_key_set":true,
      "api_key_source":"file","api_key_file_set":true,
      "categories":["通知","作业","考试","活动","其他"],
      "editable":{"filter.min_length":"8","push.max_per_minute":"6"},
@@ -340,7 +340,8 @@
             "owner_only":true,"command_prefix":"/"},
      "qa":{"context_rounds":8}}
 
-- `owner_qq` 脱敏显示（前 2 后 2）
+- `owner_qq` 脱敏显示（前 2 后 2）；未配置时返回空串 `""`
+- `owner_qq_source` 表示管理员 QQ 的来源：`panel`（面板覆盖 `owner.qq`）/ `file`（`config.toml` 的 `[owner] qq`）/ `none`（都未配置）。配置文件允许省略 `[owner]` 或写 `qq = ""`，占位值（`__OWNER_QQ__`、`placeholder` 等）与空串同样按未配置处理
 - `api_key_set` 只表示有没有 key，**从不回传明文**
 - `api_key_source` 表示当前生效的密钥来源：`panel`（面板覆盖 `llm.api_key`）/ `file`（服务端 `llm.api_key_file`）/ `none`（都未配置）
 - `api_key_file_set` 表示服务端密钥文件是否提供了**有效非占位密钥**；面板可据此区分「清除面板密钥后回退到服务端文件」与「清除面板密钥后停用大模型」

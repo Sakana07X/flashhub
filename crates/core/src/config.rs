@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub server: ServerConfig,
     pub onebot: OneBotConfig,
+    #[serde(default)]
     pub owner: OwnerConfig,
     #[serde(default)]
     pub ingest: IngestConfig,
@@ -51,8 +52,9 @@ pub struct OneBotAccount {
     pub role: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct OwnerConfig {
+    #[serde(default)]
     pub qq: String,
 }
 
@@ -175,9 +177,8 @@ impl Config {
         if self.server.token.trim().is_empty() {
             anyhow::bail!("server.token 不能为空");
         }
-        if self.owner.qq.trim().is_empty() {
-            anyhow::bail!("owner.qq 不能为空");
-        }
+        // owner.qq 允许留空：微信单源部署或打算在面板「QQ 机器人」页再填管理员 QQ 的用户，
+        // 不应被强迫在配置文件里硬编码 QQ 号；是否配置由 /api/health 的 owner_configured 反映。
         if !matches!(
             self.onebot.small.role.as_str(),
             "interactive" | "bidirectional" | "send_only" | "receive_only"
@@ -310,6 +311,40 @@ mod tests {
             push: PushConfig::default(),
             qa: QaConfig::default(),
         }
+    }
+
+    /// 管理员 QQ 允许留空：微信单源部署或准备在面板里再填的用户不应被强制硬编码。
+    #[test]
+    fn validate_accepts_empty_and_omitted_owner_qq() {
+        let mut cfg = sample_cfg("interactive", "readonly");
+        cfg.owner.qq = String::new();
+        assert!(cfg.validate().is_ok(), "空 owner.qq 应放行");
+        cfg.owner.qq = "   ".into();
+        assert!(cfg.validate().is_ok(), "纯空白 owner.qq 应放行");
+
+        // 省略整个 [owner] 段也能加载（serde(default) 落到默认空值），并照常通过校验
+        let raw = r#"
+            [server]
+            token = "tok"
+
+            [onebot.small]
+            ws_path = "/onebot/small"
+            http = "http://127.0.0.1:5700"
+            role = "interactive"
+
+            [onebot.big]
+            ws_path = "/onebot/big"
+            http = "http://127.0.0.1:5701"
+            role = "readonly"
+
+            [llm]
+            base_url = "http://127.0.0.1:1/v1"
+            api_key_file = "key"
+            text_model = "model"
+        "#;
+        let parsed: Config = toml::from_str(raw).expect("省略 [owner] 应能反序列化");
+        assert_eq!(parsed.owner.qq, "");
+        assert!(parsed.validate().is_ok(), "省略 [owner] 应通过校验");
     }
 
     #[test]

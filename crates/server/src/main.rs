@@ -400,12 +400,14 @@ fn parse_args() -> anyhow::Result<PathBuf> {
 }
 
 async fn health(State(s): State<AppState>) -> Json<Value> {
+    // 只取一次热配置：owner_qq 已经过占位符清洗，空串与 __OWNER_QQ__ 都会落到 ""。
+    let hot = s.snapshot().await;
     Json(json!({
         "ok": true,
         "version": flash_hub_core::VERSION,
         "uptime_s": s.started_at.elapsed().as_secs(),
-        "owner_configured": !s.snapshot().await.owner_qq.is_empty(),
-        "llm_enabled": s.snapshot().await.llm.is_some(),
+        "owner_configured": !hot.owner_qq.is_empty(),
+        "llm_enabled": hot.llm.is_some(),
     }))
 }
 

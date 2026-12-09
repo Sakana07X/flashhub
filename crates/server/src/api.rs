@@ -518,6 +518,7 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "owner_qq": mask(&hot.owner_qq),
+        "owner_qq_source": hot.owner_qq_source,
         "editable": hot.overrides,
         "api_key_set": hot.api_key_set,
         "api_key_source": hot.api_key_source,
@@ -877,6 +878,18 @@ mod tests {
             std::fs::write(&key_path, content).expect("write key");
         }
         let cfg = base_config(&dir, key_path, IngestConfig::default().max_batch);
+        spawn_app(cfg, None).await
+    }
+
+    /// 管理员 QQ 由配置内容决定：用于校验 `owner_qq_source` 的 none 分支与 /api/health。
+    async fn test_app_with_owner_qq(owner: &str) -> (Router, AppState) {
+        let dir = test_dir();
+        let mut cfg = base_config(
+            &dir,
+            PathBuf::from("nonexistent"),
+            IngestConfig::default().max_batch,
+        );
+        cfg.owner.qq = owner.to_string();
         spawn_app(cfg, None).await
     }
 
@@ -1559,6 +1572,94 @@ mod tests {
         assert_eq!(v["api_key_set"], true);
         assert_eq!(v["api_key_source"], "file");
         assert_eq!(v["api_key_file_set"], true);
+    }
+
+    /// 管理员 QQ 来源与 /api/health 的 `owner_configured` 必须同步，占位符按未配置处理。
+    #[tokio::test]
+    async fn settings_reports_owner_qq_source_and_health_owner_flag() {
+        // 配置文件里有有效 QQ：来源 file，health 视为已配置
+        let (app, _st) = test_app().await;
+        let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["owner_qq_source"], "file");
+        assert_eq!(v["owner_qq"], "10*01");
+        let (s, h) = call_json(&app, Method::GET, "/api/health", None, None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h["owner_configured"], true);
+
+        // 面板覆盖有效 QQ：来源 panel，脱敏值随之变化
+        let (s, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "owner_qq": "20002" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["owner_qq_source"], "panel");
+        assert_eq!(v["owner_qq"], "20*02");
+
+        // 面板填非数字占位符会被校验拦下，不会污染来源
+        let (s, bad) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "owner_qq": "__OWNER_QQ__" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(bad["error"]["code"], "VALIDATION");
+        assert_eq!(
+            bad["error"]["message"],
+            "管理员 QQ 必须是 5-12 位数字，留空表示清除"
+        );
+
+        // 配置留空或写占位符：来源 none、脱敏值为空、health 为 false
+        for blank in ["", "  ", "__OWNER_QQ__", "placeholder"] {
+            let (app_blank, _st) = test_app_with_owner_qq(blank).await;
+            let (s, v) = call_json(
+                &app_blank,
+                Method::GET,
+                "/api/settings",
+                Some(MASTER_TOKEN),
+                None,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(v["owner_qq_source"], "none", "{blank:?}");
+            assert_eq!(v["owner_qq"], "", "{blank:?}");
+            let (s, h) = call_json(&app_blank, Method::GET, "/api/health", None, None).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(h["owner_configured"], false, "{blank:?}");
+
+            // 面板补填有效 QQ 后热更新：来源 panel 且 health 立即为 true
+            let (s, _) = call_json(
+                &app_blank,
+                Method::PUT,
+                "/api/settings",
+                Some(MASTER_TOKEN),
+                Some(json!({ "owner_qq": "30003" })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            let (s, h) = call_json(&app_blank, Method::GET, "/api/health", None, None).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(h["owner_configured"], true, "{blank:?}");
+            let (s, v) = call_json(
+                &app_blank,
+                Method::GET,
+                "/api/settings",
+                Some(MASTER_TOKEN),
+                None,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(v["owner_qq_source"], "panel", "{blank:?}");
+        }
     }
 
     fn collector_body(
