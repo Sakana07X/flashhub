@@ -9,10 +9,6 @@ import {
   windowToggleMaximize,
 } from '../desktop'
 
-defineProps<{
-  bare?: boolean
-}>()
-
 const maximized = ref(false)
 let resizeRaf: number | null = null
 
@@ -69,12 +65,7 @@ onUnmounted(() => {
     @mousedown="onDragMouseDown"
     @dblclick="onToggleMaximize"
   >
-    <div class="desktop-titlebar-drag">
-      <div v-if="bare" class="flex items-center gap-2 pl-3.5 select-none">
-        <img src="/icon-192.png?v=4" alt="" class="h-4 w-4 shrink-0 rounded-[4px]" />
-        <span class="text-[12px] font-semibold tracking-tight dim">FlashHub</span>
-      </div>
-    </div>
+    <div class="desktop-titlebar-drag" />
 
     <div
       class="desktop-titlebar-controls"

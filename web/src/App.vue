@@ -365,7 +365,7 @@ function logout() {
 <template>
   <div class="relative min-h-dvh pt-[var(--titlebar-h,0px)] md:h-dvh md:overflow-hidden">
     <div class="aurora" aria-hidden="true" />
-    <DesktopTitlebar v-if="customTitlebarEnabled" :bare="bare" />
+    <DesktopTitlebar v-if="customTitlebarEnabled" />
 
     <div v-if="bare" class="relative z-10 min-h-[calc(100dvh-var(--titlebar-h,0px))] md:h-full md:overflow-y-auto">
       <RouterView />
