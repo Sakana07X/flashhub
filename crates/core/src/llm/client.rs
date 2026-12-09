@@ -2,7 +2,92 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
+
+/// OpenCode 官方会话头名称。
+pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// 未指定业务会话时发往 OpenCode 的兜底会话 ID。
+///
+/// 保证请求永不因缺少 `x-opencode-session` 而被拒（上游对缺失该头返回 400）。
+pub const DEFAULT_OPENCODE_SESSION: &str = "flashhub-default";
+
+/// 判断端点是否属于 OpenCode（`opencode.ai` 及其子域）。
+///
+/// 只按解析后的 host 精确匹配，**绝不做子串匹配**：`https://opencode.ai.evil.example/v1`
+/// 与 `https://not-opencode.ai/v1` 都必须判为 `false`，避免把会话头发给无关第三方。
+pub fn is_opencode_host(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    // 只有真正可用的 HTTP(S) 端点才谈得上「发往 OpenCode」，其余 scheme 一律不认。
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
+/// 把任意字符串收敛成纯 ASCII 片段：仅保留字母数字（转小写），其余折叠为单个 `-`。
+fn ascii_slug(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_dash = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.push(c.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    }
+}
+
+/// 由命名空间与业务种子派生**确定性匿名**会话 ID：`flashhub-{namespace}-{hex16}`。
+///
+/// 只取 SHA-256 摘要前 16 位十六进制，因此群号、会话键、用户名等 PII 绝不会出现在
+/// HTTP 头里；同一业务对象每次都会得到同一个 ID，上游的会话粘滞与缓存命中保持一致。
+pub fn make_session_id(namespace: &str, seed: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(seed.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!(
+        "flashhub-{}-{}",
+        ascii_slug(namespace, "session"),
+        &digest[..16]
+    )
+}
+
+/// 需要附带会话头时返回 `(头名, 头值)`，非 OpenCode 端点一律返回 `None`。
+///
+/// 头值只接受可见 ASCII：调用方传入可疑 ID 时回退到 `flashhub-default`，
+/// 避免把换行等非法字节拼进请求头。
+pub(crate) fn session_header(base_url: &str, session_id: &str) -> Option<(&'static str, String)> {
+    if !is_opencode_host(base_url) {
+        return None;
+    }
+    let trimmed = session_id.trim();
+    let usable = !trimmed.is_empty() && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    let value = if usable {
+        trimmed.to_string()
+    } else {
+        DEFAULT_OPENCODE_SESSION.to_string()
+    };
+    Some((OPENCODE_SESSION_HEADER, value))
+}
 
 /// 一条对话消息，对应 OpenAI chat/completions 的 messages 元素。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +287,8 @@ pub struct LlmClient {
     base_url: String,
     api_key: String,
     model: String,
+    /// 发往 OpenCode 端点时携带的匿名业务会话 ID；其它端点不使用。
+    session_id: String,
 }
 
 impl LlmClient {
@@ -222,7 +309,15 @@ impl LlmClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
             model: model.into(),
+            session_id: DEFAULT_OPENCODE_SESSION.to_string(),
         })
+    }
+
+    /// 派生一个只替换会话 ID 的轻量副本：`reqwest::Client` 内部是 `Arc`，连接池与全部配置共享。
+    pub fn with_session(&self, session_id: impl Into<String>) -> Self {
+        let mut next = self.clone();
+        next.session_id = session_id.into();
+        next
     }
 
     /// 多轮对话：按 turns 顺序发送，返回 content 原文。
@@ -291,14 +386,17 @@ impl LlmClient {
     /// 返回模型回包内容的修剪预览（最多 80 字符）。
     ///
     /// 上游返回非 2xx 时直接透出状态码与截断后的响应体，供面板排障。
+    /// 刻意**不发送 `temperature`**：部分推理模型与新版模型不接受
+    /// 自定义温度，带上会被上游判 400，探测结果就失去意义。
     pub async fn probe(&self) -> anyhow::Result<String> {
+        const PROBE_SESSION_ID: &str = "flashhub-probe";
         let body = json!({
             "model": self.model,
-            "temperature": 0.0,
             "max_tokens": 16,
             "messages": [{ "role": "user", "content": "ping" }],
         });
-        let text = self.post_completions(&body).await?;
+        let scoped = self.with_session(PROBE_SESSION_ID);
+        let text = scoped.post_completions(&body).await?;
         let preview = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|v| {
@@ -315,13 +413,12 @@ impl LlmClient {
 
     async fn post_completions(&self, body: &Value) -> anyhow::Result<String> {
         let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
-            .http
-            .post(url)
-            .bearer_auth(&self.api_key)
-            .json(body)
-            .send()
-            .await?;
+        let mut req = self.http.post(url).bearer_auth(&self.api_key).json(body);
+        // OpenCode 官方要求带稳定会话头；其它端点绝不发送。
+        if let Some((name, value)) = session_header(&self.base_url, &self.session_id) {
+            req = req.header(name, value);
+        }
+        let resp = req.send().await?;
 
         let status = resp.status();
         let text = resp.text().await?;
@@ -478,7 +575,7 @@ mod tests {
         );
     }
 
-    /// 本地回环桩：接受一次连接，记录请求方法与请求体，返回固定状态码与响应体。
+    /// 本地回环桩：接受一次连接，记录请求路径、请求体与原始请求头，返回固定状态码与响应体。
     async fn spawn_stub(
         status_line: &'static str,
         body: String,
@@ -524,15 +621,6 @@ mod tests {
                 .and_then(|l| l.split_whitespace().nth(1))
                 .unwrap_or_default()
                 .to_string();
-            let user_agent = header
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("user-agent")
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap_or_default();
             let sent: Value = serde_json::from_slice(&buf[header_end..header_end + content_len])
                 .expect("探测请求体应为合法 JSON");
 
@@ -545,7 +633,7 @@ mod tests {
                 .await
                 .expect("写回响应失败");
             stream.shutdown().await.expect("关闭连接失败");
-            (path, sent, user_agent)
+            (path, sent, header)
         });
         (format!("http://{addr}"), handle)
     }
@@ -563,16 +651,26 @@ mod tests {
         let preview = llm.probe().await.expect("探测应成功");
         assert_eq!(preview, "pong");
 
-        let (path, body, user_agent) = srv.await.expect("桩服务异常");
+        let (path, body, headers) = srv.await.expect("桩服务异常");
         assert_eq!(path, "/chat/completions");
         assert_eq!(body["model"], "probe-model");
         assert_eq!(body["max_tokens"], 16);
-        assert_eq!(body["temperature"], 0.0);
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "ping");
+        // 不发送 temperature：部分推理模型与新版模型不接受自定义温度
         assert!(
-            user_agent.starts_with("FlashHub/"),
-            "User-Agent 必须诚实声明自身身份，实际为 {user_agent:?}"
+            body.get("temperature").is_none(),
+            "探测请求不应携带 temperature，实际：{body}"
+        );
+        let lowered = headers.to_ascii_lowercase();
+        assert!(
+            lowered.contains("user-agent: flashhub/"),
+            "User-Agent 必须诚实声明自身身份，实际请求头：{headers}"
+        );
+        // 非 OpenCode 端点绝不附加官方会话头
+        assert!(
+            !lowered.contains(OPENCODE_SESSION_HEADER),
+            "非 opencode.ai 端点不应带会话头，实际请求头：{headers}"
         );
     }
 
@@ -588,6 +686,108 @@ mod tests {
         let preview = llm.probe().await.expect("探测应成功");
         assert_eq!(preview.chars().count(), 80);
         assert!(srv.await.is_ok());
+    }
+
+    /// OpenCode 主机识别：只认 `opencode.ai` 与其子域，绝不做子串匹配。
+    #[test]
+    fn is_opencode_host_matches_only_real_opencode_domains() {
+        for host_url in [
+            "https://opencode.ai/zen/go/v1",
+            "https://opencode.ai/inference/go/v1",
+            "https://opencode.ai",
+            "https://api.opencode.ai/v1",
+            "https://openCode.AI/v1",
+            "  https://opencode.ai/zen/go/v1  ",
+        ] {
+            assert!(is_opencode_host(host_url), "{host_url} 应识别为 OpenCode");
+        }
+
+        for other in [
+            // 把 opencode.ai 塞进别的域名，绝不能被宽松子串匹配放过
+            "https://evil-opencode.ai.example.com/v1",
+            "https://opencode.ai.evil.example/v1",
+            "https://notopencode.ai/v1",
+            "https://api.hub.example/v1",
+            "https://api.openai.com/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:11434/v1",
+            "",
+            "   ",
+            "not-a-url",
+            "ftp://opencode.ai/v1",
+        ] {
+            assert!(!is_opencode_host(other), "{other:?} 不应识别为 OpenCode");
+        }
+    }
+
+    /// 匿名会话 ID 必须确定性、严格 ASCII、且绝不把业务种子原样带出。
+    #[test]
+    fn make_session_id_is_stable_ascii_and_pii_free() {
+        let group_id = "555001";
+        let sender = "张三丰";
+        let first = make_session_id("judge", &format!("{group_id}:{sender}"));
+        let second = make_session_id("judge", &format!("{group_id}:{sender}"));
+
+        assert_eq!(first, second, "同一业务对象必须得到同一会话 ID");
+        assert!(first.starts_with("flashhub-judge-"));
+        let suffix = first.strip_prefix("flashhub-judge-").expect("前缀应完整");
+        assert_eq!(suffix.len(), 16, "摘要必须是 16 位十六进制");
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(first.is_ascii(), "会话 ID 必须是严格 ASCII：{first}");
+        assert!(!first.contains(group_id), "不得泄露群号：{first}");
+        assert!(!first.contains(sender), "不得泄露用户名：{first}");
+
+        // 命名空间与种子任一处变化都会改变结果
+        assert_ne!(
+            first,
+            make_session_id("qa", &format!("{group_id}:{sender}"))
+        );
+        assert_ne!(first, make_session_id("judge", "555002"));
+
+        // 非 ASCII / 标点命名空间被收敛成安全片段，空命名空间回退固定串
+        let odd = make_session_id("判 定/QA", "seed");
+        assert!(odd.is_ascii(), "命名空间必须收敛为 ASCII：{odd}");
+        assert!(odd.starts_with("flashhub-"));
+        assert!(make_session_id("", "seed").starts_with("flashhub-session-"));
+    }
+
+    /// 会话头只在 OpenCode 端点上出现，且非法头值回退到默认值。
+    #[test]
+    fn session_header_is_scoped_to_opencode_hosts_and_sanitized() {
+        let header = session_header(
+            "https://opencode.ai/zen/go/v1",
+            "flashhub-judge-0123456789abcdef",
+        )
+        .expect("OpenCode 端点必须附加会话头");
+        assert_eq!(header.0, OPENCODE_SESSION_HEADER);
+        assert_eq!(header.1, "flashhub-judge-0123456789abcdef");
+
+        assert!(
+            session_header("https://api.hub.example/v1", "whatever").is_none(),
+            "非 OpenCode 端点绝不能带会话头"
+        );
+        assert!(session_header("http://127.0.0.1:11434/v1", "whatever").is_none());
+
+        // 空值 / 含控制字符或空格的会话 ID 一律回退默认值，避免拼出非法请求头
+        for bad in ["", "   ", "has space", "line\nbreak", "带中文", "tab\there"] {
+            let (_, value) =
+                session_header("https://opencode.ai/v1", bad).expect("OpenCode 端点必须带会话头");
+            assert_eq!(value, DEFAULT_OPENCODE_SESSION, "{bad:?} 应回退默认值");
+        }
+        // 未显式指定会话时同样回退默认值
+        let llm = LlmClient::new(
+            "https://opencode.ai/zen/go/v1",
+            "sk-test",
+            "m",
+            Duration::from_secs(1),
+        )
+        .expect("构造客户端失败");
+        assert_eq!(
+            session_header("https://opencode.ai/zen/go/v1", &llm.session_id)
+                .map(|(_, value)| value)
+                .as_deref(),
+            Some(DEFAULT_OPENCODE_SESSION)
+        );
     }
 
     #[tokio::test]

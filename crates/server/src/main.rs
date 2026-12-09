@@ -190,6 +190,7 @@ pub(crate) fn build_api_router(state: AppState) -> Router {
         .route("/api/outbound", get(api::list_outbound))
         .route("/api/push/test", post(api::push_test))
         .route("/api/llm/test", post(api::llm_test))
+        .route("/api/llm/models", post(api::llm_models))
         .route(
             "/api/settings",
             get(api::get_settings).put(settings_api::put_settings),

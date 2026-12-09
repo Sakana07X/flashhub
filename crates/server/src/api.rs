@@ -639,6 +639,85 @@ pub async fn llm_test(State(st): State<AppState>, Json(p): Json<LlmTestReq>) -> 
     })
 }
 
+/// 面板「获取模型列表」入参：两个字段全部可选，缺省回退当前热配置。
+#[derive(Debug, Default, Deserialize)]
+pub struct LlmModelsReq {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+}
+
+/// 面板「获取模型」：拉取 `{base_url}/models` 并回吐解析、排序与推荐结果。
+///
+/// 与其余测试类接口同契约——**永远 HTTP 200 + `ok` 字段**；`api_key` 允许为空，
+/// 以支持无需鉴权的公开目录与本地 Ollama。
+pub async fn llm_models(State(st): State<AppState>, Json(p): Json<LlmModelsReq>) -> Json<Value> {
+    let hot = st.snapshot().await;
+
+    let base_url = p
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| hot.llm_base_url.trim().to_string());
+    if !is_valid_llm_base_url(&base_url) {
+        return Json(json!({
+            "ok": false,
+            "error": {
+                "code": "VALIDATION",
+                "message": "模型地址必须以 http:// 或 https:// 开头并包含有效主机名"
+            }
+        }));
+    }
+
+    // 入参密钥优先；没有入参也不强求已保存密钥——公开目录与本地 Ollama 都不需要 Key。
+    let api_key = match p
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::hotcfg::clean_value(raw) {
+            Some(cleaned) => Some(cleaned),
+            None => {
+                return Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "VALIDATION",
+                        "message": "API Key 看起来是占位符（如 placeholder / <api-key> / __LLM_API_KEY__），请填写真实密钥"
+                    }
+                }));
+            }
+        },
+        None => hot.llm_api_key.clone(),
+    };
+
+    match flash_hub_core::llm::models::fetch_models(
+        &base_url,
+        api_key.as_deref(),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(list) => Json(json!({
+            "ok": true,
+            "source_url": list.source_url,
+            "provider": list.provider,
+            "opencode_compat": list.opencode_compat,
+            "total": list.total,
+            "recommended": list.recommended,
+            "models": list.models,
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": {
+                "code": "LLM_MODELS_FAILED",
+                "message": crate::sanitize_llm_error(&e.to_string(), api_key.as_deref()),
+            }
+        })),
+    }
+}
+
 pub async fn list_outbound(State(st): State<AppState>) -> Json<Value> {
     let items = flash_hub_core::outbound::recent(&st.pool, 50)
         .await
@@ -2037,6 +2116,194 @@ mod tests {
         drop(seen);
         saved_srv.abort();
         override_srv.abort();
+    }
+
+    /// 已保存配置可用时拉模型目录：解析、排序、推荐与来源标识一并回给面板。
+    #[tokio::test]
+    async fn llm_models_parses_directory_and_recommends_models() {
+        let (base, log, srv) = crate::test_support::spawn_llm_stub(vec![(
+            200,
+            r#"{"object":"list","data":[
+                {"id":"text-embedding-4","type":"embedding"},
+                {"id":"vendor-v4.1-flash","type":"chat","name":"Vendor V4.1 Flash",
+                 "modalities":{"input":["text","image"]},
+                 "capabilities":{"tools":true,"reasoning":true,"structured_output":true,"temperature":true},
+                 "limit":{"context":1000000,"output":65536},
+                 "go":{"featured":true,"zdr":false}},
+                {"id":"vendor-k3","type":"chat","capabilities":{"temperature":{"supported":false}}}
+            ]}"#,
+        )])
+        .await;
+        let (app, _st) = test_app_with_llm(&base, Some("sk-live-saved-123456")).await;
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/models",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["provider"], "openai-compatible");
+        assert_eq!(v["opencode_compat"], false);
+        assert_eq!(v["total"], 3);
+        assert_eq!(v["recommended"]["text_model"], "vendor-v4.1-flash");
+        assert_eq!(v["recommended"]["vision_model"], "vendor-v4.1-flash");
+
+        let models = v["models"].as_array().expect("models 应为数组");
+        assert_eq!(
+            models[0]["id"], "vendor-v4.1-flash",
+            "featured chat 应排最前"
+        );
+        assert_eq!(models[0]["kind"], "chat");
+        assert_eq!(models[0]["capabilities"]["vision"], true);
+        assert_eq!(models[0]["capabilities"]["source"], "metadata");
+        assert_eq!(models[0]["context_limit"], 1000000);
+        assert_eq!(models[0]["featured"], true);
+        assert_eq!(models[2]["kind"], "embedding", "embedding 应排到最后");
+        let k3 = models
+            .iter()
+            .find(|m| m["id"] == "vendor-k3")
+            .expect("vendor-k3 应存在");
+        assert_eq!(k3["capabilities"]["temperature"], false);
+
+        let seen = log.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/v1/models");
+        assert_eq!(
+            seen[0].authorization.as_deref(),
+            Some("Bearer sk-live-saved-123456")
+        );
+        drop(seen);
+        srv.abort();
+    }
+
+    /// 没有任何密钥时也能拉公开目录（本地 Ollama / 免鉴权网关）：请求里绝不带 Authorization。
+    #[tokio::test]
+    async fn llm_models_allows_public_directory_without_api_key() {
+        let (base, log, srv) = crate::test_support::spawn_llm_stub(vec![(
+            200,
+            r#"{"models":[{"id":"llama3:8b","name":"llama3:8b"}]}"#,
+        )])
+        .await;
+        let (app, _st) = test_app_with_llm(&base, None).await;
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/models",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["models"][0]["id"], "llama3:8b");
+        assert_eq!(v["models"][0]["capabilities"]["source"], "inferred");
+
+        let seen = log.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].authorization.is_none(),
+            "无密钥时不得发送 Authorization：{:?}",
+            seen[0].authorization
+        );
+        drop(seen);
+        srv.abort();
+    }
+
+    /// 非法地址与占位词密钥都在打上游之前拦下，返回 VALIDATION。
+    #[tokio::test]
+    async fn llm_models_validates_base_url_and_placeholder_key() {
+        let (app, _st) = test_app_with_llm("https://hub.example/v1", None).await;
+
+        // 未配置地址且入参为空：热配置里的 https://hub.example/v1 合法，因此改用纯空配置场景
+        let (app_empty, _st2) = test_app().await;
+        let (s, v) = call_json(
+            &app_empty,
+            Method::POST,
+            "/api/llm/models",
+            Some(MASTER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        for bad in ["ftp://hub.example/v1", "hub.example/v1", "https://"] {
+            let (s, v) = call_json(
+                &app,
+                Method::POST,
+                "/api/llm/models",
+                Some(MASTER_TOKEN),
+                Some(json!({ "base_url": bad })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{bad} 返回码应为 200");
+            assert_eq!(v["error"]["code"], "VALIDATION", "{bad} 应被拒绝");
+        }
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/models",
+            Some(MASTER_TOKEN),
+            Some(json!({ "api_key": "placeholder" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["error"]["code"], "VALIDATION");
+
+        // 未带面板令牌同样 401，与其它面板接口一致
+        let (s, _) = call_json(&app, Method::POST, "/api/llm/models", None, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    /// 上游报错时仍是 HTTP 200 + ok:false，且错误信息脱敏、绝不回显 api_key。
+    #[tokio::test]
+    async fn llm_models_reports_upstream_error_without_leaking_api_key() {
+        let (base, _log, srv) = crate::test_support::spawn_llm_stub(vec![(
+            500,
+            r#"{"error":{"message":"upstream exploded for sk-models-9876543210"}}"#,
+        )])
+        .await;
+        let (app, _st) = test_app_with_llm(&base, Some("sk-live-saved-123456")).await;
+
+        let (s, v) = call_json(
+            &app,
+            Method::POST,
+            "/api/llm/models",
+            Some(MASTER_TOKEN),
+            Some(json!({
+                "base_url": base,
+                "api_key": "sk-models-9876543210",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "契约必须是 HTTP 200 + ok:false");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "LLM_MODELS_FAILED");
+        let message = v["error"]["message"].as_str().expect("应带错误信息");
+        assert!(message.contains("500"), "应带状态码，实际：{message}");
+        assert!(
+            message.contains("upstream exploded"),
+            "应带上游原因，实际：{message}"
+        );
+
+        let body = v.to_string();
+        assert!(
+            !body.contains("sk-models-9876543210"),
+            "响应体泄露入参密钥：{body}"
+        );
+        assert!(
+            !body.contains("sk-live-saved-123456"),
+            "响应体泄露已保存密钥：{body}"
+        );
+        srv.abort();
     }
 
     fn collector_body(

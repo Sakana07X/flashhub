@@ -1,4 +1,5 @@
 pub mod client;
+pub mod models;
 pub mod prompt;
 
 use crate::aggregate::Batch;
@@ -19,7 +20,9 @@ pub async fn judge_with_categories(
 ) -> anyhow::Result<Judgement> {
     let system = prompt::system_prompt(categories);
     let user = prompt::build_user(batch);
-    let raw = client.chat(&system, &user).await?;
+    // OpenCode Go 需要稳定业务会话 ID：按群号派生匿名 ID，群号本身绝不出现在请求头里。
+    let scoped = client.with_session(client::make_session_id("judge", &batch.group_id));
+    let raw = scoped.chat(&system, &user).await?;
     prompt::parse(&raw).ok_or_else(|| anyhow::anyhow!("无法解析模型输出: {}", truncate(&raw, 200)))
 }
 

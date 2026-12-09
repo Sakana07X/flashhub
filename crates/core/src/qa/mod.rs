@@ -257,9 +257,11 @@ pub async fn answer(
     } else {
         Some(&[][..])
     };
+    // OpenCode Go 需要稳定业务会话 ID：按会话键派生匿名 ID，群号/用户名绝不出现在请求头里。
+    let scoped = llm.with_session(crate::llm::client::make_session_id("qa", &q.conv_key));
     let reply = match run_qa_loop(
         pool,
-        llm,
+        &scoped,
         &turns,
         effective_tools,
         cfg.max_tool_rounds,
