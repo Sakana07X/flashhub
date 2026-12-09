@@ -3,7 +3,6 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component 
 import { useRoute, useRouter } from 'vue-router'
 import {
   Bell,
-  Bot,
   Check,
   Copy,
   Cpu,
@@ -14,7 +13,6 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Save,
   Server,
   Smartphone,
   Sun,
@@ -26,7 +24,6 @@ import {
   fmtTime,
   syncDesktopSessionWithServer,
   type ApiKeySource,
-  type BotPolicyConfig,
   type DeviceRow,
   type PairCodeResp,
   type ServerUpdateStatus,
@@ -39,19 +36,23 @@ import { setTheme, themeState as theme, type Theme } from '../theme'
 const DEFAULT_CATEGORIES = ['通知', '作业', '考试', '活动', '其他']
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
-type SettingsTab = 'model' | 'push' | 'bot' | 'devices' | 'system'
+type SettingsTab = 'model' | 'push' | 'devices' | 'system'
 
 const SETTINGS_TABS: { key: SettingsTab; label: string; icon: Component }[] = [
   { key: 'model', label: '模型与分类', icon: Cpu },
   { key: 'push', label: '推送与过滤', icon: Bell },
-  { key: 'bot', label: 'QQ 机器人', icon: Bot },
   { key: 'devices', label: '设备与外观', icon: Smartphone },
   { key: 'system', label: '版本与系统', icon: Server },
 ]
 
+function isLegacyBotTabQuery(raw: unknown): boolean {
+  const val = Array.isArray(raw) ? raw[0] : raw
+  return val === 'bot'
+}
+
 function parseSettingsTab(raw: unknown): SettingsTab {
   const val = Array.isArray(raw) ? raw[0] : raw
-  if (val === 'model' || val === 'push' || val === 'bot' || val === 'devices' || val === 'system') {
+  if (val === 'model' || val === 'push' || val === 'devices' || val === 'system') {
     return val
   }
   return 'model'
@@ -104,6 +105,10 @@ function onTabKeydown(e: KeyboardEvent, index: number) {
 function normalizeInvalidTabQuery() {
   const raw = route.query.tab
   if (raw === undefined) return
+  if (isLegacyBotTabQuery(raw)) {
+    void router.replace('/admin/bot')
+    return
+  }
   const parsed = parseSettingsTab(raw)
   const rawSingle = Array.isArray(raw) ? raw[0] : raw
   if (rawSingle !== parsed) {
@@ -114,6 +119,10 @@ function normalizeInvalidTabQuery() {
 watch(
   () => route.query.tab,
   (raw) => {
+    if (isLegacyBotTabQuery(raw)) {
+      void router.replace('/admin/bot')
+      return
+    }
     const next = parseSettingsTab(raw)
     if (next !== activeTab.value) {
       activeTab.value = next
@@ -136,13 +145,6 @@ const apiKeySource = computed<ApiKeySource>(() => {
   return info.value?.api_key_set ? 'panel' : 'none'
 })
 
-const ownerQqSource = computed<'panel' | 'file' | 'none'>(() => {
-  const src = info.value?.owner_qq_source
-  if (src === 'panel' || src === 'file' || src === 'none') return src
-  if (editable.value && 'owner.qq' in editable.value) return 'panel'
-  return info.value?.owner_qq ? 'file' : 'none'
-})
-
 const form = ref({
   llm_base_url: '',
   llm_text_model: '',
@@ -159,149 +161,6 @@ const categories = ref<string[]>([...DEFAULT_CATEGORIES])
 const newCategory = ref('')
 const categoryErr = ref('')
 const savingCategories = ref(false)
-
-// ── QQ 机器人与指令策略 ───────────────────────────────────────────────────────
-const BUILTIN_COMMANDS = [
-  '/help',
-  '/ping',
-  '/status',
-  '/important',
-  '/search',
-  '/sources',
-  '/persona',
-  '/reset',
-]
-
-const botForm = ref<BotPolicyConfig>({
-  enabled: true,
-  builtin_commands: true,
-  llm_qa: true,
-  allow_private: true,
-  allow_group: true,
-  send_only_allow_group: false,
-  group_require_at_or_prefix: true,
-  owner_only: true,
-  command_prefix: '/',
-})
-const botOwnerQq = ref('')
-const botOwnerQqTouched = ref(false)
-const clearingOwnerQq = ref(false)
-const savingBot = ref(false)
-const botMsg = ref('')
-const botErr = ref('')
-const botPrefixTouched = ref(false)
-
-const botOwnerQqError = computed(() => {
-  const trimmed = botOwnerQq.value.trim()
-  if (!trimmed) return ''
-  if (!/^\d{5,12}$/.test(trimmed)) {
-    return 'QQ 号须为 5–12 位纯数字'
-  }
-  return ''
-})
-
-const botPrefixError = computed(() => {
-  const raw = botForm.value.command_prefix
-  if (!raw) return '命令前缀不能为空，请输入 1–4 个非空白字符（如 / 或 !）'
-  if (/\s/.test(raw)) return '命令前缀不能包含空白字符'
-  if (CONTROL_CHAR_RE.test(raw)) return '命令前缀不能包含控制字符'
-  const len = Array.from(raw).length
-  if (len < 1 || len > 4) return '命令前缀长度须为 1–4 个字符'
-  return ''
-})
-
-function syncBotPolicy(d: any) {
-  const b = d?.bot ?? d?.bot_policy ?? {}
-  botForm.value = {
-    enabled: b.enabled ?? true,
-    builtin_commands: b.builtin_commands ?? true,
-    llm_qa: b.llm_qa ?? true,
-    allow_private: b.allow_private ?? true,
-    allow_group: b.allow_group ?? true,
-    send_only_allow_group: b.send_only_allow_group ?? false,
-    group_require_at_or_prefix: b.group_require_at_or_prefix ?? true,
-    owner_only: b.owner_only ?? true,
-    command_prefix: typeof b.command_prefix === 'string' && b.command_prefix.length > 0 ? b.command_prefix : '/',
-  }
-}
-
-async function saveBotPolicyOnly() {
-  botPrefixTouched.value = true
-  botOwnerQqTouched.value = true
-  botErr.value = ''
-  botMsg.value = ''
-  if (botOwnerQqError.value) {
-    botErr.value = botOwnerQqError.value
-    return
-  }
-  if (botPrefixError.value) {
-    botErr.value = botPrefixError.value
-    return
-  }
-  savingBot.value = true
-  try {
-    const patch: SettingsPatch = {
-      bot_enabled: botForm.value.enabled,
-      bot_builtin_commands: botForm.value.builtin_commands,
-      bot_llm_qa: botForm.value.llm_qa,
-      bot_allow_private: botForm.value.allow_private,
-      bot_allow_group: botForm.value.allow_group,
-      bot_send_only_allow_group: botForm.value.send_only_allow_group,
-      bot_group_require_at_or_prefix: botForm.value.group_require_at_or_prefix,
-      bot_owner_only: botForm.value.owner_only,
-      bot_command_prefix: botForm.value.command_prefix,
-    }
-    const trimmedQq = botOwnerQq.value.trim()
-    if (trimmedQq) {
-      patch.owner_qq = trimmedQq
-    }
-    const r = await api.saveSettings(patch)
-    editable.value = r.editable || editable.value
-    const d = await api.settings()
-    info.value = d
-    editable.value = d.editable || editable.value
-    syncBotPolicy(d)
-    botOwnerQq.value = ''
-    botOwnerQqTouched.value = false
-    botMsg.value = 'QQ 机器人配置已保存并热生效'
-  } catch (e: any) {
-    botErr.value = e?.message || '保存 QQ 机器人配置失败'
-  } finally {
-    savingBot.value = false
-  }
-}
-
-async function clearOwnerQq() {
-  if (
-    !window.confirm(
-      '清除面板中保存的管理员 / 推送接收 QQ？清除后将回退到服务端配置文件中的值（若未配置则为空）。',
-    )
-  ) {
-    return
-  }
-  clearingOwnerQq.value = true
-  botErr.value = ''
-  botMsg.value = ''
-  try {
-    const r = await api.saveSettings({ owner_qq: '' })
-    editable.value = r.editable || {}
-    const d = await api.settings()
-    info.value = d
-    editable.value = d.editable || editable.value
-    botOwnerQq.value = ''
-    botOwnerQqTouched.value = false
-    const nextSource =
-      r.owner_qq_source ?? d.owner_qq_source ?? (d.owner_qq ? 'file' : 'none')
-    botMsg.value =
-      nextSource === 'file'
-        ? '管理员 QQ 面板覆盖已清除（已回退至服务端配置）'
-        : '管理员 / 推送接收 QQ 已清除'
-  } catch (e: any) {
-    botErr.value = e?.message || '清除失败'
-  } finally {
-    clearingOwnerQq.value = false
-  }
-}
 
 const MAX_CATEGORY_COUNT = 20
 const MAX_CATEGORY_LENGTH = 16
@@ -418,7 +277,6 @@ async function load() {
     } else {
       categories.value = [...DEFAULT_CATEGORIES]
     }
-    syncBotPolicy(d)
   } catch (e: any) {
     err.value = e?.message || '加载失败'
   } finally {
@@ -491,30 +349,15 @@ async function clearKey() {
 
 const testing = ref(false)
 
-async function testPush(target: 'global' | 'bot' = 'global') {
+async function testPush() {
   testing.value = true
-  if (target === 'bot') {
-    botErr.value = ''
-    botMsg.value = ''
-  } else {
-    err.value = ''
-    msg.value = ''
-  }
+  err.value = ''
+  msg.value = ''
   try {
     await api.testPush()
-    const okText = '已入队：走一遍推送流水线，几秒后在「推送」页的发送记录里看结果'
-    if (target === 'bot') {
-      botMsg.value = okText
-    } else {
-      msg.value = okText
-    }
+    msg.value = '已入队：走一遍推送流水线，几秒后在「推送」页的发送记录里看结果'
   } catch (e: any) {
-    const errText = e?.message || '测试推送失败'
-    if (target === 'bot') {
-      botErr.value = errText
-    } else {
-      err.value = errText
-    }
+    err.value = e?.message || '测试推送失败'
   } finally {
     testing.value = false
   }
@@ -888,6 +731,10 @@ async function onConfirmApplyServerUpdate() {
 }
 
 onMounted(() => {
+  if (isLegacyBotTabQuery(route.query.tab)) {
+    void router.replace('/admin/bot')
+    return
+  }
   normalizeInvalidTabQuery()
   void load()
   void loadDevices()
@@ -913,7 +760,7 @@ onUnmounted(() => {
         <p class="text-[12px] muted">面板里改的值存数据库，保存即生效，不必重启服务</p>
       </div>
       <div v-if="showMainSaveActions" class="flex shrink-0 items-center gap-2">
-        <button type="button" class="btn" :disabled="testing" @click="testPush('global')">
+        <button type="button" class="btn" :disabled="testing" @click="testPush">
           {{ testing ? '发送中…' : '测试推送' }}
         </button>
         <button type="button" class="btn btn-primary" :disabled="saving || loading" @click="save">
@@ -1155,361 +1002,6 @@ onUnmounted(() => {
           </label>
         </section>
       </template>
-    </div>
-
-    <!-- 页签 3：QQ 机器人 -->
-    <div
-      id="settings-panel-bot"
-      role="tabpanel"
-      aria-labelledby="settings-tab-bot"
-      :hidden="activeTab !== 'bot'"
-      class="space-y-3"
-    >
-      <div v-if="loading" class="glass px-4 py-8 text-center text-[12px] muted">加载中…</div>
-      <section v-else class="glass space-y-4 px-4 py-4">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <Bot class="h-4 w-4 shrink-0 opacity-80" aria-hidden="true" />
-              <h2 class="text-[13.5px] font-semibold">QQ 机器人</h2>
-              <span :class="botForm.enabled ? 'badge badge-ok' : 'badge'">
-                {{ botForm.enabled ? '已开启' : '已关闭' }}
-              </span>
-            </div>
-            <p class="mt-0.5 text-[11.5px] muted">
-              统一配置管理员 / 推送接收 QQ、指令响应、智能问答与触发范围，保存后立即热生效
-            </p>
-          </div>
-          <div class="flex shrink-0 flex-wrap items-center gap-2">
-            <button
-              type="button"
-              class="btn min-h-[40px] shrink-0"
-              :disabled="testing"
-              @click="testPush('bot')"
-            >
-              {{ testing ? '发送中…' : '测试 QQ 推送' }}
-            </button>
-            <button
-              type="button"
-              class="btn btn-primary min-h-[40px] shrink-0"
-              :disabled="savingBot || clearingOwnerQq || Boolean(botPrefixError) || Boolean(botOwnerQqError)"
-              @click="saveBotPolicyOnly"
-            >
-              <Save class="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{{ savingBot ? '保存中…' : '保存 QQ 机器人配置' }}</span>
-            </button>
-          </div>
-        </div>
-
-        <p
-          v-if="botErr"
-          role="alert"
-          class="rounded-xl border px-3 py-2 text-[12px]"
-          style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
-        >
-          {{ botErr }}
-        </p>
-        <p
-          v-if="botMsg"
-          role="status"
-          aria-live="polite"
-          class="rounded-xl border px-3 py-2 text-[12px]"
-          style="color: var(--ok); border-color: var(--ok-line); background: var(--ok-bg)"
-        >
-          {{ botMsg }}
-        </p>
-
-        <!-- 区块一：机器人管理员与推送接收账号 -->
-        <div class="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3.5">
-          <h3 class="text-[12.5px] font-semibold">机器人管理员与推送接收账号</h3>
-          <div class="block">
-            <label for="bot-owner-qq" class="block text-[11.5px] muted">
-              管理员 / 推送接收 QQ
-              <span v-if="ownerQqSource === 'panel'" class="badge badge-ok ml-1">来自面板</span>
-              <span v-else-if="ownerQqSource === 'file'" class="badge badge-ok ml-1">来自服务端配置</span>
-              <span v-else class="badge ml-1">未配置</span>
-            </label>
-            <div class="mt-1.5 flex gap-2">
-              <input
-                id="bot-owner-qq"
-                v-model="botOwnerQq"
-                type="text"
-                inputmode="numeric"
-                pattern="\d{5,12}"
-                maxlength="12"
-                autocomplete="off"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-                class="field min-h-[44px] flex-1 font-mono text-[13px]"
-                :placeholder="info?.owner_qq ? `${info.owner_qq}（留空表示不修改）` : '输入 5–12 位 QQ 号'"
-                :aria-invalid="botOwnerQqTouched && Boolean(botOwnerQqError) ? 'true' : 'false'"
-                :aria-describedby="
-                  [
-                    'bot-owner-qq-desc',
-                    ownerQqSource === 'file' ? 'bot-owner-qq-file-hint' : '',
-                    botOwnerQqTouched && botOwnerQqError ? 'bot-owner-qq-err' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')
-                "
-                @blur="botOwnerQqTouched = true"
-                @input="
-                  botOwnerQqTouched = true;
-                  botMsg = '';
-                  botErr = '';
-                "
-              />
-              <button
-                v-if="ownerQqSource === 'panel'"
-                type="button"
-                class="btn min-h-[44px] shrink-0"
-                :disabled="savingBot || clearingOwnerQq"
-                @click="clearOwnerQq"
-              >
-                {{ clearingOwnerQq ? '清除中…' : '清除' }}
-              </button>
-            </div>
-            <p
-              v-if="ownerQqSource === 'file'"
-              id="bot-owner-qq-file-hint"
-              class="mt-1.5 text-[11.5px] muted"
-            >
-              当前值来自服务端配置文件，填入新 QQ 并保存即可覆盖
-            </p>
-            <p
-              v-if="botOwnerQqTouched && botOwnerQqError"
-              id="bot-owner-qq-err"
-              role="alert"
-              class="mt-1.5 text-[12px]"
-              style="color: var(--danger)"
-            >
-              {{ botOwnerQqError }}
-            </p>
-            <p id="bot-owner-qq-desc" class="mt-1.5 text-[11.5px] leading-5 muted">
-              用于接收重要消息的 QQ 私聊推送，并作为开启「仅限管理员 QQ 触发」时的管理账号（拥有
-              <code class="font-mono">/status</code> <code class="font-mono">/important</code>
-              <code class="font-mono">/search</code> <code class="font-mono">/sources</code>
-              <code class="font-mono">/persona</code> 权限）。如尚未接入 QQ 协议端，请在桌面端「采集」页添加 OneBot v11 实例。
-            </p>
-          </div>
-        </div>
-
-        <!-- 区块二：指令与问答策略 -->
-        <div class="space-y-2.5">
-          <h3 class="text-[12.5px] font-semibold">指令与问答策略</h3>
-          <!-- 1. 机器人总开关 -->
-          <label class="switch-row">
-            <span class="min-w-0">
-              <span class="block text-[13px] font-medium">机器人总开关</span>
-              <span class="block text-[11.5px] muted">关闭后服务端不再响应任何指令或问答（不影响重要消息推送）</span>
-            </span>
-            <input
-              v-model="botForm.enabled"
-              type="checkbox"
-              role="switch"
-              :aria-checked="botForm.enabled ? 'true' : 'false'"
-              class="fh-switch mt-0.5"
-              @change="botMsg = ''"
-            />
-          </label>
-
-          <!-- 2. 内置快捷指令 -->
-          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3">
-            <label class="flex cursor-pointer items-start justify-between gap-3">
-              <span class="min-w-0">
-                <span class="block text-[13px] font-medium">内置快捷指令</span>
-                <span class="block text-[11.5px] muted">开启后支持直接触发服务端内置运维与检索指令</span>
-              </span>
-              <input
-                v-model="botForm.builtin_commands"
-                type="checkbox"
-                role="switch"
-                :aria-checked="botForm.builtin_commands ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-                @change="botMsg = ''"
-              />
-            </label>
-            <div class="mt-2.5 flex flex-wrap gap-1.5" aria-label="内置快捷指令速查">
-              <span
-                v-for="cmd in BUILTIN_COMMANDS"
-                :key="cmd"
-                class="badge font-mono"
-              >
-                {{ cmd }}
-              </span>
-            </div>
-          </div>
-
-          <!-- 3. LLM 智能问答 -->
-          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3">
-            <label class="flex cursor-pointer items-start justify-between gap-3">
-              <span class="min-w-0">
-                <span class="flex flex-wrap items-center gap-2 text-[13px] font-medium">
-                  <span>LLM 智能问答</span>
-                  <span v-if="!info?.llm?.enabled" class="badge badge-warn">尚未配置模型</span>
-                </span>
-                <span class="block text-[11.5px] muted">
-                  仅控制机器人问答功能开关；关闭后仅响应内置指令、不消耗大模型 token
-                </span>
-              </span>
-              <input
-                v-model="botForm.llm_qa"
-                type="checkbox"
-                role="switch"
-                :aria-checked="botForm.llm_qa ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-                @change="botMsg = ''"
-              />
-            </label>
-            <div class="mt-2">
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 text-[11.5px] font-medium transition-opacity hover:opacity-80"
-                style="color: var(--accent)"
-                @click="selectTab('model')"
-              >
-                <span>前往「模型与分类」配置模型接口与密钥 →</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="grid gap-2.5 sm:grid-cols-2">
-            <!-- 4. 允许私聊触发 -->
-            <label class="switch-row">
-              <span class="min-w-0">
-                <span class="block text-[13px] font-medium">允许私聊触发</span>
-                <span class="block text-[11.5px] muted">允许在私聊窗口触发指令与问答</span>
-              </span>
-              <input
-                v-model="botForm.allow_private"
-                type="checkbox"
-                role="switch"
-                :aria-checked="botForm.allow_private ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-                @change="botMsg = ''"
-              />
-            </label>
-
-            <!-- 5. 允许可收可发实例群聊触发 -->
-            <label class="switch-row">
-              <span class="min-w-0">
-                <span class="block text-[13px] font-medium">允许「可收可发」实例群聊触发</span>
-                <span class="block text-[11.5px] muted">在 bidirectional 实例的群聊中响应触发</span>
-              </span>
-              <input
-                v-model="botForm.allow_group"
-                type="checkbox"
-                role="switch"
-                :aria-checked="botForm.allow_group ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-                @change="botMsg = ''"
-              />
-            </label>
-
-            <!-- 6. 允许只发不收实例群聊触发 -->
-            <label class="switch-row">
-              <span class="min-w-0">
-                <span class="block text-[13px] font-medium">允许「只发不收」实例群聊触发</span>
-                <span class="block text-[11.5px] muted">默认关闭；开启后 send_only 实例也可响应群聊触发</span>
-              </span>
-              <input
-                v-model="botForm.send_only_allow_group"
-                type="checkbox"
-                role="switch"
-                :aria-checked="botForm.send_only_allow_group ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-                @change="botMsg = ''"
-              />
-            </label>
-
-            <!-- 7. 群聊须 @机器人 或命中前缀才触发 -->
-            <label class="switch-row">
-              <span class="min-w-0">
-                <span class="block text-[13px] font-medium">群聊须 @机器人 或命中前缀才触发</span>
-                <span class="block text-[11.5px] muted">默认开启，避免群内普通聊天误触发回复</span>
-              </span>
-              <input
-                v-model="botForm.group_require_at_or_prefix"
-                type="checkbox"
-                role="switch"
-                :aria-checked="botForm.group_require_at_or_prefix ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-                @change="botMsg = ''"
-              />
-            </label>
-          </div>
-
-          <!-- 8. 仅限管理员 QQ 触发 -->
-          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3 space-y-2">
-            <label class="flex cursor-pointer items-start justify-between gap-3">
-              <span class="min-w-0">
-                <span class="block text-[13px] font-medium">仅限管理员 QQ 触发</span>
-                <span class="block text-[11.5px] muted">默认开启，仅响应上方配置的管理员 QQ 账号</span>
-              </span>
-              <input
-                v-model="botForm.owner_only"
-                type="checkbox"
-                role="switch"
-                :aria-checked="botForm.owner_only ? 'true' : 'false'"
-                class="fh-switch mt-0.5"
-                @change="botMsg = ''"
-              />
-            </label>
-            <p
-              v-if="!botForm.owner_only"
-              class="rounded-lg border px-3 py-2 text-[12px] leading-5"
-              style="border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn)"
-            >
-              非管理员可普通对话及 <code class="font-mono">/help</code> <code class="font-mono">/ping</code> <code class="font-mono">/reset</code>，但 <code class="font-mono">/status</code> <code class="font-mono">/important</code> <code class="font-mono">/search</code> <code class="font-mono">/sources</code> <code class="font-mono">/persona</code> 始终仅限管理员 QQ。
-            </p>
-          </div>
-
-          <!-- 9. 命令前缀 -->
-          <div class="rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3">
-            <label class="block" for="bot-command-prefix">
-              <span class="text-[12.5px] font-medium">命令前缀</span>
-              <span id="bot-prefix-hint" class="mt-0.5 block text-[11.5px] muted">
-                1–4 个非空白字符（例如 <code class="font-mono">/</code>、<code class="font-mono">!</code>、<code class="font-mono">#</code>）
-              </span>
-            </label>
-            <input
-              id="bot-command-prefix"
-              v-model="botForm.command_prefix"
-              type="text"
-              required
-              maxlength="4"
-              pattern="\S{1,4}"
-              class="field mt-2 min-h-[44px] max-w-[200px] font-mono text-[13px]"
-              :aria-invalid="botPrefixTouched && Boolean(botPrefixError) ? 'true' : 'false'"
-              :aria-describedby="
-                botPrefixTouched && botPrefixError
-                  ? 'bot-prefix-hint bot-prefix-err'
-                  : 'bot-prefix-hint'
-              "
-              placeholder="/"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-              @blur="botPrefixTouched = true"
-              @input="
-                botPrefixTouched = true;
-                botMsg = '';
-                botErr = '';
-              "
-            />
-            <p
-              v-if="botPrefixTouched && botPrefixError"
-              id="bot-prefix-err"
-              role="alert"
-              class="mt-1.5 text-[12px]"
-              style="color: var(--danger)"
-            >
-              {{ botPrefixError }}
-            </p>
-          </div>
-        </div>
-      </section>
     </div>
 
     <!-- 页签 4：设备与外观 -->

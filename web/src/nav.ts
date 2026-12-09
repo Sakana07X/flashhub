@@ -11,6 +11,7 @@ import {
   MessagesSquare,
   Rss,
   Settings,
+  Sparkles,
   User,
 } from 'lucide-vue-next'
 import { isTauriEnv } from './desktop'
@@ -37,7 +38,8 @@ export const adminNav: NavItem[] = [
   { to: '/admin/overview', label: '概览', icon: LayoutDashboard },
   { to: '/admin/sources', label: '来源', icon: Rss },
   { to: '/admin/rules', label: '规则', icon: Filter },
-  { to: '/admin/personas', label: '角色', icon: Bot },
+  { to: '/admin/personas', label: '角色', icon: Sparkles },
+  { to: '/admin/bot', label: '机器人', icon: Bot },
   { to: '/admin/pushes', label: '推送', icon: BellRing },
   { to: '/admin/settings', label: '设置', icon: Settings },
 ]

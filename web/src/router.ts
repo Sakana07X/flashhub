@@ -36,6 +36,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/admin/sources', component: () => import('./views/Sources.vue'), meta: { area: 'admin' } },
   { path: '/admin/rules', component: () => import('./views/Rules.vue'), meta: { area: 'admin' } },
   { path: '/admin/personas', component: () => import('./views/Personas.vue'), meta: { area: 'admin' } },
+  { path: '/admin/bot', component: () => import('./views/Bot.vue'), meta: { area: 'admin' } },
   { path: '/admin/pushes', component: () => import('./views/Pushes.vue'), meta: { area: 'admin' } },
   { path: '/admin/settings', component: () => import('./views/Settings.vue'), meta: { area: 'admin' } },
 
@@ -44,6 +45,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/inbox', redirect: '/app/messages' },
   { path: '/sources', redirect: '/admin/sources' },
   { path: '/personas', redirect: '/admin/personas' },
+  { path: '/bot', redirect: '/admin/bot' },
   { path: '/rules', redirect: '/admin/rules' },
   { path: '/pushes', redirect: '/app/pushes' },
   { path: '/settings', redirect: '/admin/settings' },
