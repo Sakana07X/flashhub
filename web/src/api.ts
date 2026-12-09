@@ -426,6 +426,45 @@ export interface LlmTestResp {
   reply_preview?: string
 }
 
+export interface LlmModelCapabilities {
+  vision: boolean | null
+  tools: boolean | null
+  reasoning: boolean | null
+  structured_output: boolean | null
+  audio: boolean | null
+  video: boolean | null
+  pdf: boolean | null
+  temperature: boolean | null
+  input_modalities: string[]
+  source: 'metadata' | 'inferred'
+}
+
+export interface LlmModelInfo {
+  id: string
+  name: string
+  owned_by?: string | null
+  kind: string
+  description?: string | null
+  context_limit?: number | null
+  output_limit?: number | null
+  featured: boolean
+  zdr?: boolean | null
+  capabilities: LlmModelCapabilities
+}
+
+export interface LlmModelsResp {
+  ok: true
+  source_url: string
+  provider: string
+  opencode_compat: boolean
+  total: number
+  recommended: {
+    text_model?: string | null
+    vision_model?: string | null
+  }
+  models: LlmModelInfo[]
+}
+
 export interface ServerUpdateApplyResult {
   ok: boolean
   version: string
@@ -528,6 +567,11 @@ export const api = {
   settings: () => req<SettingsResp>('/api/settings'),
   testLlm: (body?: { base_url?: string; model?: string; api_key?: string }) =>
     req<LlmTestResp>('/api/llm/test', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  listLlmModels: (body?: { base_url?: string; api_key?: string }) =>
+    req<LlmModelsResp>('/api/llm/models', {
       method: 'POST',
       body: JSON.stringify(body ?? {}),
     }),

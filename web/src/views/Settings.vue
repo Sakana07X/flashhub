@@ -5,18 +5,23 @@ import {
   Bell,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Cpu,
   Download,
   ExternalLink,
+  ListFilter,
   Monitor,
   Moon,
   PlugZap,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search as SearchIcon,
   Server,
   Smartphone,
+  Sparkles,
   Sun,
   Trash2,
   X,
@@ -28,6 +33,8 @@ import {
   syncDesktopSessionWithServer,
   type ApiKeySource,
   type DeviceRow,
+  type LlmModelInfo,
+  type LlmModelsResp,
   type PairCodeResp,
   type ServerUpdateStatus,
   type SettingsPatch,
@@ -357,6 +364,129 @@ const llmTestResult = ref<
   | { ok: false; error: string }
   | null
 >(null)
+
+type ModelCapFilter = 'all' | 'vision' | 'tools' | 'reasoning'
+
+const loadingModels = ref(false)
+const modelsErr = ref('')
+const fetchedModels = ref<LlmModelInfo[]>([])
+const modelsMeta = ref<Pick<
+  LlmModelsResp,
+  'source_url' | 'provider' | 'opencode_compat' | 'total' | 'recommended'
+> | null>(null)
+const modelsPanelOpen = ref(false)
+const modelSearch = ref('')
+const modelCapFilter = ref<ModelCapFilter>('all')
+const includeNonChat = ref(false)
+const expandedModelIds = ref<Record<string, boolean>>({})
+
+const MODEL_CAP_FILTERS: { value: ModelCapFilter; label: string }[] = [
+  { value: 'all', label: '全部对话' },
+  { value: 'vision', label: '支持视觉' },
+  { value: 'tools', label: '支持工具' },
+  { value: 'reasoning', label: '支持推理' },
+]
+
+const isOpencodeCompatUrl = computed(() => {
+  const raw = form.value.llm_base_url.trim()
+  if (!raw) return false
+  try {
+    const candidate = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(raw) ? raw : `https://${raw}`
+    const host = new URL(candidate).hostname.toLowerCase()
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai')
+  } catch {
+    return false
+  }
+})
+
+function findFetchedModel(rawId: string): LlmModelInfo | null {
+  const target = rawId.trim()
+  if (!target || !fetchedModels.value.length) return null
+  return (
+    fetchedModels.value.find((m) => m.id === target) ??
+    fetchedModels.value.find((m) => m.id.toLowerCase() === target.toLowerCase()) ??
+    null
+  )
+}
+
+const selectedTextModelInfo = computed(() => findFetchedModel(form.value.llm_text_model))
+const selectedVisionModelInfo = computed(() => findFetchedModel(form.value.llm_vision_model))
+
+const filteredModels = computed(() => {
+  const q = modelSearch.value.trim().toLowerCase()
+  return fetchedModels.value.filter((m) => {
+    if (!includeNonChat.value && m.kind !== 'chat') return false
+    if (modelCapFilter.value === 'vision' && m.capabilities.vision !== true) return false
+    if (modelCapFilter.value === 'tools' && m.capabilities.tools !== true) return false
+    if (modelCapFilter.value === 'reasoning' && m.capabilities.reasoning !== true) return false
+    if (q) {
+      const hay = `${m.id} ${m.name} ${m.description ?? ''} ${m.owned_by ?? ''}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+})
+
+function formatTokenCount(n?: number | null): string {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return ''
+  if (n >= 1_000_000) {
+    const val = n / 1_000_000
+    return `${Number.isInteger(val) ? val : val.toFixed(1)}M`
+  }
+  if (n >= 1_000) {
+    const val = n / 1_000
+    return `${val >= 100 || Number.isInteger(val) ? Math.round(val) : val.toFixed(1)}K`
+  }
+  return String(n)
+}
+
+async function fetchLlmModels() {
+  if (loadingModels.value) return
+  loadingModels.value = true
+  modelsErr.value = ''
+  try {
+    const res = await api.listLlmModels({
+      base_url: form.value.llm_base_url.trim() || undefined,
+      api_key: form.value.llm_api_key.trim() || undefined,
+    })
+    fetchedModels.value = Array.isArray(res.models) ? res.models : []
+    modelsMeta.value = {
+      source_url: res.source_url,
+      provider: res.provider,
+      opencode_compat: res.opencode_compat,
+      total: res.total,
+      recommended: res.recommended || {},
+    }
+    modelsPanelOpen.value = true
+  } catch (e: any) {
+    modelsErr.value = e?.message || '获取模型列表失败'
+  } finally {
+    loadingModels.value = false
+  }
+}
+
+function applyRecommendedModels() {
+  const rec = modelsMeta.value?.recommended
+  if (!rec) return
+  if (rec.text_model) form.value.llm_text_model = rec.text_model
+  if (rec.vision_model) form.value.llm_vision_model = rec.vision_model
+  msg.value = '已回填推荐模型，点击右上角「保存」后生效'
+}
+
+function selectAsTextModel(id: string) {
+  form.value.llm_text_model = id
+}
+
+function selectAsVisionModel(id: string) {
+  form.value.llm_vision_model = id
+}
+
+function toggleModelDetail(id: string) {
+  expandedModelIds.value = {
+    ...expandedModelIds.value,
+    [id]: !expandedModelIds.value[id],
+  }
+}
 
 async function testLlmConnectivity() {
   if (testingLlm.value) return
@@ -863,38 +993,128 @@ onUnmounted(() => {
         <section class="glass space-y-3 px-4 py-4">
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
-              <h2 class="flex items-center gap-2 text-[13px] font-medium">
-                模型
+              <h2 class="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+                <span>模型</span>
                 <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
                 <span v-else class="badge badge-warn">未启用</span>
+                <span
+                  v-if="isOpencodeCompatUrl"
+                  class="badge badge-ok"
+                  title="已自动识别 OpenCode Go 兼容端点，无需手工配置额外请求头即可直接连通"
+                >
+                  OpenCode Go 兼容 · 自动附带会话 ID
+                </span>
               </h2>
               <p class="mt-0.5 text-[11px] muted">
                 全站唯一的大模型接口与密钥配置入口（同时用于重要消息判定、自动归类与机器人智能问答），保存后即时生效
               </p>
             </div>
-            <button
-              type="button"
-              class="btn min-h-[38px] shrink-0"
-              :disabled="testingLlm || loading"
-              @click="testLlmConnectivity"
-            >
-              <PlugZap class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{{ testingLlm ? '测试中…' : '测试连通性' }}</span>
-            </button>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
+                :disabled="loadingModels || loading"
+                @click="fetchLlmModels"
+              >
+                <ListFilter class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{{ loadingModels ? '获取中…' : '获取模型列表' }}</span>
+              </button>
+              <button
+                type="button"
+                class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
+                :disabled="testingLlm || loading"
+                @click="testLlmConnectivity"
+              >
+                <PlugZap class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{{ testingLlm ? '测试中…' : '测试连通性' }}</span>
+              </button>
+            </div>
           </div>
           <label class="block">
             <span class="text-[11px] muted">接口地址 base_url</span>
             <input v-model="form.llm_base_url" class="field mt-1" placeholder="https://api.example.com/v1" />
           </label>
           <div class="grid gap-3 md:grid-cols-2">
-            <label class="block">
-              <span class="text-[11px] muted">文本模型</span>
-              <input v-model="form.llm_text_model" class="field mt-1" placeholder="deepseek-chat" />
-            </label>
-            <label class="block">
-              <span class="text-[11px] muted">识图模型（可空）</span>
-              <input v-model="form.llm_vision_model" class="field mt-1" placeholder="留空表示不用识图" />
-            </label>
+            <div class="space-y-1.5">
+              <label class="block">
+                <span class="text-[11px] muted">文本模型</span>
+                <input v-model="form.llm_text_model" class="field mt-1" placeholder="deepseek-chat" />
+              </label>
+              <div
+                v-if="selectedTextModelInfo"
+                class="flex flex-wrap items-center gap-1.5 text-[11px]"
+                aria-label="当前文本模型能力"
+              >
+                <span v-if="selectedTextModelInfo.capabilities.vision === true" class="badge badge-ok">
+                  视觉
+                </span>
+                <span v-if="selectedTextModelInfo.capabilities.tools === true" class="badge badge-alt">
+                  工具
+                </span>
+                <span v-if="selectedTextModelInfo.capabilities.reasoning === true" class="badge badge-accent">
+                  推理
+                </span>
+                <span v-if="selectedTextModelInfo.capabilities.structured_output === true" class="badge">
+                  结构化
+                </span>
+                <span v-if="formatTokenCount(selectedTextModelInfo.context_limit)" class="badge tabular-nums">
+                  上下文 {{ formatTokenCount(selectedTextModelInfo.context_limit) }}
+                </span>
+                <span v-if="formatTokenCount(selectedTextModelInfo.output_limit)" class="badge tabular-nums">
+                  输出 {{ formatTokenCount(selectedTextModelInfo.output_limit) }}
+                </span>
+                <span class="muted">
+                  {{
+                    selectedTextModelInfo.capabilities.source === 'inferred'
+                      ? '能力按名称推断'
+                      : '端点元数据'
+                  }}
+                </span>
+              </div>
+            </div>
+            <div class="space-y-1.5">
+              <label class="block">
+                <span class="text-[11px] muted">识图模型（可空）</span>
+                <input v-model="form.llm_vision_model" class="field mt-1" placeholder="留空表示不用识图" />
+              </label>
+              <div
+                v-if="selectedVisionModelInfo"
+                class="flex flex-wrap items-center gap-1.5 text-[11px]"
+                aria-label="当前视觉模型能力"
+              >
+                <span v-if="selectedVisionModelInfo.capabilities.vision === true" class="badge badge-ok">
+                  视觉
+                </span>
+                <span
+                  v-else-if="selectedVisionModelInfo.capabilities.vision === false"
+                  class="badge badge-warn"
+                >
+                  该模型未声明图像输入能力
+                </span>
+                <span v-if="selectedVisionModelInfo.capabilities.tools === true" class="badge badge-alt">
+                  工具
+                </span>
+                <span v-if="selectedVisionModelInfo.capabilities.reasoning === true" class="badge badge-accent">
+                  推理
+                </span>
+                <span v-if="selectedVisionModelInfo.capabilities.structured_output === true" class="badge">
+                  结构化
+                </span>
+                <span v-if="formatTokenCount(selectedVisionModelInfo.context_limit)" class="badge tabular-nums">
+                  上下文 {{ formatTokenCount(selectedVisionModelInfo.context_limit) }}
+                </span>
+                <span v-if="formatTokenCount(selectedVisionModelInfo.output_limit)" class="badge tabular-nums">
+                  输出 {{ formatTokenCount(selectedVisionModelInfo.output_limit) }}
+                </span>
+                <span class="muted">
+                  {{
+                    selectedVisionModelInfo.capabilities.source === 'inferred'
+                      ? '能力按名称推断'
+                      : '端点元数据'
+                  }}
+                </span>
+              </div>
+            </div>
           </div>
           <div class="block">
             <label for="llm-api-key" class="block text-[11px] muted">
@@ -928,6 +1148,237 @@ onUnmounted(() => {
             <p v-if="apiKeySource === 'file'" id="llm-api-key-help" class="mt-1 text-[11px] muted">
               当前密钥来自服务端配置文件；在此填入新密钥并保存即可直接覆盖，无需改服务器文件
             </p>
+          </div>
+
+          <p
+            v-if="modelsErr"
+            role="alert"
+            class="rounded-xl border px-3.5 py-2.5 text-[12.5px]"
+            style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
+          >
+            {{ modelsErr }}
+          </p>
+
+          <!-- 可检索模型目录与能力查询面板 -->
+          <div
+            v-if="modelsMeta"
+            class="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--field-bg)] p-3"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2 text-[12px]">
+                <span class="font-medium">模型目录</span>
+                <span class="badge tabular-nums">{{ modelsMeta.total }} 个模型</span>
+                <span v-if="modelsMeta.provider" class="badge font-mono">{{ modelsMeta.provider }}</span>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn min-h-[36px] px-2.5 text-[12px]"
+                  :disabled="loadingModels"
+                  @click="fetchLlmModels"
+                >
+                  <RefreshCw
+                    class="h-3.5 w-3.5 shrink-0"
+                    :class="{ 'animate-spin': loadingModels }"
+                    aria-hidden="true"
+                  />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn min-h-[36px] px-2.5 text-[12px]"
+                  :aria-expanded="modelsPanelOpen"
+                  @click="modelsPanelOpen = !modelsPanelOpen"
+                >
+                  <ChevronUp v-if="modelsPanelOpen" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <ChevronDown v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{{ modelsPanelOpen ? '收起' : '展开' }}</span>
+                </button>
+              </div>
+            </div>
+
+            <template v-if="modelsPanelOpen">
+              <!-- 智能推荐栏 -->
+              <div
+                v-if="modelsMeta.recommended.text_model || modelsMeta.recommended.vision_model"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-[12px]"
+                style="border-color: color-mix(in oklab, var(--accent) 40%, transparent); background: var(--accent-soft)"
+              >
+                <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+                  <span class="inline-flex items-center gap-1.5 font-medium" style="color: var(--accent)">
+                    <Sparkles class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>智能推荐</span>
+                  </span>
+                  <span v-if="modelsMeta.recommended.text_model" class="dim">
+                    文本：<code class="font-mono font-medium">{{ modelsMeta.recommended.text_model }}</code>
+                  </span>
+                  <span v-if="modelsMeta.recommended.vision_model" class="dim">
+                    视觉：<code class="font-mono font-medium">{{ modelsMeta.recommended.vision_model }}</code>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-primary min-h-[36px] shrink-0 px-3 text-[12px]"
+                  @click="applyRecommendedModels"
+                >
+                  采用推荐
+                </button>
+              </div>
+
+              <!-- 搜索与能力筛选 -->
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <div class="relative min-w-[180px] flex-1">
+                    <SearchIcon
+                      class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 muted"
+                      aria-hidden="true"
+                    />
+                    <input
+                      v-model="modelSearch"
+                      type="search"
+                      class="field field-with-icon min-h-[44px] sm:min-h-[38px] pl-10"
+                      placeholder="按模型 ID、名称或描述搜索"
+                      aria-label="搜索可用模型"
+                    />
+                  </div>
+                  <label
+                    class="inline-flex min-h-[44px] sm:min-h-[38px] cursor-pointer items-center gap-2 rounded-[10px] border border-[var(--field-border)] bg-[var(--field-bg)] px-3 text-[12px] select-none"
+                  >
+                    <input
+                      v-model="includeNonChat"
+                      type="checkbox"
+                      class="h-4 w-4 accent-[var(--accent)]"
+                    />
+                    <span>包含非对话模型</span>
+                  </label>
+                </div>
+
+                <div
+                  class="seg-control w-full sm:w-auto"
+                  role="group"
+                  aria-label="按模型能力筛选"
+                >
+                  <button
+                    v-for="f in MODEL_CAP_FILTERS"
+                    :key="f.value"
+                    type="button"
+                    class="seg-btn"
+                    :aria-pressed="modelCapFilter === f.value"
+                    @click="modelCapFilter = f.value"
+                  >
+                    {{ f.label }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- 模型列表 -->
+              <p
+                v-if="!filteredModels.length"
+                class="rounded-xl border border-[var(--line)] px-4 py-6 text-center text-[12px] muted"
+              >
+                当前筛选条件下没有匹配的模型
+              </p>
+
+              <ul
+                v-else
+                class="max-h-[360px] space-y-2 overflow-y-auto pr-1"
+                aria-label="可用模型列表"
+              >
+                <li
+                  v-for="m in filteredModels"
+                  :key="m.id"
+                  class="rounded-xl border border-[var(--line)] bg-[var(--glass-bg)] px-3 py-2.5"
+                >
+                  <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="text-[13px] font-medium">{{ m.name || m.id }}</span>
+                        <code v-if="m.name && m.name !== m.id" class="font-mono text-[11px] muted">
+                          {{ m.id }}
+                        </code>
+                        <span v-if="m.featured" class="badge badge-accent">推荐</span>
+                        <span v-if="m.kind && m.kind !== 'chat'" class="badge">{{ m.kind }}</span>
+                      </div>
+                      <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span v-if="m.capabilities.vision === true" class="badge badge-ok">视觉</span>
+                        <span v-if="m.capabilities.tools === true" class="badge badge-alt">工具</span>
+                        <span v-if="m.capabilities.reasoning === true" class="badge badge-accent">推理</span>
+                        <span v-if="m.capabilities.structured_output === true" class="badge">结构化</span>
+                        <span v-if="formatTokenCount(m.context_limit)" class="badge tabular-nums">
+                          上下文 {{ formatTokenCount(m.context_limit) }}
+                        </span>
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-0.5 text-[11px] muted hover:text-[var(--fg)]"
+                          :aria-expanded="Boolean(expandedModelIds[m.id])"
+                          @click="toggleModelDetail(m.id)"
+                        >
+                          <span>{{ expandedModelIds[m.id] ? '收起详情' : '详情' }}</span>
+                          <ChevronUp v-if="expandedModelIds[m.id]" class="h-3 w-3" aria-hidden="true" />
+                          <ChevronDown v-else class="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="btn min-h-[36px] px-2.5 text-[12px]"
+                        :class="
+                          form.llm_text_model.trim() === m.id
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                            : ''
+                        "
+                        @click="selectAsTextModel(m.id)"
+                      >
+                        <Check
+                          v-if="form.llm_text_model.trim() === m.id"
+                          class="h-3.5 w-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>设为文本</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn min-h-[36px] px-2.5 text-[12px]"
+                        :class="
+                          form.llm_vision_model.trim() === m.id
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                            : ''
+                        "
+                        @click="selectAsVisionModel(m.id)"
+                      >
+                        <Check
+                          v-if="form.llm_vision_model.trim() === m.id"
+                          class="h-3.5 w-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>设为视觉</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="expandedModelIds[m.id]"
+                    class="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-[11.5px] leading-5 muted"
+                  >
+                    <p v-if="m.description" class="dim">{{ m.description }}</p>
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span v-if="m.capabilities.input_modalities?.length">
+                        输入模态：{{ m.capabilities.input_modalities.join(' / ') }}
+                      </span>
+                      <span v-if="formatTokenCount(m.output_limit)" class="tabular-nums">
+                        输出上限：{{ formatTokenCount(m.output_limit) }}
+                      </span>
+                      <span v-if="m.zdr === true" class="badge badge-ok">零数据留存</span>
+                      <span>
+                        来源：{{ m.capabilities.source === 'inferred' ? '能力按名称推断' : '端点元数据' }}
+                      </span>
+                    </div>
+                  </div>
+                </li>
+              </ul>
+            </template>
           </div>
 
           <div
