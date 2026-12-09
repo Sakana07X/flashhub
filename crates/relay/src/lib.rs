@@ -563,6 +563,8 @@ fn classify_http_error_chain(is_timeout: bool, is_connect: bool, parts: &[String
         "连接超时，请检查服务器地址或网络连通性".to_string()
     } else if chain.contains("handshake eof")
         || chain.contains("unexpected eof")
+        || chain.contains("unexpected-eof")
+        || chain.contains("close_notify")
         || chain.contains("connection reset")
         || chain.contains("10054")
         || chain.contains("broken pipe")
@@ -2245,6 +2247,19 @@ forward_url = "ws://127.0.0.1:3001"
             ],
         );
         assert!(reset.contains("TLS 握手被远端或中间网络重置"));
+
+        // rustls 的原话是「peer closed connection without sending TLS close_notify: ...#unexpected-eof」，
+        // 连字符版本与空格版本都必须翻译成本地化提示，而不是落回原始报错。
+        let close_notify_missing = classify_http_error_chain(
+            false,
+            false,
+            &[
+                "error sending request".into(),
+                "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/0.23.35/rustls/enum.Error.html#unexpected-eof".into(),
+            ],
+        );
+        assert!(close_notify_missing.contains("TLS 握手被远端或中间网络重置"));
+        assert!(!close_notify_missing.contains("docs.rs"));
 
         let x509_err = classify_http_error_chain(false, true, &["x509 verification error".into()]);
         assert!(x509_err.contains("TLS 证书校验失败"));

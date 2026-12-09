@@ -1,8 +1,8 @@
 # flashhub 接口文档
 
-版本 0.2.5 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
+版本 0.2.7 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-08（设备令牌采集最小权限隔离 `can_collect` 与 `403 COLLECTOR_FORBIDDEN`）。
+最后同步：2026-12-10（`GET /api/settings` 新增密钥来源 `api_key_source` 与 `api_key_file_set`，部署占位符不再计为已配置）。
 
 ---
 
@@ -223,7 +223,7 @@
 
 ### GET /api/status
 
-    200 {"ok":true,"version":"0.2.5",
+    200 {"ok":true,"version":"0.2.7",
          "auth":{"kind":"master","device_id":null,"can_collect":true},
          "messages":0,"important":0,"pending_push":0,
          "pending_sources":0,"rules":0,
@@ -329,6 +329,7 @@
 ### GET /api/settings
 
     {"ok":true,"owner_qq":"10******00","api_key_set":true,
+     "api_key_source":"file","api_key_file_set":true,
      "categories":["通知","作业","考试","活动","其他"],
      "editable":{"filter.min_length":"8","push.max_per_minute":"6"},
      "llm":{"base_url":"","text_model":"","vision_model":null,"enabled":false},
@@ -341,6 +342,9 @@
 
 - `owner_qq` 脱敏显示（前 2 后 2）
 - `api_key_set` 只表示有没有 key，**从不回传明文**
+- `api_key_source` 表示当前生效的密钥来源：`panel`（面板覆盖 `llm.api_key`）/ `file`（服务端 `llm.api_key_file`）/ `none`（都未配置）
+- `api_key_file_set` 表示服务端密钥文件是否提供了**有效非占位密钥**；面板可据此区分「清除面板密钥后回退到服务端文件」与「清除面板密钥后停用大模型」
+- 空串、`__XXX__` 形式的部署占位、`<...>` 包裹的模板值，以及 `placeholder` / `replace_me` / `changeme` / `your_api_key` / `todo` / `none` / `null` / `dummy` / `example` / `sk-xxx` 等常见占位词（忽略大小写、整值比较）一律视为**未配置**，不会计入 `api_key_set` 与 `api_key_source`
 - `editable` 是当前生效的面板覆盖项（存 `settings` 表），值为脱敏后的字符串
 - `categories` 是当前生效的重要消息分类维度列表（未覆盖时为默认 5 类）
 - `push.quiet_hours` 是区间字符串数组，每项 `HH:MM-HH:MM`

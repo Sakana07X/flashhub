@@ -18,6 +18,10 @@ pub struct HotCfg {
     pub llm_text_model: String,
     pub llm_vision_model: Option<String>,
     pub api_key_set: bool,
+    /// 密钥来源：`"panel"`（面板覆盖）/ `"file"`（服务端密钥文件）/ `"none"`（均未配置）。
+    pub api_key_source: &'static str,
+    /// 服务端密钥文件是否提供了有效的非占位密钥，供面板精确提示清除后的回退行为。
+    pub api_key_file_set: bool,
     pub categories: Vec<String>,
     pub update_mode: String,
     pub update_interval_hours: u32,
@@ -31,14 +35,47 @@ pub struct BuildReport {
     pub error: Option<String>,
 }
 
-/// 空值与部署脚本残留的占位符（__XXX__）都视为未配置，避免把假地址当成可用配置。
+/// 部署脚本残留的常见占位词，忽略大小写按整值比较。
+const PLACEHOLDERS: [&str; 18] = [
+    "placeholder",
+    "replace_me",
+    "replace-me",
+    "changeme",
+    "change_me",
+    "change-me",
+    "your_api_key",
+    "your-api-key",
+    "your_key",
+    "your-key",
+    "todo",
+    "none",
+    "null",
+    "dummy",
+    "example",
+    "sk-xxx",
+    "sk-xxxx",
+    "sk-placeholder",
+];
+
+/// 忽略大小写判断整值是否命中常见占位词。
+fn is_placeholder(t: &str) -> bool {
+    PLACEHOLDERS.iter().any(|p| t.eq_ignore_ascii_case(p))
+}
+
+/// 空值、部署脚本残留的占位符（`__XXX__`、`<api-key>`、`placeholder` 等）都视为未配置，
+/// 避免把假密钥或假地址当成可用配置回给面板。
 fn clean(v: &str) -> Option<String> {
     let t = v.trim();
     if t.is_empty() || t.starts_with("__") {
-        None
-    } else {
-        Some(t.to_string())
+        return None;
     }
+    if t.starts_with('<') && t.ends_with('>') {
+        return None;
+    }
+    if is_placeholder(t) {
+        return None;
+    }
+    Some(t.to_string())
 }
 
 pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
@@ -100,10 +137,18 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
         Some(v) => clean(v),
         None => cfg.llm.vision_model.as_deref().and_then(clean),
     };
-    let api_key = ov
-        .get(rt::LLM_API_KEY)
-        .and_then(|v| clean(v))
-        .or_else(|| cfg.read_api_key().ok().and_then(|s| clean(&s)));
+    let panel_api_key = ov.get(rt::LLM_API_KEY).and_then(|v| clean(v));
+    let file_api_key = cfg.read_api_key().ok().and_then(|s| clean(&s));
+    // 只有服务端密钥文件里是有效非占位密钥时才算「有文件回退」，供面板决定清除提示。
+    let api_key_file_set = file_api_key.is_some();
+    let api_key_source = if panel_api_key.is_some() {
+        "panel"
+    } else if api_key_file_set {
+        "file"
+    } else {
+        "none"
+    };
+    let api_key = panel_api_key.or(file_api_key);
     let api_key_set = api_key.is_some();
     let categories = ov
         .get(rt::LLM_CATEGORIES)
@@ -151,6 +196,8 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
             llm_text_model,
             llm_vision_model,
             api_key_set,
+            api_key_source,
+            api_key_file_set,
             categories,
             update_mode,
             update_interval_hours,
@@ -158,5 +205,181 @@ pub fn build(cfg: &Config, ov: &BTreeMap<String, String>) -> BuildReport {
             overrides: masked,
         },
         error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flash_hub_core::config::{
+        IngestConfig, LlmConfig, OneBotAccount, OneBotConfig, OwnerConfig, ServerConfig,
+        VisionConfig,
+    };
+    use std::path::PathBuf;
+
+    /// 构造最小可用配置，密钥文件指向调用方给定的路径。
+    fn test_config(api_key_file: PathBuf) -> Config {
+        Config {
+            server: ServerConfig {
+                bind: "127.0.0.1:0".into(),
+                token: "hotcfg-test-token".into(),
+                data_dir: PathBuf::from("data"),
+                media_dir: PathBuf::from("media"),
+            },
+            onebot: OneBotConfig {
+                ws_bind: "127.0.0.1:0".into(),
+                small: OneBotAccount {
+                    ws_path: "/onebot/small".into(),
+                    http: "http://127.0.0.1:1".into(),
+                    access_token: None,
+                    send: None,
+                    role: "interactive".into(),
+                },
+                big: OneBotAccount {
+                    ws_path: "/onebot/big".into(),
+                    http: "http://127.0.0.1:1".into(),
+                    access_token: None,
+                    send: None,
+                    role: "readonly".into(),
+                },
+            },
+            owner: OwnerConfig { qq: "10001".into() },
+            ingest: IngestConfig::default(),
+            filter: FilterConfig::default(),
+            llm: LlmConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key_file,
+                text_model: "demo-model".into(),
+                vision_model: None,
+                timeout_ms: 1000,
+            },
+            vision: VisionConfig::default(),
+            push: PushConfig::default(),
+            qa: QaConfig::default(),
+        }
+    }
+
+    /// 在独立临时目录写入密钥文件（`None` 表示不创建），返回配置与目录。
+    fn config_with_key(content: Option<&str>) -> (Config, PathBuf) {
+        let id = flash_hub_core::devices::generate_device_id();
+        let dir = std::env::temp_dir().join(format!("flashhub-hotcfg-{id}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("llm.key");
+        if let Some(c) = content {
+            std::fs::write(&path, c).expect("write key");
+        }
+        (test_config(path), dir)
+    }
+
+    #[test]
+    fn clean_rejects_placeholders_and_trims_real_values() {
+        for raw in [
+            "",
+            "   ",
+            "__LLM_API_KEY__",
+            "__LLM_BASE_URL__",
+            "<api-key>",
+            "<your-key>",
+            "placeholder",
+            "PLACEHOLDER",
+            "Replace_Me",
+            "replace-me",
+            "changeme",
+            "change_me",
+            "change-me",
+            "your_api_key",
+            "your-api-key",
+            "your_key",
+            "your-key",
+            "TODO",
+            "None",
+            "null",
+            "dummy",
+            "example",
+            "sk-xxx",
+            "sk-xxxx",
+            "sk-placeholder",
+        ] {
+            assert!(clean(raw).is_none(), "{raw:?} 应视为未配置");
+        }
+        assert_eq!(clean("  sk-live-key-123  "), Some("sk-live-key-123".into()));
+        // 占位词只按整值匹配：含占位词的合法密钥不能被误杀
+        assert_eq!(clean("sk-example-live"), Some("sk-example-live".into()));
+        // 尖括号只在首尾成对时才视为模板值
+        assert_eq!(clean("<api-key>tail"), Some("<api-key>tail".into()));
+    }
+
+    /// 服务端文件写的是占位符时，绝不能报「已配置」。
+    #[test]
+    fn placeholder_api_key_file_is_reported_as_unset() {
+        for raw in ["placeholder", "REPLACE_ME", "__LLM_API_KEY__", "<your-key>"] {
+            let (cfg, dir) = config_with_key(Some(raw));
+            let report = build(&cfg, &BTreeMap::new());
+            assert!(report.error.is_none(), "{raw:?} 不应产生初始化报错");
+            assert!(!report.cfg.api_key_set, "{raw:?} 不应计为已配置");
+            assert_eq!(report.cfg.api_key_source, "none", "{raw:?}");
+            assert!(!report.cfg.api_key_file_set, "{raw:?}");
+            assert!(report.cfg.llm.is_none(), "{raw:?} 不应构建模型客户端");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn real_api_key_file_is_reported_as_file_source() {
+        let (cfg, dir) = config_with_key(Some("sk-live-key-abc123\n"));
+        let hot = build(&cfg, &BTreeMap::new()).cfg;
+        assert!(hot.api_key_set);
+        assert_eq!(hot.api_key_source, "file");
+        assert!(hot.api_key_file_set);
+        assert!(hot.llm.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_api_key_file_is_reported_as_unset() {
+        let (cfg, dir) = config_with_key(None);
+        let hot = build(&cfg, &BTreeMap::new()).cfg;
+        assert!(!hot.api_key_set);
+        assert_eq!(hot.api_key_source, "none");
+        assert!(!hot.api_key_file_set);
+        assert!(hot.llm.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 面板覆盖优先；清除覆盖后按服务端文件是否有效分别回退到 file / none。
+    #[test]
+    fn panel_override_reports_panel_and_falls_back_after_clear() {
+        let (cfg, dir) = config_with_key(Some("sk-file-key-777"));
+        let panel = BTreeMap::from([(rt::LLM_API_KEY.to_string(), "sk-panel-key-888".to_string())]);
+
+        let hot = build(&cfg, &panel).cfg;
+        assert_eq!(hot.api_key_source, "panel");
+        assert!(hot.api_key_set);
+        assert!(hot.api_key_file_set);
+        assert!(hot.llm.is_some());
+
+        // 面板写入占位符等同于未配置，仍回退到服务端文件
+        let placeholder_panel =
+            BTreeMap::from([(rt::LLM_API_KEY.to_string(), "<api-key>".to_string())]);
+        let hot = build(&cfg, &placeholder_panel).cfg;
+        assert_eq!(hot.api_key_source, "file");
+        assert!(hot.api_key_set);
+
+        // 清除面板覆盖：有文件兜底则回退到 file
+        let hot = build(&cfg, &BTreeMap::new()).cfg;
+        assert_eq!(hot.api_key_source, "file");
+        assert!(hot.api_key_file_set);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 服务端文件是占位符时，清除面板覆盖后彻底停用
+        let (cfg, dir) = config_with_key(Some("placeholder"));
+        let hot = build(&cfg, &panel).cfg;
+        assert_eq!(hot.api_key_source, "panel");
+        assert!(!hot.api_key_file_set);
+        let hot = build(&cfg, &BTreeMap::new()).cfg;
+        assert_eq!(hot.api_key_source, "none");
+        assert!(!hot.api_key_set);
+        assert!(hot.llm.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

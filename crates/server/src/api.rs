@@ -520,6 +520,8 @@ pub async fn get_settings(State(st): State<AppState>) -> Json<Value> {
         "owner_qq": mask(&hot.owner_qq),
         "editable": hot.overrides,
         "api_key_set": hot.api_key_set,
+        "api_key_source": hot.api_key_source,
+        "api_key_file_set": hot.api_key_file_set,
         "categories": hot.categories,
         "llm": {
             "base_url": hot.llm_base_url,
@@ -807,19 +809,21 @@ mod tests {
         test_app_with(None, IngestConfig::default().max_batch).await
     }
 
-    /// 采集端用例：显式配置 collector_token 与 ingest.max_batch，其余与 `test_app` 一致。
-    async fn test_app_with(collector_token: Option<&str>, max_batch: usize) -> (Router, AppState) {
+    /// 独立临时数据目录，保证各用例的 SQLite 与密钥文件互不串用。
+    fn test_dir() -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("flashhub-api-{}", devices::generate_device_id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let pool = store::open(&dir.join("t.sqlite")).await.expect("open");
-        store::migrate(&pool).await.expect("migrate");
+        dir
+    }
 
-        let cfg = Config {
+    /// 最小可用配置；`api_key_file` 与 `max_batch` 按用例覆写。
+    fn base_config(dir: &std::path::Path, api_key_file: PathBuf, max_batch: usize) -> Config {
+        Config {
             server: ServerConfig {
                 bind: "127.0.0.1:0".into(),
                 token: MASTER_TOKEN.into(),
-                data_dir: dir.clone(),
+                data_dir: dir.to_path_buf(),
                 media_dir: dir.join("media"),
             },
             onebot: OneBotConfig {
@@ -847,7 +851,7 @@ mod tests {
             filter: FilterConfig::default(),
             llm: LlmConfig {
                 base_url: String::new(),
-                api_key_file: PathBuf::from("nonexistent"),
+                api_key_file,
                 text_model: String::new(),
                 vision_model: None,
                 timeout_ms: 1000,
@@ -855,7 +859,32 @@ mod tests {
             vision: VisionConfig::default(),
             push: PushConfig::default(),
             qa: QaConfig::default(),
-        };
+        }
+    }
+
+    /// 采集端用例：显式配置 collector_token 与 ingest.max_batch，其余与 `test_app` 一致。
+    async fn test_app_with(collector_token: Option<&str>, max_batch: usize) -> (Router, AppState) {
+        let dir = test_dir();
+        let cfg = base_config(&dir, PathBuf::from("nonexistent"), max_batch);
+        spawn_app(cfg, collector_token).await
+    }
+
+    /// 服务端密钥文件由内容决定：`None` 表示不创建文件（读取失败即视为未配置）。
+    async fn test_app_with_key_file(key: Option<&str>) -> (Router, AppState) {
+        let dir = test_dir();
+        let key_path = dir.join("llm.key");
+        if let Some(content) = key {
+            std::fs::write(&key_path, content).expect("write key");
+        }
+        let cfg = base_config(&dir, key_path, IngestConfig::default().max_batch);
+        spawn_app(cfg, None).await
+    }
+
+    async fn spawn_app(cfg: Config, collector_token: Option<&str>) -> (Router, AppState) {
+        let pool = store::open(&cfg.server.data_dir.join("t.sqlite"))
+            .await
+            .expect("open");
+        store::migrate(&pool).await.expect("migrate");
 
         let hot = hotcfg::build(&cfg, &BTreeMap::new()).cfg;
         let onebot = OneBotRegistry::new();
@@ -1414,6 +1443,124 @@ mod tests {
             })
         );
     }
+
+    /// `GET /api/settings` 必须透出密钥来源：panel / file / none，并在清除面板密钥后按文件兜底回落。
+    #[tokio::test]
+    async fn settings_exposes_api_key_source_and_file_fallback() {
+        // 既无面板覆盖也无服务端文件：none
+        let (app, _st) = test_app().await;
+        let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["api_key_set"], false);
+        assert_eq!(v["api_key_source"], "none");
+        assert_eq!(v["api_key_file_set"], false);
+
+        // 面板写入真实密钥：panel（且回显仍是脱敏值）
+        let (s, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_api_key": "sk-panel-live-0001" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["api_key_set"], true);
+        assert_eq!(v["api_key_source"], "panel");
+        assert_eq!(v["api_key_file_set"], false);
+        assert_eq!(v["editable"]["llm.api_key"], "***");
+
+        // 无文件兜底时清除面板密钥：彻底停用
+        let (s, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_api_key": "" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["api_key_set"], false);
+        assert_eq!(v["api_key_source"], "none");
+
+        // 服务端文件写的是占位符：等同未配置
+        let (app_ph, _st) = test_app_with_key_file(Some("placeholder")).await;
+        let (s, v) = call_json(
+            &app_ph,
+            Method::GET,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["api_key_set"], false);
+        assert_eq!(v["api_key_source"], "none");
+        assert_eq!(v["api_key_file_set"], false);
+
+        // 服务端文件是真实密钥：file，并作为清除面板密钥后的回退
+        let (app_file, _st) = test_app_with_key_file(Some("sk-file-live-0002\n")).await;
+        let (s, v) = call_json(
+            &app_file,
+            Method::GET,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["api_key_set"], true);
+        assert_eq!(v["api_key_source"], "file");
+        assert_eq!(v["api_key_file_set"], true);
+
+        let (s, _) = call_json(
+            &app_file,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_api_key": "  sk-panel-override  " })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call_json(
+            &app_file,
+            Method::GET,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["api_key_source"], "panel");
+        assert_eq!(v["api_key_file_set"], true);
+
+        let (s, _) = call_json(
+            &app_file,
+            Method::PUT,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            Some(json!({ "llm_api_key": "" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call_json(
+            &app_file,
+            Method::GET,
+            "/api/settings",
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["api_key_set"], true);
+        assert_eq!(v["api_key_source"], "file");
+        assert_eq!(v["api_key_file_set"], true);
+    }
+
     fn collector_body(
         platform: &str,
         scope: &str,

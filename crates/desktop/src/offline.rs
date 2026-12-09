@@ -59,6 +59,8 @@ fn classify_probe_error(is_timeout: bool, is_connect: bool, chain: &str, raw_err
     }
     if chain.contains("handshake eof")
         || chain.contains("unexpected eof")
+        || chain.contains("unexpected-eof")
+        || chain.contains("close_notify")
         || chain.contains("connection reset")
         || chain.contains("10054")
         || chain.contains("broken pipe")
@@ -617,6 +619,14 @@ mod tests {
             assert_eq!(msg, reset_msg, "chain={reset_chain}");
             assert_ne!(msg, cert_msg, "handshake reset misclassified as cert error");
         }
+
+        // rustls 的原话是「peer closed connection without sending TLS close_notify: ...#unexpected-eof」，
+        // 连字符版本与空格版本都必须翻译成本地化提示，而不是落回原始报错。
+        let close_notify_missing = "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/0.23.35/rustls/enum.Error.html#unexpected-eof";
+        let eof_msg =
+            classify_probe_error(false, false, close_notify_missing, close_notify_missing);
+        assert_eq!(eof_msg, reset_msg);
+        assert!(!eof_msg.contains("docs.rs"));
 
         // 仅含宽泛 tls/ssl 字样但无真实证书错误关键字时，不应误判为证书校验失败
         let generic_tls =
