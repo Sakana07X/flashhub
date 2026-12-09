@@ -2,7 +2,7 @@
 
 版本 0.2.8 · **本文以实现（`crates/server/src`）为准**。发现文档与代码不一致时，以代码为准并回来修正本文件。
 
-最后同步：2026-12-12（新增 `POST /api/llm/models` 模型目录接口与 `LLM_MODELS_FAILED` 错误码；发往 OpenCode 的 LLM 请求自动附带匿名 `x-opencode-session`；`POST /api/llm/test` 不再发送 `temperature` 以兼容不支持自定义温度的模型）。
+最后同步：2026-12-12（新增 `POST /api/llm/models` 模型目录接口与 `LLM_MODELS_FAILED` 错误码；发往 OpenCode 的 LLM 请求自动附带匿名 `x-opencode-session`；两个 LLM 测试接口拒绝内嵌 `user:pass@` 的地址，探测请求不再发送 `temperature` 与 `max_tokens` 以兼容不支持这些参数的新版推理模型）。
 
 ---
 
@@ -442,17 +442,19 @@
 
 一键测试 LLM 端点连通性：用一条最小探测请求打 `{base_url}/chat/completions`，把延迟与模型回包预览直接回给面板，不必等真实批次判定失败才发现配置有问题。
 
+鉴权：**须携带有效面板或设备 Bearer 令牌**（`Authorization: Bearer <panel-or-device-token>`），缺失或无效一律返回 `401 UNAUTHORIZED`。
+
 请求（三个字段**全部可选**，允许直接发空对象 `{}`）：
 
     {"base_url": "https://api.example.com/v1", "model": "gpt-4o-mini", "api_key": "sk-..."}
 
 解析顺序：
 
-- `base_url`：入参非空 trim 优先，否则回退当前热配置 `llm.base_url`；必须 `http://` 或 `https://` 且含有效主机名，否则 `VALIDATION`
+- `base_url`：入参非空 trim 优先，否则回退当前热配置 `llm.base_url`；必须 `http://` 或 `https://` 且含有效主机名，**且不得内嵌 `user:pass@` 凭据**（`https://user:secret@example.com/v1` 直接判 `VALIDATION`，避免凭据随地址进入日志与错误响应），否则 `VALIDATION`
 - `model`：入参非空 trim 优先，否则回退热配置 `llm.text_model`；为空返回 `VALIDATION`
 - `api_key`：入参提供且非空时先用与服务端保存一致的占位词清洗，命中占位词（`placeholder` / `<api-key>` / `__LLM_API_KEY__` 等）返回 `VALIDATION`；未提供则回退内存中已生效的密钥；仍无可用密钥返回 `LLM_NOT_CONFIGURED`
 
-探测请求固定为 `{"model": <model>, "max_tokens": 16, "messages": [{"role":"user","content":"ping"}]}`（**刻意不发送 `temperature`**：部分推理模型与新版模型不接受自定义温度，带上会被上游判 400），客户端超时 `15s`，`User-Agent` 如实声明为 `FlashHub/<版本号>`。
+探测请求只保留最小必需字段：`{"model": <model>, "messages": [{"role":"user","content":"Reply with OK."}]}`——**刻意既不发送 `temperature` 也不发送 `max_tokens`**：新版推理模型不接受自定义温度，部分模型还会把 `max_tokens` 判为 `Unsupported parameter`，带上会让连通性测试误报失败。客户端超时 `15s`，`User-Agent` 如实声明为 `FlashHub/<版本号>`。
 
 发往 OpenCode（`opencode.ai` 及其子域）的请求会自动附带官方要求的 `x-opencode-session: flashhub-probe`，其它端点绝不发送该头；会话 ID 只由 SHA-256 摘要生成，请求头里不会出现群号、群名或用户名。
 
@@ -470,9 +472,10 @@
     200 {"ok":false,"error":{"code":"LLM_NOT_CONFIGURED",
          "message":"尚未配置 LLM API Key，请先填写后再测试"}}
 
-    200 {"ok":false,"error":{"code":"VALIDATION","message":"模型地址必须以 http:// 或 https:// 开头并包含有效主机名"}}
+    200 {"ok":false,"error":{"code":"VALIDATION","message":"模型地址不允许内嵌用户名或密码"}}
 
 - **始终 HTTP 200 + `ok` 字段**，与 `POST /api/push/test` 契约一致；上游非 2xx 不会变成 5xx
+- 缺少或无效的 Bearer 令牌不套用这条契约，直接按面板接口统一返回 `401 UNAUTHORIZED`
 - `error.message` 经统一脱敏：抹掉 API Key 与 `Bearer` 令牌、压缩换行、按字符截断 ≤ 300 字符（UTF-8 安全），**响应体绝不包含明文 `api_key`**
 - 该接口只做连通性与鉴权验证，不写库、不改热配置、不影响 `GET /api/status` 的 `llm.last_error`
 
@@ -480,11 +483,13 @@
 
 拉取端点的模型目录，并把能解析到的能力、上下限与推荐模型一并回给面板，用于「获取模型」一键填充。
 
+鉴权：**须携带有效面板或设备 Bearer 令牌**（`Authorization: Bearer <panel-or-device-token>`），缺失或无效一律返回 `401 UNAUTHORIZED`。
+
 请求（两个字段**全部可选**，允许直接发空对象 `{}`）：
 
     {"base_url": "https://api.example.com/v1", "api_key": "sk-..."}
 
-- `base_url`：入参非空 trim 优先，否则回退当前热配置 `llm.base_url`；必须 `http://` 或 `https://` 且含有效主机名，否则 `VALIDATION`
+- `base_url`：入参非空 trim 优先，否则回退当前热配置 `llm.base_url`；必须 `http://` 或 `https://` 且含有效主机名，**且不得内嵌 `user:pass@` 凭据**，否则 `VALIDATION`
 - `api_key`：入参提供且非空时先经与服务端保存一致的占位词清洗（命中 `placeholder` / `<api-key>` / `__LLM_API_KEY__` 等返回 `VALIDATION`）；未提供则回退内存中已生效的密钥；**仍为空也继续请求**，以支持无需鉴权的公开目录与本地 Ollama
 
 请求为 `GET {base_url}/models`，携带 `User-Agent: FlashHub/<版本号>`；仅当拿到非空 `api_key` 时才附带 `Authorization: Bearer`。超时 `15s`。
@@ -514,11 +519,12 @@
 
 失败：
 
-    200 {"ok":false,"error":{"code":"VALIDATION","message":"模型地址必须以 http:// 或 https:// 开头并包含有效主机名"}}
+    200 {"ok":false,"error":{"code":"VALIDATION","message":"模型地址不允许内嵌用户名或密码"}}
 
     200 {"ok":false,"error":{"code":"LLM_MODELS_FAILED","message":"模型目录返回 500 Internal Server Error: {...}"}}
 
 - 同样**始终 HTTP 200 + `ok` 字段**，`error.message` 统一脱敏（抹 API Key 与 `Bearer` 令牌、压缩换行、按字符截断 ≤ 300 字符），响应体绝不包含明文 `api_key`
+- 缺少或无效的 Bearer 令牌不套用这条契约，直接按面板接口统一返回 `401 UNAUTHORIZED`
 - OpenCode Go 的 `/zen/go`、`/inference/go` 前缀不保证挂 `/models`：首请求 404 时自动回退请求 `https://opencode.ai/inference/go/v1/models`，`source_url` 回吐实际命中的地址
 
 ### PATCH /api/important/{id}
@@ -698,6 +704,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-12 | 加固 `POST /api/llm/test` 与 `POST /api/llm/models`：`base_url` 一律拒绝内嵌 `user:pass@` 凭据（返回 `VALIDATION`，响应不回显凭据）；探测请求改为只发 `model` + `messages`，不再携带 `temperature` 与 `max_tokens`，避免新版推理模型误报 `Unsupported parameter`；两个接口的鉴权口径补全为「缺失或无效 Bearer 返回 `401 UNAUTHORIZED`」 |
 | 2026-12-12 | 新增 `POST /api/llm/models` 模型目录接口及 `LLM_MODELS_FAILED` 错误码（多格式解析、能力推断、排序推荐与 OpenCode Go 目录回退）；发往 OpenCode 的 LLM 请求自动附带匿名 `x-opencode-session`，`LlmClient` 仍如实声明 `User-Agent: FlashHub/<版本>` |
 | 2026-12-11 | `GET /api/status` 的 `llm` 新增 `last_error` / `last_error_at`（判定失败时透出脱敏原因与时间戳，判定成功一次即清空）；新增 `POST /api/llm/test` 连通性测试接口及 `LLM_NOT_CONFIGURED` / `LLM_TEST_FAILED` 错误码；`LlmClient` 如实声明 `User-Agent: FlashHub/<版本>` |
 | 2026-12-08 | 设备令牌引入 `can_collect` 最小权限隔离（默认 `false`）：`GET /api/status` 返回 `auth` 上下文、`POST /api/pair/code` 支持授权 `can_collect` 并防提权、新增 `PATCH /api/devices/{id}`、采集接口与 OneBot WS 对无权限设备 fail-closed 返回 `403 COLLECTOR_FORBIDDEN` |

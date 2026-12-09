@@ -525,17 +525,12 @@ pub struct LlmTestReq {
     pub api_key: Option<String>,
 }
 
-/// 校验模型地址：必须以 `http://` 或 `https://` 开头且带非空主机名。
-fn is_valid_llm_base_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"));
-    let Some(rest) = rest else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !host.is_empty() && !host.contains(char::is_whitespace) && !host.starts_with('@')
+/// 校验模型地址：必须是 `http://` / `https://` 且带非空主机名。
+///
+/// 复用客户端的解析器，确保「面板保存的地址」与「真正发请求的地址」同一套口径，
+/// 并在这里就把内嵌 `user:pass@` 的凭据拦下，避免凭据随地址进入日志或错误响应。
+fn validate_llm_base_url(raw: &str) -> Result<(), String> {
+    flash_hub_core::llm::client::parse_base_url(raw).map(|_| ())
 }
 
 /// 面板「测试连通性」：发一条最小探测请求，成功回预览、失败回脱敏原因。
@@ -552,13 +547,10 @@ pub async fn llm_test(State(st): State<AppState>, Json(p): Json<LlmTestReq>) -> 
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| hot.llm_base_url.trim().to_string());
-    if !is_valid_llm_base_url(&base_url) {
+    if let Err(message) = validate_llm_base_url(&base_url) {
         return Json(json!({
             "ok": false,
-            "error": {
-                "code": "VALIDATION",
-                "message": "模型地址必须以 http:// 或 https:// 开头并包含有效主机名"
-            }
+            "error": { "code": "VALIDATION", "message": message }
         }));
     }
 
@@ -660,13 +652,10 @@ pub async fn llm_models(State(st): State<AppState>, Json(p): Json<LlmModelsReq>)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| hot.llm_base_url.trim().to_string());
-    if !is_valid_llm_base_url(&base_url) {
+    if let Err(message) = validate_llm_base_url(&base_url) {
         return Json(json!({
             "ok": false,
-            "error": {
-                "code": "VALIDATION",
-                "message": "模型地址必须以 http:// 或 https:// 开头并包含有效主机名"
-            }
+            "error": { "code": "VALIDATION", "message": message }
         }));
     }
 
@@ -2044,7 +2033,7 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].path, "/v1/chat/completions");
         assert_eq!(seen[0].body["model"], "saved-model");
-        assert_eq!(seen[0].body["messages"][0]["content"], "ping");
+        assert_eq!(seen[0].body["messages"][0]["content"], "Reply with OK.");
         assert_eq!(
             seen[0].authorization.as_deref(),
             Some("Bearer sk-live-saved-123456")
@@ -2108,7 +2097,9 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].path, "/v1/chat/completions");
         assert_eq!(seen[0].body["model"], "override-model");
-        assert_eq!(seen[0].body["max_tokens"], 16);
+        // 探测体只保留最小必需字段：新版推理模型会拒绝 temperature 与 max_tokens
+        assert!(seen[0].body.get("max_tokens").is_none());
+        assert!(seen[0].body.get("temperature").is_none());
         assert_eq!(
             seen[0].authorization.as_deref(),
             Some("Bearer sk-override-9876543210")
@@ -2261,6 +2252,40 @@ mod tests {
         // 未带面板令牌同样 401，与其它面板接口一致
         let (s, _) = call_json(&app, Method::POST, "/api/llm/models", None, Some(json!({}))).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    /// 内嵌 `user:pass@` 凭据的地址必须被 VALIDATION 拒绝，且响应体绝不回显凭据。
+    #[tokio::test]
+    async fn llm_endpoints_reject_embedded_url_credentials() {
+        let (app, _st) =
+            test_app_with_llm("https://hub.example/v1", Some("sk-live-saved-123456")).await;
+
+        for uri in ["/api/llm/test", "/api/llm/models"] {
+            for bad in [
+                "https://user:secret@example.com/v1",
+                "https://user@example.com/v1",
+                "http://:secret@127.0.0.1:8080/v1",
+            ] {
+                let (s, v) = call_json(
+                    &app,
+                    Method::POST,
+                    uri,
+                    Some(MASTER_TOKEN),
+                    Some(json!({ "base_url": bad })),
+                )
+                .await;
+                assert_eq!(s, StatusCode::OK, "{uri} 必须保持 HTTP 200 契约");
+                assert_eq!(v["ok"], false, "{uri} {bad}");
+                assert_eq!(v["error"]["code"], "VALIDATION", "{uri} {bad}");
+                let message = v["error"]["message"].as_str().expect("应带错误信息");
+                assert!(
+                    message.contains("用户名或密码"),
+                    "{uri} {bad} 应说明拒绝内嵌凭据，实际：{message}"
+                );
+                let body = v.to_string();
+                assert!(!body.contains("secret"), "{uri} 响应体不得回显凭据：{body}");
+            }
+        }
     }
 
     /// 上游报错时仍是 HTTP 200 + ok:false，且错误信息脱敏、绝不回显 api_key。

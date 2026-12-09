@@ -32,6 +32,28 @@ pub fn is_opencode_host(base_url: &str) -> bool {
     host == "opencode.ai" || host.ends_with(".opencode.ai")
 }
 
+/// 解析并校验用户填写的 LLM 端点地址。
+///
+/// 只接受 `http://` / `https://` 且带非空主机；**拒绝内嵌 `user:pass@` 凭据**——
+/// 凭据放在 URL 里既会被上游日志记录，也容易顺着错误信息漏进面板。
+pub fn parse_base_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("模型地址不能为空".to_string());
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("模型地址格式无效: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("模型地址必须以 http:// 或 https:// 开头".to_string());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("模型地址缺少有效主机名".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("模型地址不允许内嵌用户名或密码".to_string());
+    }
+    Ok(url)
+}
+
 /// 把任意字符串收敛成纯 ASCII 片段：仅保留字母数字（转小写），其余折叠为单个 `-`。
 fn ascii_slug(raw: &str, fallback: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -386,14 +408,14 @@ impl LlmClient {
     /// 返回模型回包内容的修剪预览（最多 80 字符）。
     ///
     /// 上游返回非 2xx 时直接透出状态码与截断后的响应体，供面板排障。
-    /// 刻意**不发送 `temperature`**：部分推理模型与新版模型不接受
-    /// 自定义温度，带上会被上游判 400，探测结果就失去意义。
+    /// 刻意**既不发送 `temperature` 也不发送 `max_tokens`**：新版推理模型不接受自定义
+    /// 温度，部分模型还会把 `max_tokens` 判为「Unsupported parameter」。只保留最小必需字段，
+    /// 才能让探测真的只验证「地址 + 密钥 + 模型名」是否可用。
     pub async fn probe(&self) -> anyhow::Result<String> {
         const PROBE_SESSION_ID: &str = "flashhub-probe";
         let body = json!({
             "model": self.model,
-            "max_tokens": 16,
-            "messages": [{ "role": "user", "content": "ping" }],
+            "messages": [{ "role": "user", "content": "Reply with OK." }],
         });
         let scoped = self.with_session(PROBE_SESSION_ID);
         let text = scoped.post_completions(&body).await?;
@@ -575,6 +597,38 @@ mod tests {
         );
     }
 
+    /// 端点地址校验：只放行 http(s) + 有效主机，且拒绝内嵌 `user:pass@` 凭据。
+    #[test]
+    fn parse_base_url_accepts_plain_http_endpoints_and_rejects_credentials() {
+        for ok in [
+            "https://api.example.com/v1",
+            "http://127.0.0.1:11434/v1",
+            "  https://hub.example/v1/  ",
+            "https://opencode.ai/zen/go/v1",
+        ] {
+            assert!(parse_base_url(ok).is_ok(), "{ok} 应通过校验");
+        }
+
+        // 内嵌凭据（用户名 / 密码 / 两者）一律拒绝，绝不把凭据带进后续请求与日志
+        for bad in [
+            "https://user:secret@api.example.com/v1",
+            "https://user@api.example.com/v1",
+            "https://:secret@api.example.com/v1",
+        ] {
+            let err = parse_base_url(bad).expect_err("携带凭据的地址必须被拒绝");
+            assert!(!err.contains("secret"), "错误信息不得回显凭据，实际：{err}");
+        }
+
+        for bad in [
+            "ftp://api.example.com/v1",
+            "api.example.com/v1",
+            "https://",
+            "",
+        ] {
+            assert!(parse_base_url(bad).is_err(), "{bad:?} 应被拒绝");
+        }
+    }
+
     /// 本地回环桩：接受一次连接，记录请求路径、请求体与原始请求头，返回固定状态码与响应体。
     async fn spawn_stub(
         status_line: &'static str,
@@ -654,14 +708,15 @@ mod tests {
         let (path, body, headers) = srv.await.expect("桩服务异常");
         assert_eq!(path, "/chat/completions");
         assert_eq!(body["model"], "probe-model");
-        assert_eq!(body["max_tokens"], 16);
         assert_eq!(body["messages"][0]["role"], "user");
-        assert_eq!(body["messages"][0]["content"], "ping");
-        // 不发送 temperature：部分推理模型与新版模型不接受自定义温度
-        assert!(
-            body.get("temperature").is_none(),
-            "探测请求不应携带 temperature，实际：{body}"
-        );
+        assert_eq!(body["messages"][0]["content"], "Reply with OK.");
+        // 探测只保留最小必需字段：temperature 与 max_tokens 都会让部分新版模型直接拒答
+        for unsupported in ["temperature", "max_tokens"] {
+            assert!(
+                body.get(unsupported).is_none(),
+                "探测请求不应携带 {unsupported}，实际：{body}"
+            );
+        }
         let lowered = headers.to_ascii_lowercase();
         assert!(
             lowered.contains("user-agent: flashhub/"),
