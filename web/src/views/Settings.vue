@@ -374,6 +374,7 @@ const modelsMeta = ref<Pick<
   LlmModelsResp,
   'source_url' | 'provider' | 'opencode_compat' | 'total' | 'recommended'
 > | null>(null)
+const modelsFetchedForBaseUrl = ref('')
 const modelsPanelOpen = ref(false)
 const modelSearch = ref('')
 const modelCapFilter = ref<ModelCapFilter>('all')
@@ -398,6 +399,26 @@ const isOpencodeCompatUrl = computed(() => {
     return false
   }
 })
+
+const showOpencodeCompatBadge = computed(() => {
+  if (typeof modelsMeta.value?.opencode_compat === 'boolean') {
+    return modelsMeta.value.opencode_compat
+  }
+  return isOpencodeCompatUrl.value
+})
+
+watch(
+  () => form.value.llm_base_url.trim(),
+  (nextUrl) => {
+    if (modelsMeta.value && nextUrl !== modelsFetchedForBaseUrl.value) {
+      fetchedModels.value = []
+      modelsMeta.value = null
+      modelsErr.value = ''
+      modelsPanelOpen.value = false
+      expandedModelIds.value = {}
+    }
+  },
+)
 
 function findFetchedModel(rawId: string): LlmModelInfo | null {
   const target = rawId.trim()
@@ -444,9 +465,10 @@ async function fetchLlmModels() {
   if (loadingModels.value) return
   loadingModels.value = true
   modelsErr.value = ''
+  const reqBaseUrl = form.value.llm_base_url.trim()
   try {
     const res = await api.listLlmModels({
-      base_url: form.value.llm_base_url.trim() || undefined,
+      base_url: reqBaseUrl || undefined,
       api_key: form.value.llm_api_key.trim() || undefined,
     })
     fetchedModels.value = Array.isArray(res.models) ? res.models : []
@@ -457,6 +479,7 @@ async function fetchLlmModels() {
       total: res.total,
       recommended: res.recommended || {},
     }
+    modelsFetchedForBaseUrl.value = reqBaseUrl
     modelsPanelOpen.value = true
   } catch (e: any) {
     modelsErr.value = e?.message || '获取模型列表失败'
@@ -998,7 +1021,7 @@ onUnmounted(() => {
                 <span v-if="info?.llm?.enabled" class="badge badge-ok">已启用</span>
                 <span v-else class="badge badge-warn">未启用</span>
                 <span
-                  v-if="isOpencodeCompatUrl"
+                  v-if="showOpencodeCompatBadge"
                   class="badge badge-ok"
                   title="已自动识别 OpenCode Go 兼容端点，无需手工配置额外请求头即可直接连通"
                 >
@@ -1042,6 +1065,7 @@ onUnmounted(() => {
               </label>
               <div
                 v-if="selectedTextModelInfo"
+                role="group"
                 class="flex flex-wrap items-center gap-1.5 text-[11px]"
                 aria-label="当前文本模型能力"
               >
@@ -1079,6 +1103,7 @@ onUnmounted(() => {
               </label>
               <div
                 v-if="selectedVisionModelInfo"
+                role="group"
                 class="flex flex-wrap items-center gap-1.5 text-[11px]"
                 aria-label="当前视觉模型能力"
               >

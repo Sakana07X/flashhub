@@ -25,7 +25,6 @@ import {
 import {
   DESKTOP_NOTIFICATION_CONFIG_EVENT,
   customTitlebarEnabled,
-  detectCustomTitlebar,
   getDesktopConfig,
   getUpdateStatus,
   isTauriEnv,
@@ -266,7 +265,6 @@ function stopImportantPoller(resetState = false) {
 
 onMounted(() => {
   if (tauriDesktop) {
-    void detectCustomTitlebar()
     window.addEventListener(DESKTOP_NOTIFICATION_CONFIG_EVENT, onNotificationConfigChanged)
     if (!bare.value && !localOffline && !offlineState.active && getToken()) {
       void syncDesktopSessionWithServer()
