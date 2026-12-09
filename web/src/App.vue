@@ -100,9 +100,12 @@ let unlistenDesktopUpdate: (() => void) | null = null
 
 const UI_VERSION_CHECK_THROTTLE_MS = 15_000
 const UI_VERSION_POLL_INTERVAL_MS = 60_000
+const UI_VERSION_TIMEOUT_MS = 8_000
 let uiVersionTimer: number | null = null
+let uiVersionAbort: AbortController | null = null
 let uiVersionCheckInFlight = false
 let lastUiVersionCheckAt = 0
+let reloadResetTimer: number | null = null
 
 const IMPORTANT_POLL_INTERVAL_MS = 30_000
 let importantPollTimer: number | null = null
@@ -145,6 +148,13 @@ function dismissUiReload() {
 function reloadForNewUi() {
   if (reloadingUi.value) return
   reloadingUi.value = true
+  if (reloadResetTimer !== null) {
+    window.clearTimeout(reloadResetTimer)
+  }
+  reloadResetTimer = window.setTimeout(() => {
+    reloadResetTimer = null
+    if (!disposed) reloadingUi.value = false
+  }, 3000)
   window.location.reload()
 }
 
@@ -154,9 +164,12 @@ async function checkServerUiVersion(force = false) {
   if (!force && now - lastUiVersionCheckAt < UI_VERSION_CHECK_THROTTLE_MS) return
   uiVersionCheckInFlight = true
   lastUiVersionCheckAt = now
+  const controller = new AbortController()
+  uiVersionAbort = controller
+  const timeoutId = window.setTimeout(() => controller.abort(), UI_VERSION_TIMEOUT_MS)
   try {
-    const h = await api.health()
-    if (disposed) return
+    const h = await api.health(controller.signal)
+    if (disposed || controller.signal.aborted) return
     const liveVer = typeof h?.version === 'string' ? h.version.trim() : ''
     if (!liveVer) return
     if (!loadedBundleVersion) {
@@ -182,6 +195,10 @@ async function checkServerUiVersion(force = false) {
   } catch {
     /* 静默忽略瞬时网络波动 */
   } finally {
+    window.clearTimeout(timeoutId)
+    if (uiVersionAbort === controller) {
+      uiVersionAbort = null
+    }
     uiVersionCheckInFlight = false
   }
 }
@@ -401,6 +418,14 @@ onUnmounted(() => {
       window.clearInterval(uiVersionTimer)
       uiVersionTimer = null
     }
+    if (uiVersionAbort) {
+      uiVersionAbort.abort()
+      uiVersionAbort = null
+    }
+  }
+  if (reloadResetTimer !== null) {
+    window.clearTimeout(reloadResetTimer)
+    reloadResetTimer = null
   }
   if (tauriDesktop) {
     window.removeEventListener(DESKTOP_NOTIFICATION_CONFIG_EVENT, onNotificationConfigChanged)
@@ -475,11 +500,11 @@ function logout() {
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        :class="showUiReloadBanner ? 'px-3 pt-3 md:px-5' : ''"
+        class="pointer-events-none fixed inset-x-0 top-[calc(var(--titlebar-h,0px)+12px)] z-40 px-4"
       >
         <section
           v-if="showUiReloadBanner"
-          class="glass update-banner mx-auto flex max-w-xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+          class="pointer-events-auto glass update-banner mx-auto flex max-w-xl flex-wrap items-center justify-between gap-3 px-4 py-3"
         >
           <div class="flex min-w-0 flex-1 items-center gap-2.5">
             <RefreshCw class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />

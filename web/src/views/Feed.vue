@@ -68,6 +68,7 @@ const backfillPanelOpen = ref(false)
 const backfillHours = ref(72)
 const backfilling = ref(false)
 const backfillFeedback = ref<BackfillFeedback | null>(null)
+let loadSeq = 0
 
 const handledTabs: { value: HandledFilter; label: string }[] = [
   { value: '0', label: '待处理' },
@@ -196,19 +197,23 @@ async function applyOfflineFallback() {
 }
 
 async function load(reset = true) {
+  if (!reset && (loadingMore.value || !cursor.value)) return
+  const seq = ++loadSeq
   if (reset) {
     loading.value = true
+    loadingMore.value = false
     cursor.value = null
   } else {
-    if (loadingMore.value || !cursor.value) return
     loadingMore.value = true
   }
   err.value = ''
 
   if (offlineState.active) {
     await applyOfflineFallback()
-    loading.value = false
-    loadingMore.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+      loadingMore.value = false
+    }
     return
   }
 
@@ -222,6 +227,7 @@ async function load(reset = true) {
       before: reset ? undefined : cursor.value ?? undefined,
       limit: 30,
     })
+    if (seq !== loadSeq) return
     offlineMode.value = false
     markOnline()
     if (Array.isArray(res.categories) && res.categories.length > 0) {
@@ -237,14 +243,17 @@ async function load(reset = true) {
       runWarmOfflineSync(() => Promise.allSettled([api.important(200), api.pushes(200)]))
     }
   } catch (e: any) {
+    if (seq !== loadSeq) return
     if (isNetworkError(e)) {
       await applyOfflineFallback()
     } else {
       err.value = e?.message || '加载重要信息流失败'
     }
   } finally {
-    loading.value = false
-    loadingMore.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+      loadingMore.value = false
+    }
   }
 }
 
@@ -440,6 +449,7 @@ onMounted(async () => {
           v-if="!offlineMode"
           class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
           type="button"
+          aria-controls="feed-backfill-panel"
           :aria-expanded="backfillPanelOpen"
           :disabled="backfilling"
           @click="backfillPanelOpen = !backfillPanelOpen"
@@ -471,6 +481,7 @@ onMounted(async () => {
     <!-- 扫描补判轻量选项栏 -->
     <section
       v-if="!offlineMode && backfillPanelOpen"
+      id="feed-backfill-panel"
       class="glass flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
       aria-label="历史消息回溯扫描选项"
     >

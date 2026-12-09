@@ -182,7 +182,8 @@ function llmErrorHint(errMsg: string): string {
     raw.includes('unauthorized') ||
     raw.includes('invalid credential') ||
     raw.includes('authentication_error') ||
-    raw.includes('invalid_api_key')
+    raw.includes('invalid_api_key') ||
+    raw.includes('incorrect api key')
   ) {
     return '提示：API Key 无效、已吊销或已轮换，请核对后重新填入有效密钥并保存。'
   }
@@ -207,7 +208,10 @@ function llmErrorHint(errMsg: string): string {
     raw.includes('403') ||
     raw.includes('forbidden') ||
     raw.includes('unsupported') ||
-    raw.includes('session')
+    raw.includes('missingsessionid') ||
+    raw.includes('x-opencode-session') ||
+    raw.includes('session_id') ||
+    raw.includes('session id')
   ) {
     return '提示：请求头、会话标识或参数被上游拒绝，请确认端点兼容性或更换通用 OpenAI 兼容接口地址。'
   }
