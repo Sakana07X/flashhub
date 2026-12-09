@@ -368,6 +368,7 @@ const llmTestResult = ref<
 type ModelCapFilter = 'all' | 'vision' | 'tools' | 'reasoning'
 
 const loadingModels = ref(false)
+let modelsReqSeq = 0
 const modelsErr = ref('')
 const fetchedModels = ref<LlmModelInfo[]>([])
 const modelsMeta = ref<Pick<
@@ -410,12 +411,18 @@ const showOpencodeCompatBadge = computed(() => {
 watch(
   () => form.value.llm_base_url.trim(),
   (nextUrl) => {
+    if (loadingModels.value) {
+      modelsReqSeq += 1
+      loadingModels.value = false
+    }
     if (modelsMeta.value && nextUrl !== modelsFetchedForBaseUrl.value) {
       fetchedModels.value = []
       modelsMeta.value = null
       modelsErr.value = ''
       modelsPanelOpen.value = false
       expandedModelIds.value = {}
+    } else if (modelsErr.value) {
+      modelsErr.value = ''
     }
   },
 )
@@ -463,6 +470,7 @@ function formatTokenCount(n?: number | null): string {
 
 async function fetchLlmModels() {
   if (loadingModels.value) return
+  const seq = ++modelsReqSeq
   loadingModels.value = true
   modelsErr.value = ''
   const reqBaseUrl = form.value.llm_base_url.trim()
@@ -471,6 +479,7 @@ async function fetchLlmModels() {
       base_url: reqBaseUrl || undefined,
       api_key: form.value.llm_api_key.trim() || undefined,
     })
+    if (seq !== modelsReqSeq || form.value.llm_base_url.trim() !== reqBaseUrl) return
     fetchedModels.value = Array.isArray(res.models) ? res.models : []
     modelsMeta.value = {
       source_url: res.source_url,
@@ -482,9 +491,12 @@ async function fetchLlmModels() {
     modelsFetchedForBaseUrl.value = reqBaseUrl
     modelsPanelOpen.value = true
   } catch (e: any) {
+    if (seq !== modelsReqSeq || form.value.llm_base_url.trim() !== reqBaseUrl) return
     modelsErr.value = e?.message || '获取模型列表失败'
   } finally {
-    loadingModels.value = false
+    if (seq === modelsReqSeq) {
+      loadingModels.value = false
+    }
   }
 }
 
