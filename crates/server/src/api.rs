@@ -1480,7 +1480,7 @@ mod tests {
         assert_eq!(v["api_key_file_set"], false);
 
         // 面板写入真实密钥：panel（且回显仍是脱敏值）
-        let (s, _) = call_json(
+        let (s, put) = call_json(
             &app,
             Method::PUT,
             "/api/settings",
@@ -1489,6 +1489,10 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
+        assert_eq!(put["ok"], true);
+        assert_eq!(put["api_key_source"], "panel");
+        assert_eq!(put["api_key_file_set"], false);
+        assert_eq!(put["owner_qq_source"], "file");
         let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["api_key_set"], true);
@@ -1497,7 +1501,7 @@ mod tests {
         assert_eq!(v["editable"]["llm.api_key"], "***");
 
         // 无文件兜底时清除面板密钥：彻底停用
-        let (s, _) = call_json(
+        let (s, put) = call_json(
             &app,
             Method::PUT,
             "/api/settings",
@@ -1506,6 +1510,8 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
+        assert_eq!(put["api_key_source"], "none");
+        assert_eq!(put["api_key_file_set"], false);
         let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["api_key_set"], false);
@@ -1541,7 +1547,7 @@ mod tests {
         assert_eq!(v["api_key_source"], "file");
         assert_eq!(v["api_key_file_set"], true);
 
-        let (s, _) = call_json(
+        let (s, put) = call_json(
             &app_file,
             Method::PUT,
             "/api/settings",
@@ -1550,6 +1556,8 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
+        assert_eq!(put["api_key_source"], "panel");
+        assert_eq!(put["api_key_file_set"], true);
         let (s, v) = call_json(
             &app_file,
             Method::GET,
@@ -1562,7 +1570,7 @@ mod tests {
         assert_eq!(v["api_key_source"], "panel");
         assert_eq!(v["api_key_file_set"], true);
 
-        let (s, _) = call_json(
+        let (s, put) = call_json(
             &app_file,
             Method::PUT,
             "/api/settings",
@@ -1571,6 +1579,8 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
+        assert_eq!(put["api_key_source"], "file");
+        assert_eq!(put["api_key_file_set"], true);
         let (s, v) = call_json(
             &app_file,
             Method::GET,
@@ -1599,7 +1609,7 @@ mod tests {
         assert_eq!(h["owner_configured"], true);
 
         // 面板覆盖有效 QQ：来源 panel，脱敏值随之变化
-        let (s, _) = call_json(
+        let (s, put) = call_json(
             &app,
             Method::PUT,
             "/api/settings",
@@ -1608,6 +1618,7 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
+        assert_eq!(put["owner_qq_source"], "panel");
         let (s, v) = call_json(&app, Method::GET, "/api/settings", Some(MASTER_TOKEN), None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["owner_qq_source"], "panel");
@@ -1648,7 +1659,7 @@ mod tests {
             assert_eq!(h["owner_configured"], false, "{blank:?}");
 
             // 面板补填有效 QQ 后热更新：来源 panel 且 health 立即为 true
-            let (s, _) = call_json(
+            let (s, put) = call_json(
                 &app_blank,
                 Method::PUT,
                 "/api/settings",
@@ -1657,6 +1668,9 @@ mod tests {
             )
             .await;
             assert_eq!(s, StatusCode::OK);
+            assert_eq!(put["owner_qq_source"], "panel", "{blank:?}");
+            assert_eq!(put["api_key_source"], "none", "{blank:?}");
+            assert_eq!(put["api_key_file_set"], false, "{blank:?}");
             let (s, h) = call_json(&app_blank, Method::GET, "/api/health", None, None).await;
             assert_eq!(s, StatusCode::OK);
             assert_eq!(h["owner_configured"], true, "{blank:?}");

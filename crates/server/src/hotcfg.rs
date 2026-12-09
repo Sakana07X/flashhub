@@ -315,6 +315,13 @@ mod tests {
         assert_eq!(clean("  sk-live-key-123  "), Some("sk-live-key-123".into()));
         // 占位词只按整值匹配：含占位词的合法密钥不能被误杀
         assert_eq!(clean("sk-example-live"), Some("sk-example-live".into()));
+        assert_eq!(clean("sk-none-123"), Some("sk-none-123".into()));
+        assert_eq!(
+            clean("sk-placeholder-real"),
+            Some("sk-placeholder-real".into())
+        );
+        // 典型管理员 QQ 也不能被占位词表误伤
+        assert_eq!(clean("10001"), Some("10001".into()));
         // 尖括号只在首尾成对时才视为模板值
         assert_eq!(clean("<api-key>tail"), Some("<api-key>tail".into()));
     }

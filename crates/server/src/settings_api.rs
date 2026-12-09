@@ -196,11 +196,16 @@ pub async fn put_settings(State(st): State<AppState>, Json(p): Json<SettingsPatc
     st.set_hot(hot).await;
     st.push.lock().await.set_runtime(push_cfg, owner);
 
+    // 从已生效的热配置快照回读来源三态，PUT 与 GET 的契约保持完全一致。
+    let snap = st.snapshot().await;
     Ok(Json(json!({
         "ok": true,
         "saved": kv.keys().cloned().collect::<Vec<_>>(),
         "warning": warning,
-        "editable": st.snapshot().await.overrides,
+        "editable": snap.overrides,
+        "api_key_source": snap.api_key_source,
+        "api_key_file_set": snap.api_key_file_set,
+        "owner_qq_source": snap.owner_qq_source,
     })))
 }
 

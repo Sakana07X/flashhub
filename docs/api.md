@@ -400,11 +400,13 @@
 响应：
 
     200 {"ok":true,"saved":["push.max_per_minute","filter.min_length"],
-         "warning":null,"editable":{"filter.min_length":"6"}}
+         "warning":null,"editable":{"filter.min_length":"6"},
+         "api_key_source":"panel","api_key_file_set":false,"owner_qq_source":"panel"}
 
 - 空字符串表示**删除覆盖项、回落到 config.toml**
 - 写库后立即重建热配置并热替换推送服务，**不需要重启进程**
 - `warning` 非空表示配置已存但构造 LLM 客户端失败（例如 key 无效），此时 `llm.enabled` 仍为 false
+- 响应同时回吐 `api_key_source` / `api_key_file_set` / `owner_qq_source` 三个来源字段（取值与 `GET /api/settings` 完全一致），面板保存后可直接刷新「已配置 / 回退服务端文件 / 未配置」状态，无需再发一次 GET
 
 ### POST /api/push/test
 

@@ -244,7 +244,6 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onebot::ws_sink::OneBotRegistry;
 
     /// 建一个跑过迁移的独立库，用于验证 tick 的库内副作用。
     async fn fresh_pool() -> SqlitePool {
@@ -258,19 +257,92 @@ mod tests {
         pool
     }
 
-    /// 管理员 QQ 留空时 tick 必须整体跳过：不发信、不计失败、不动 retry。
+    /// 极简 OneBot HTTP 桩：`/send_private_msg` 读完请求体后一律回成功响应。
+    async fn spawn_mock_onebot() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        break 0;
+                    };
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                // 读完请求体再回包，避免带着未读数据关闭连接触发 RST。
+                let content_len = String::from_utf8_lossy(&buf[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let payload = r#"{"status":"ok","retcode":0,"data":{"message_id":42}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn push_row(pool: &SqlitePool, id: i64) -> (String, i64) {
+        sqlx::query_as("SELECT status, retry FROM pushes WHERE id = ?1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("row")
+    }
+
+    async fn outbound_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM outbound")
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    /// 管理员 QQ 留空时 tick 必须整体跳过；补填后立即恢复消费既有 pending 推送。
     #[tokio::test]
     async fn tick_skips_when_owner_qq_is_empty() {
         let pool = fresh_pool().await;
-        // 空注册表且无 HTTP 兜底：一旦真的尝试发送必然失败，用来证明提前返回。
+        let (base, stub) = spawn_mock_onebot().await;
+        // 发送通道本身可用（桩返回成功），因此「跳过」只可能来自 owner_qq 判定。
+        let http = crate::onebot::api::OneBotHttp::new(&base, None).expect("onebot http");
         let mut svc = PushService::new(
             pool.clone(),
             PushConfig::default(),
             String::new(),
-            Sender::Registry {
-                registry: OneBotRegistry::new(),
-                fallback_http: None,
-            },
+            Sender::Http(http),
         );
         let id = svc
             .enqueue(&PushPayload {
@@ -283,26 +355,22 @@ mod tests {
             .await
             .expect("enqueue");
 
+        // 阶段一：未配置管理员 QQ，整轮跳过且不改库
         let report = svc.tick().await.expect("tick");
         assert_eq!(report.sent, 0);
         assert_eq!(report.failed, 0);
         assert_eq!(report.merged_groups, 0);
+        assert_eq!(push_row(&pool, id).await, ("pending".to_string(), 0));
+        assert_eq!(outbound_count(&pool).await, 0, "不应留下出站记录");
 
-        let (status, retry): (String, i64) =
-            sqlx::query_as("SELECT status, retry FROM pushes WHERE id = ?1")
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-                .expect("row");
-        assert_eq!(status, "pending");
-        assert_eq!(retry, 0);
-
-        // 也不能留下 private: 的失败出站记录
-        let outbound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-        assert_eq!(outbound, 0);
+        // 阶段二：面板填入管理员 QQ 后热更新，既有 pending 推送被正常消费
+        svc.set_runtime(PushConfig::default(), "10001".to_string());
+        let report = svc.tick().await.expect("tick");
+        assert_eq!(report.sent, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(push_row(&pool, id).await, ("sent".to_string(), 0));
+        assert_eq!(outbound_count(&pool).await, 1);
+        stub.abort();
     }
 
     #[test]
