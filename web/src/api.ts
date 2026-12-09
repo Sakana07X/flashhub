@@ -240,6 +240,7 @@ export type ApiKeySource = 'panel' | 'file' | 'none'
 export interface SettingsResp {
   ok?: boolean
   owner_qq?: string
+  owner_qq_source?: 'panel' | 'file' | 'none'
   api_key_set?: boolean
   api_key_source?: ApiKeySource
   api_key_file_set?: boolean
@@ -538,6 +539,7 @@ export const api = {
       saved: string[]
       warning?: string | null
       editable: Record<string, string>
+      owner_qq_source?: 'panel' | 'file' | 'none'
       api_key_set?: boolean
       api_key_source?: ApiKeySource
       api_key_file_set?: boolean
