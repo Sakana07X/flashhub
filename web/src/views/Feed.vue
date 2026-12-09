@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
+  AlertTriangle,
   BellRing,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -11,6 +14,7 @@ import {
   RotateCcw,
   Search as SearchIcon,
   Sparkles,
+  X,
 } from 'lucide-vue-next'
 import {
   api,
@@ -31,6 +35,9 @@ import {
 const DEFAULT_CATEGORIES = ['通知', '作业', '考试', '活动', '其他']
 
 type HandledFilter = '0' | 'all' | '1'
+type BackfillFeedback =
+  | { kind: 'ok' | 'info' | 'warn'; text: string; detail?: string }
+  | { kind: 'error'; text: string; code?: string }
 
 const items = ref<ImportantRow[]>([])
 const offlineAll = ref<ImportantRow[]>([])
@@ -51,6 +58,16 @@ const offlineMode = ref(false)
 const err = ref('')
 const togglingIds = ref<Record<number, boolean>>({})
 const expandedIds = ref<Record<number, boolean>>({})
+
+const backfillRanges: { hours: number; label: string }[] = [
+  { hours: 24, label: '近 24 小时' },
+  { hours: 72, label: '近 72 小时' },
+  { hours: 168, label: '近 7 天' },
+]
+const backfillPanelOpen = ref(false)
+const backfillHours = ref(72)
+const backfilling = ref(false)
+const backfillFeedback = ref<BackfillFeedback | null>(null)
 
 const handledTabs: { value: HandledFilter; label: string }[] = [
   { value: '0', label: '待处理' },
@@ -265,6 +282,66 @@ function onFilterChange() {
   }
 }
 
+async function runBackfill(overrideHours?: number) {
+  if (backfilling.value || offlineMode.value || offlineState.active) return
+  const hours = overrideHours ?? backfillHours.value
+  backfilling.value = true
+  backfillFeedback.value = null
+  try {
+    const res = await api.backfillImportant({ hours, limit: 100 })
+    if (res.failed_batches > 0) {
+      const parts = [
+        `检查 ${res.scanned} 条未判定消息`,
+        `成功判定 ${res.judged_batches} 批`,
+        `失败 ${res.failed_batches} 批`,
+      ]
+      if (res.important_created > 0) {
+        parts.push(`新增 ${res.important_created} 条重要消息`)
+      }
+      const suffix = res.truncated ? '（仍有更早批次，可再次扫描）' : ''
+      backfillFeedback.value = {
+        kind: 'warn',
+        text: `扫描完成（部分批次失败）：${parts.join('，')}${suffix}`,
+        detail: res.last_error || undefined,
+      }
+      if (res.important_created > 0) {
+        await load(true)
+      }
+    } else if (res.important_created > 0) {
+      const suffix = res.truncated ? '（仍有更早批次，可再次扫描）' : ''
+      backfillFeedback.value = {
+        kind: 'ok',
+        text: `扫描完成：检查 ${res.scanned} 条未判定消息，新增 ${res.important_created} 条重要消息${suffix}`,
+      }
+      backfillPanelOpen.value = false
+      await load(true)
+    } else if (res.scanned === 0) {
+      backfillFeedback.value = {
+        kind: 'info',
+        text: `近 ${res.hours} 小时内暂无未判定的已启用群消息`,
+      }
+    } else {
+      const suffix = res.truncated ? '（仍有更早批次，可再次扫描）' : ''
+      backfillFeedback.value = {
+        kind: 'info',
+        text: `已扫描近 ${res.hours} 小时共 ${res.scanned} 条消息（初筛过滤 ${res.filtered_out} 条，LLM 判定 ${res.judged_batches} 批），暂未发现新的重要消息${suffix}`,
+      }
+    }
+  } catch (e: any) {
+    if (isNetworkError(e)) {
+      await applyOfflineFallback()
+    } else {
+      backfillFeedback.value = {
+        kind: 'error',
+        text: e?.message || '扫描补判失败',
+        code: typeof e?.code === 'string' ? e.code : undefined,
+      }
+    }
+  } finally {
+    backfilling.value = false
+  }
+}
+
 async function toggleHandled(row: ImportantRow) {
   if (offlineMode.value || offlineState.active || togglingIds.value[row.id]) return
   const prevHandled = isHandled(row)
@@ -343,7 +420,7 @@ onMounted(async () => {
 
 <template>
   <div class="mx-auto max-w-3xl space-y-3 stagger">
-    <header class="flex items-end justify-between gap-3">
+    <header class="flex flex-wrap items-end justify-between gap-3">
       <div class="min-w-0">
         <h1 class="text-xl font-semibold tracking-tight">分类信息流</h1>
         <p class="text-[12px] muted">
@@ -358,20 +435,82 @@ onMounted(async () => {
           </template>
         </p>
       </div>
-      <button
-        class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
-        type="button"
-        :disabled="loading"
-        @click="load(true)"
-      >
-        <RefreshCw
-          class="h-4 w-4 shrink-0"
-          :class="{ 'animate-spin': loading }"
-          aria-hidden="true"
-        />
-        <span>刷新</span>
-      </button>
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <button
+          v-if="!offlineMode"
+          class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
+          type="button"
+          :aria-expanded="backfillPanelOpen"
+          :disabled="backfilling"
+          @click="backfillPanelOpen = !backfillPanelOpen"
+        >
+          <RefreshCw
+            v-if="backfilling"
+            class="h-4 w-4 shrink-0 animate-spin"
+            aria-hidden="true"
+          />
+          <Sparkles v-else class="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{{ backfilling ? '扫描中…' : '扫描补判' }}</span>
+        </button>
+        <button
+          class="btn min-h-[44px] sm:min-h-[38px] shrink-0"
+          type="button"
+          :disabled="loading"
+          @click="load(true)"
+        >
+          <RefreshCw
+            class="h-4 w-4 shrink-0"
+            :class="{ 'animate-spin': loading }"
+            aria-hidden="true"
+          />
+          <span>刷新</span>
+        </button>
+      </div>
     </header>
+
+    <!-- 扫描补判轻量选项栏 -->
+    <section
+      v-if="!offlineMode && backfillPanelOpen"
+      class="glass flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
+      aria-label="历史消息回溯扫描选项"
+    >
+      <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <span class="text-[12px] font-medium muted">扫描范围</span>
+        <div
+          class="seg-control w-full sm:w-auto sm:min-w-[260px]"
+          role="group"
+          aria-label="选择扫描时间范围"
+        >
+          <button
+            v-for="r in backfillRanges"
+            :key="r.hours"
+            type="button"
+            class="seg-btn"
+            :aria-pressed="backfillHours === r.hours"
+            :disabled="backfilling"
+            @click="backfillHours = r.hours"
+          >
+            {{ r.label }}
+          </button>
+        </div>
+      </div>
+      <div class="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          class="btn btn-primary min-h-[40px] sm:min-h-[36px] shrink-0 px-3.5"
+          :disabled="backfilling"
+          @click="runBackfill()"
+        >
+          <RefreshCw
+            v-if="backfilling"
+            class="h-3.5 w-3.5 shrink-0 animate-spin"
+            aria-hidden="true"
+          />
+          <Sparkles v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{{ backfilling ? '正在扫描判定…' : '开始扫描' }}</span>
+        </button>
+      </div>
+    </section>
 
     <!-- 顶部横向可滚动分类筛选条 -->
     <div
@@ -479,6 +618,82 @@ onMounted(async () => {
       </form>
     </div>
 
+    <div
+      v-if="backfillFeedback"
+      :role="backfillFeedback.kind === 'error' || backfillFeedback.kind === 'warn' ? 'alert' : 'status'"
+      :aria-live="backfillFeedback.kind === 'error' || backfillFeedback.kind === 'warn' ? 'assertive' : 'polite'"
+      class="glass flex flex-wrap items-start justify-between gap-2.5 px-4 py-3 text-[13px]"
+      :style="
+        backfillFeedback.kind === 'ok'
+          ? 'border-color: var(--ok-line); background: var(--ok-bg)'
+          : backfillFeedback.kind === 'warn'
+            ? 'border-color: var(--warn-line); background: var(--warn-bg)'
+            : backfillFeedback.kind === 'error'
+              ? 'border-color: var(--danger-line); background: var(--danger-bg)'
+              : ''
+      "
+    >
+      <div class="flex min-w-0 flex-1 items-start gap-2">
+        <CheckCircle2
+          v-if="backfillFeedback.kind === 'ok'"
+          class="mt-0.5 h-4 w-4 shrink-0"
+          style="color: var(--ok)"
+          aria-hidden="true"
+        />
+        <AlertTriangle
+          v-else-if="backfillFeedback.kind === 'warn' || backfillFeedback.kind === 'error'"
+          class="mt-0.5 h-4 w-4 shrink-0"
+          :style="{ color: backfillFeedback.kind === 'error' ? 'var(--danger)' : 'var(--warn)' }"
+          aria-hidden="true"
+        />
+        <Sparkles
+          v-else
+          class="mt-0.5 h-4 w-4 shrink-0"
+          style="color: var(--accent)"
+          aria-hidden="true"
+        />
+        <div class="min-w-0 flex-1 space-y-1">
+          <p
+            class="leading-5 font-medium break-words"
+            :style="
+              backfillFeedback.kind === 'ok'
+                ? 'color: var(--ok)'
+                : backfillFeedback.kind === 'warn'
+                  ? 'color: var(--warn)'
+                  : backfillFeedback.kind === 'error'
+                    ? 'color: var(--danger)'
+                    : ''
+            "
+          >
+            {{ backfillFeedback.text }}
+          </p>
+          <p
+            v-if="'detail' in backfillFeedback && backfillFeedback.detail"
+            class="break-all font-mono text-[11.5px] leading-5 muted"
+          >
+            {{ backfillFeedback.detail }}
+          </p>
+        </div>
+      </div>
+      <div class="flex shrink-0 items-center gap-2">
+        <RouterLink
+          v-if="backfillFeedback.kind === 'error' && backfillFeedback.code === 'LLM_NOT_CONFIGURED'"
+          to="/admin/settings?tab=model"
+          class="btn btn-primary min-h-[36px] shrink-0 px-3 text-[12px]"
+        >
+          前往配置模型
+        </RouterLink>
+        <button
+          type="button"
+          class="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg hover:bg-[var(--glass-bg-hover)]"
+          aria-label="关闭提示"
+          @click="backfillFeedback = null"
+        >
+          <X class="h-4 w-4 muted" aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+
     <p v-if="err" role="alert" class="glass px-4 py-3 text-[13px]" style="color: var(--danger)">
       {{ err }}
     </p>
@@ -509,6 +724,21 @@ onMounted(async () => {
             : '被智能判定为重要的群消息会自动归类到这里，并提取建议动作与截止时间。'
         }}
       </p>
+      <button
+        v-if="!offlineMode"
+        type="button"
+        class="btn btn-primary mt-4 min-h-[44px] px-4"
+        :disabled="backfilling"
+        @click="runBackfill(72)"
+      >
+        <RefreshCw
+          v-if="backfilling"
+          class="h-4 w-4 shrink-0 animate-spin"
+          aria-hidden="true"
+        />
+        <Sparkles v-else class="h-4 w-4 shrink-0" aria-hidden="true" />
+        <span>{{ backfilling ? '正在扫描判定…' : '扫描最近 72 小时消息' }}</span>
+      </button>
     </div>
 
     <div v-else class="space-y-3">

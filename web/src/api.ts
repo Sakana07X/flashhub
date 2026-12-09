@@ -3,6 +3,7 @@ import { markOnline, saveImportantCache, savePushesCache } from './offline'
 
 const TOKEN_KEY = 'flashhub.token'
 export const UNAUTHORIZED_EVENT = 'flashhub:unauthorized'
+export const SERVER_VERSION_EVENT = 'flashhub:server-version'
 
 let sessionCollectorAllowed: boolean | null = null
 let lastSyncedDesktopToken: string | null | undefined = undefined
@@ -243,6 +244,20 @@ export interface BotPolicyConfig {
 }
 
 export type ApiKeySource = 'panel' | 'file' | 'none'
+export type FilterMode = 'smart' | 'strict'
+
+export interface BackfillImportantResp {
+  ok: boolean
+  hours: number
+  scanned: number
+  filtered_out: number
+  batches: number
+  judged_batches: number
+  failed_batches: number
+  important_created: number
+  truncated: boolean
+  last_error?: string | null
+}
 
 export interface SettingsResp {
   ok?: boolean
@@ -263,6 +278,7 @@ export interface SettingsResp {
     important_threshold?: number
   }
   filter?: {
+    mode?: FilterMode
     min_length?: number
     keywords?: string[]
   }
@@ -283,6 +299,7 @@ export interface SettingsPatch {
   push_max_per_minute?: number
   push_quiet_hours?: string[]
   push_important_threshold?: number
+  filter_mode?: FilterMode
   filter_min_length?: number
   filter_keywords?: string[]
   bot_enabled?: boolean
@@ -558,6 +575,11 @@ export const api = {
         body: JSON.stringify({ handled }),
       },
     ),
+  backfillImportant: (body?: { hours?: number; limit?: number }) =>
+    req<BackfillImportantResp>('/api/important/backfill', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
   pushes: (limit = 50) =>
     req<{ items: PushRow[] }>(`/api/pushes?limit=${limit}`).then((res) => {
       markOnline()
@@ -631,7 +653,13 @@ export const api = {
   removeBinding: (id: number) =>
     req<{ deleted: boolean }>(`/api/persona-bindings/${id}`, { method: 'DELETE' }),
   health: (signal?: AbortSignal) =>
-    reqPublic<{ ok?: boolean; version?: string }>('/api/health', signal ? { signal } : {}),
+    reqPublic<{
+      ok?: boolean
+      version?: string
+      llm_enabled?: boolean
+      owner_configured?: boolean
+      uptime_s?: number
+    }>('/api/health', signal ? { signal } : {}),
   serverUpdateStatus: () => req<ServerUpdateStatus>('/api/update/status'),
   saveServerUpdateConfig: (patch: { mode?: UpdateMode; interval_hours?: number }) =>
     req<ServerUpdateStatus>('/api/update/config', {

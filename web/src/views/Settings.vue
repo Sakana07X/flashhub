@@ -28,11 +28,13 @@ import {
   XCircle,
 } from 'lucide-vue-next'
 import {
+  SERVER_VERSION_EVENT,
   api,
   fmtTime,
   syncDesktopSessionWithServer,
   type ApiKeySource,
   type DeviceRow,
+  type FilterMode,
   type LlmModelInfo,
   type LlmModelsResp,
   type PairCodeResp,
@@ -163,9 +165,54 @@ const form = ref({
   push_max_per_minute: 6,
   quietText: '',
   push_important_threshold: 0.6,
+  filter_mode: 'smart' as FilterMode,
   filter_min_length: 4,
   keywordsText: '',
 })
+
+const filterModeOptions: { value: FilterMode; label: string }[] = [
+  { value: 'smart', label: '智能放行（推荐）' },
+  { value: 'strict', label: '严格关键词' },
+]
+
+function llmErrorHint(errMsg: string): string {
+  const raw = (errMsg || '').toLowerCase()
+  if (
+    raw.includes('401') ||
+    raw.includes('unauthorized') ||
+    raw.includes('invalid credential') ||
+    raw.includes('authentication_error') ||
+    raw.includes('invalid_api_key')
+  ) {
+    return '提示：API Key 无效、已吊销或已轮换，请核对后重新填入有效密钥并保存。'
+  }
+  if (
+    raw.includes('404') ||
+    raw.includes('model_not_found') ||
+    raw.includes('does not exist') ||
+    raw.includes('not found')
+  ) {
+    return '提示：模型名称或接口路径不存在，请点击「获取模型列表」核对可用模型 ID。'
+  }
+  if (
+    raw.includes('429') ||
+    raw.includes('rate limit') ||
+    raw.includes('quota') ||
+    raw.includes('insufficient')
+  ) {
+    return '提示：触发上游限流或额度不足，请稍后重试或检查账户余额。'
+  }
+  if (
+    raw.includes('400') ||
+    raw.includes('403') ||
+    raw.includes('forbidden') ||
+    raw.includes('unsupported') ||
+    raw.includes('session')
+  ) {
+    return '提示：请求头、会话标识或参数被上游拒绝，请确认端点兼容性或更换通用 OpenAI 兼容接口地址。'
+  }
+  return '提示：请检查服务端出网连通性、接口地址与模型名称配置。'
+}
 
 const categories = ref<string[]>([...DEFAULT_CATEGORIES])
 const newCategory = ref('')
@@ -280,6 +327,7 @@ async function load() {
     form.value.push_max_per_minute = d.push?.max_per_minute ?? 6
     form.value.quietText = (d.push?.quiet_hours || []).join('\n')
     form.value.push_important_threshold = d.push?.important_threshold ?? 0.6
+    form.value.filter_mode = d.filter?.mode === 'strict' ? 'strict' : 'smart'
     form.value.filter_min_length = d.filter?.min_length ?? 4
     form.value.keywordsText = (d.filter?.keywords || []).join(', ')
     if (Array.isArray(d.categories) && d.categories.length > 0) {
@@ -310,6 +358,7 @@ async function save() {
         .map((s) => s.trim())
         .filter(Boolean),
       push_important_threshold: Number(form.value.push_important_threshold),
+      filter_mode: form.value.filter_mode,
       filter_min_length: Number(form.value.filter_min_length) || 0,
       filter_keywords: form.value.keywordsText
         .split(/[,，\n]/)
@@ -884,6 +933,7 @@ function startHealthPolling(
       if (versionChanged || (sawRestart && h?.ok !== false)) {
         stopHealthPoll()
         applyingServerUpdate.value = false
+        window.dispatchEvent(new CustomEvent(SERVER_VERSION_EVENT, { detail: { version: liveVer } }))
         try {
           const st = await api.serverUpdateStatus()
           if (unmounted) return
@@ -1187,14 +1237,19 @@ onUnmounted(() => {
             </p>
           </div>
 
-          <p
+          <div
             v-if="modelsErr"
             role="alert"
             class="rounded-xl border px-3.5 py-2.5 text-[12.5px]"
-            style="color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg)"
+            style="border-color: var(--danger-line); background: var(--danger-bg)"
           >
-            {{ modelsErr }}
-          </p>
+            <p class="break-all font-mono text-[12px] font-medium" style="color: var(--danger)">
+              {{ modelsErr }}
+            </p>
+            <p v-if="llmErrorHint(modelsErr)" class="mt-1.5 text-[11.5px] leading-5 muted">
+              {{ llmErrorHint(modelsErr) }}
+            </p>
+          </div>
 
           <!-- 可检索模型目录与能力查询面板 -->
           <div
@@ -1446,7 +1501,7 @@ onUnmounted(() => {
                 <span class="break-all font-mono text-[12px]">{{ llmTestResult.error }}</span>
               </div>
               <p class="mt-1.5 text-[11.5px] leading-5 muted">
-                提示：若当前端点为编程代理专用接口导致请求头或参数被拒，请更换通用的 OpenAI 兼容接口地址。
+                {{ llmErrorHint(llmTestResult.error) }}
               </p>
             </template>
           </div>
@@ -1559,12 +1614,46 @@ onUnmounted(() => {
 
         <section class="glass space-y-3 px-4 py-4">
           <h2 class="text-[13px] font-medium">过滤</h2>
+          <div class="space-y-1.5">
+            <span class="block text-[11px] muted">初筛模式</span>
+            <div
+              class="seg-control w-full sm:w-auto sm:min-w-[280px]"
+              role="group"
+              aria-label="选择消息初筛模式"
+            >
+              <button
+                v-for="opt in filterModeOptions"
+                :key="opt.value"
+                type="button"
+                class="seg-btn"
+                :aria-pressed="form.filter_mode === opt.value"
+                @click="form.filter_mode = opt.value"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+            <p class="text-[11.5px] leading-5 muted">
+              {{
+                form.filter_mode === 'smart'
+                  ? '已启用群达到最短长度的消息自动聚合送 LLM 语义判定；同时始终放行 @所有人、文件卡片与图片；排除规则仍优先拦截。'
+                  : '仅命中关键词、自定义包含规则、@我/@所有人、文件卡片或图片的消息才送 LLM 判定，最大程度节省调用量。'
+              }}
+            </p>
+          </div>
           <label class="block">
-            <span class="text-[11px] muted">最短长度（少于此字数直接丢弃）</span>
+            <span class="text-[11px] muted">
+              最短长度（少于此字数的普通文本跳过判定；@所有人、文件卡片与图片仍放行）
+            </span>
             <input v-model.number="form.filter_min_length" type="number" min="0" class="field mt-1" />
           </label>
           <label class="block">
-            <span class="text-[11px] muted">关键词（逗号或换行分隔，命中即送判定）</span>
+            <span class="text-[11px] muted">
+              {{
+                form.filter_mode === 'smart'
+                  ? '重点关键词（逗号或换行分隔；命中后不受最短长度限制，直接放行送判定）'
+                  : '关键词（逗号或换行分隔；严格模式下仅命中关键词、自定义包含规则、@提及或附件的消息才送判定）'
+              }}
+            </span>
             <textarea v-model="form.keywordsText" rows="3" class="field mt-1" placeholder="实验室, 作业, 报名"></textarea>
           </label>
         </section>

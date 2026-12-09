@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import {
+  SERVER_VERSION_EVENT,
   api,
   fmtTime,
   getToken,
@@ -65,6 +66,7 @@ const tauriDesktop = isTauriEnv()
 
 const DISMISS_DESKTOP_KEY = 'flashhub.dismissed_desktop_update'
 const DISMISS_SERVER_KEY = 'flashhub.dismissed_server_update'
+const DISMISS_UI_RELOAD_KEY = 'flashhub.dismissed_ui_reload_version'
 
 function readSessionKey(key: string): string {
   try {
@@ -86,10 +88,21 @@ const desktopUpdate = ref<DesktopUpdateStatus | null>(null)
 const serverUpdate = ref<ServerUpdateStatus | null>(null)
 const dismissedDesktopVer = ref(readSessionKey(DISMISS_DESKTOP_KEY))
 const dismissedServerVer = ref(readSessionKey(DISMISS_SERVER_KEY))
+const uiReloadVersion = ref('')
+const dismissedUiReloadVer = ref(readSessionKey(DISMISS_UI_RELOAD_KEY))
+const reloadingUi = ref(false)
+let loadedBundleVersion =
+  typeof __WEB_BUILD_VERSION__ === 'string' ? __WEB_BUILD_VERSION__.trim() : ''
 let desktopUpdateChecked = false
 let serverUpdateChecked = false
 let disposed = false
 let unlistenDesktopUpdate: (() => void) | null = null
+
+const UI_VERSION_CHECK_THROTTLE_MS = 15_000
+const UI_VERSION_POLL_INTERVAL_MS = 60_000
+let uiVersionTimer: number | null = null
+let uiVersionCheckInFlight = false
+let lastUiVersionCheckAt = 0
 
 const IMPORTANT_POLL_INTERVAL_MS = 30_000
 let importantPollTimer: number | null = null
@@ -116,6 +129,76 @@ const showServerUpdateBanner = computed(() => {
   if (!st || st.mode !== 'manual' || !st.latest_version) return false
   return dismissedServerVer.value !== st.latest_version
 })
+
+const showUiReloadBanner = computed(() => {
+  if (localOffline || !uiReloadVersion.value) return false
+  return dismissedUiReloadVer.value !== uiReloadVersion.value
+})
+
+function dismissUiReload() {
+  const ver = uiReloadVersion.value
+  if (!ver) return
+  dismissedUiReloadVer.value = ver
+  writeSessionKey(DISMISS_UI_RELOAD_KEY, ver)
+}
+
+function reloadForNewUi() {
+  if (reloadingUi.value) return
+  reloadingUi.value = true
+  window.location.reload()
+}
+
+async function checkServerUiVersion(force = false) {
+  if (disposed || localOffline || uiVersionCheckInFlight) return
+  const now = Date.now()
+  if (!force && now - lastUiVersionCheckAt < UI_VERSION_CHECK_THROTTLE_MS) return
+  uiVersionCheckInFlight = true
+  lastUiVersionCheckAt = now
+  try {
+    const h = await api.health()
+    if (disposed) return
+    const liveVer = typeof h?.version === 'string' ? h.version.trim() : ''
+    if (!liveVer) return
+    if (!loadedBundleVersion) {
+      loadedBundleVersion = liveVer
+      return
+    }
+    if (liveVer !== loadedBundleVersion) {
+      uiReloadVersion.value = liveVer
+      const st = serverUpdate.value
+      if (st && (st.latest_version === liveVer || st.current_version !== liveVer)) {
+        if (!offlineState.active && getToken()) {
+          try {
+            const nextSt = await api.serverUpdateStatus()
+            if (!disposed) serverUpdate.value = nextSt
+          } catch {
+            if (!disposed) serverUpdate.value = null
+          }
+        } else {
+          serverUpdate.value = null
+        }
+      }
+    }
+  } catch {
+    /* 静默忽略瞬时网络波动 */
+  } finally {
+    uiVersionCheckInFlight = false
+  }
+}
+
+function onWindowFocus() {
+  void checkServerUiVersion(false)
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) {
+    void checkServerUiVersion(false)
+  }
+}
+
+function onServerVersionEvent() {
+  void checkServerUiVersion(true)
+}
 
 function resetServerUpdateState() {
   serverUpdateChecked = false
@@ -270,6 +353,17 @@ onMounted(() => {
       void syncDesktopSessionWithServer()
     }
   }
+  if (!localOffline) {
+    void checkServerUiVersion(true)
+    window.addEventListener('focus', onWindowFocus)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener(SERVER_VERSION_EVENT, onServerVersionEvent)
+    uiVersionTimer = window.setInterval(() => {
+      if (!document.hidden) {
+        void checkServerUiVersion(false)
+      }
+    }, UI_VERSION_POLL_INTERVAL_MS)
+  }
   void initUpdateChecks()
   startImportantPoller()
 })
@@ -299,6 +393,15 @@ watch(
 onUnmounted(() => {
   disposed = true
   stopImportantPoller(true)
+  if (!localOffline) {
+    window.removeEventListener('focus', onWindowFocus)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    window.removeEventListener(SERVER_VERSION_EVENT, onServerVersionEvent)
+    if (uiVersionTimer !== null) {
+      window.clearInterval(uiVersionTimer)
+      uiVersionTimer = null
+    }
+  }
   if (tauriDesktop) {
     window.removeEventListener(DESKTOP_NOTIFICATION_CONFIG_EVENT, onNotificationConfigChanged)
   }
@@ -368,6 +471,49 @@ function logout() {
     <DesktopTitlebar v-if="customTitlebarEnabled" />
 
     <div v-if="bare" class="relative z-10 min-h-[calc(100dvh-var(--titlebar-h,0px))] md:h-full md:overflow-y-auto">
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        :class="showUiReloadBanner ? 'px-3 pt-3 md:px-5' : ''"
+      >
+        <section
+          v-if="showUiReloadBanner"
+          class="glass update-banner mx-auto flex max-w-xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+        >
+          <div class="flex min-w-0 flex-1 items-center gap-2.5">
+            <RefreshCw class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
+            <p class="min-w-0 text-[13px] font-medium">
+              服务端界面已更新至
+              <span class="font-mono font-semibold">v{{ uiReloadVersion }}</span>，刷新即可使用新版
+            </p>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-primary min-h-[38px] shrink-0 px-3.5"
+              :disabled="reloadingUi"
+              @click="reloadForNewUi"
+            >
+              <RefreshCw
+                class="h-3.5 w-3.5 shrink-0"
+                :class="{ 'animate-spin': reloadingUi }"
+                aria-hidden="true"
+              />
+              <span>{{ reloadingUi ? '刷新中…' : '立即刷新' }}</span>
+            </button>
+            <button
+              type="button"
+              class="btn min-h-[38px] shrink-0 px-3"
+              aria-label="稍后刷新新版界面"
+              @click="dismissUiReload"
+            >
+              <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>稍后</span>
+            </button>
+          </div>
+        </section>
+      </div>
       <RouterView />
     </div>
 
@@ -544,6 +690,45 @@ function logout() {
               </button>
             </div>
           </section>
+
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <section
+              v-if="showUiReloadBanner"
+              class="glass update-banner mx-auto mb-4 flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3"
+            >
+              <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                <RefreshCw class="h-4 w-4 shrink-0" style="color: var(--accent)" aria-hidden="true" />
+                <p class="min-w-0 text-[13px] font-medium">
+                  服务端界面已更新至
+                  <span class="font-mono font-semibold">v{{ uiReloadVersion }}</span>，刷新即可使用新版
+                </p>
+              </div>
+              <div class="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-primary min-h-[40px] shrink-0 px-3.5"
+                  :disabled="reloadingUi"
+                  @click="reloadForNewUi"
+                >
+                  <RefreshCw
+                    class="h-3.5 w-3.5 shrink-0"
+                    :class="{ 'animate-spin': reloadingUi }"
+                    aria-hidden="true"
+                  />
+                  <span>{{ reloadingUi ? '刷新中…' : '立即刷新' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn min-h-[40px] shrink-0 px-3"
+                  aria-label="稍后刷新新版界面"
+                  @click="dismissUiReload"
+                >
+                  <X class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>稍后</span>
+                </button>
+              </div>
+            </section>
+          </div>
 
           <div role="status" aria-live="polite" aria-atomic="true">
             <section
